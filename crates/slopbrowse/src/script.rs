@@ -16126,6 +16126,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
             max = ScrollOffset::new(max.x.max(ov.x), max.y.max(ov.y));
@@ -16133,7 +16134,8 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let at = st.element_scroll.borrow().get(&id).copied().unwrap_or_default().clamp(max);
         let overflow = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
         let scroll_left = if is_rtl && at.x > 0.0 { -at.x } else { at.x };
-        let n = |v: f32| Value::Number(f64::from(v));
+        let inv_z = 1.0 / z;
+        let n = |v: f32| Value::Number(f64::from(v * inv_z));
         Ok(rt.new_array(vec![n(at.y), n(max.y), n(overflow.y.max(max.y)), n(scroll_left), n(max.x), n(overflow.x.max(max.x))]))
     });
     // elementScrollTo(node, y, relative) and elementScrollToXY(node, x, y,
@@ -16148,6 +16150,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
             max = ScrollOffset::new(max.x.max(ov.x), max.y.max(ov.y));
@@ -16156,7 +16159,10 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let coord = |rt: &mut Runtime, v: Option<&Value>, keep: f32, negate: bool| {
             v.map(|v| rt.to_number(v))
                 .filter(|n| n.is_finite())
-                .map_or(keep, |n| if negate { -(n as f32) } else { n as f32 })
+                .map_or(keep, |n| {
+                    let px = (n as f32) * z;
+                    if negate { -px } else { px }
+                })
         };
         let dest = ScrollOffset::new(coord(rt, x, now.x, is_rtl), coord(rt, y, now.y, false)).clamp(max);
         let intent = if relative.is_some_and(|v| rt.to_bool(v)) { crate::snap::Intent::Direction } else { crate::snap::Intent::End };

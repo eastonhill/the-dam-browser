@@ -8621,8 +8621,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const r = (host.boundingRect && host.boundingRect(this._id)) || host.rect(this._id);
       if (!r) return new DOMRect(0, 0, 0, 0);
       const doc = this.ownerDocument;
-      const sx = doc && doc !== documentObject ? 0 : host.scrollX();
-      const sy = doc && doc !== documentObject ? host.docScrollY(doc._id) : host.scroll();
+      let sx, sy;
+      if (doc && doc !== documentObject) {
+        const subEntry = frameDocEntry.get(doc);
+        const st = subEntry && frameStates.get(subEntry.frame);
+        sx = st ? (st.scrollX || 0) : 0;
+        sy = st ? (st.scrollY || host.docScrollY(doc._id)) : host.docScrollY(doc._id);
+      } else {
+        sx = host.scrollX();
+        sy = host.scroll();
+      }
       return new DOMRect(r[0] - sx, r[1] - sy, r[2], r[3]);
     }
     // One box per element (an inline element broken over lines still has one),
@@ -8634,8 +8642,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         if (b !== undefined) return rectList(b ? [new DOMRect(b[0], b[1], b[2], b[3])] : []);
       }
       const doc = this.ownerDocument;
-      const sx = doc && doc !== documentObject ? 0 : host.scrollX();
-      const sy = doc && doc !== documentObject ? host.docScrollY(doc._id) : host.scroll();
+      let sx, sy;
+      if (doc && doc !== documentObject) {
+        const subEntry = frameDocEntry.get(doc);
+        const st = subEntry && frameStates.get(subEntry.frame);
+        sx = st ? (st.scrollX || 0) : 0;
+        sy = st ? (st.scrollY || host.docScrollY(doc._id)) : host.docScrollY(doc._id);
+      } else {
+        sx = host.scrollX();
+        sy = host.scroll();
+      }
       if (host.rects && doc === documentObject) {
         const rs = host.rects(this._id);
         if (rs && rs.length) {
