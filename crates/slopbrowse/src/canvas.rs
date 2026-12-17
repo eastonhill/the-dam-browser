@@ -2331,13 +2331,20 @@ impl Canvas2D {
         let (rect, radii) = state.gpu_clip?;
         let mut cov = vec![0.0f32; w * h];
         let [rx, ry, rw, rh] = rect;
-        let rr = slop_svg::fit_radii(rw.max(0.0), rh.max(0.0), radii);
+        if !(rw > 0.0 && rh > 0.0) {
+            return Some(Rc::new(cov));
+        }
+        let rr = slop_svg::fit_radii(rw, rh, radii);
         let (hx, hy) = (rw * 0.5, rh * 0.5);
         let (cx, cy) = (rx + hx, ry + hy);
-        for py in 0..h {
+        let y0 = ((ry - 1.0).floor().max(0.0) as usize).min(h);
+        let y1 = ((ry + rh + 1.0).ceil().max(0.0) as usize).min(h);
+        let x0 = ((rx - 1.0).floor().max(0.0) as usize).min(w);
+        let x1 = ((rx + rw + 1.0).ceil().max(0.0) as usize).min(w);
+        for py in y0..y1 {
             let y = py as f32 + 0.5 - cy;
             let row = py * w;
-            for px in 0..w {
+            for px in x0..x1 {
                 let x = px as f32 + 0.5 - cx;
                 let rad = if x > 0.0 {
                     if y < 0.0 { rr[1] } else { rr[2] }
@@ -4238,6 +4245,88 @@ impl Canvas2D {
             || !(brush.alpha > 0.0)
         {
             return false;
+        }
+        // Analytical rounded-rect / circle clip fast path for solid-color fillRect:
+        // evaluate SDF inline over the clamped intersection with zero heap allocation.
+        if self.state.clip.is_none()
+            && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+            && radii != [0.0; 4]
+            && let Paint::Color(src) = &brush.paint
+        {
+            let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+            if !(sa > 0.0) || !(rw > 0.0 && rh > 0.0) {
+                return true;
+            }
+            self.ensure_cpu();
+            self.cpu_dirty_for_gpu = true;
+            self.gpu_clear_first = false;
+            let (w, h) = (self.width(), self.height());
+            let x0 = ((ax0.max(rx - 1.0)).floor().max(0.0) as usize).min(w);
+            let y0 = ((ay0.max(ry - 1.0)).floor().max(0.0) as usize).min(h);
+            let x1 = ((ax1.min(rx + rw + 1.0)).ceil().max(0.0) as usize).min(w);
+            let y1 = ((ay1.min(ry + rh + 1.0)).ceil().max(0.0) as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            let rr = slop_svg::fit_radii(rw, rh, radii);
+            let (hx, hy) = (rw * 0.5, rh * 0.5);
+            let (cx, cy) = (rx + hx, ry + hy);
+            let (sr, sg, sb) = (src[0], src[1], src[2]);
+            let rgba = &mut self.image.rgba;
+            for py in y0..y1 {
+                let pf_y = py as f32;
+                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let y = pf_y + 0.5 - cy;
+                let row = py * w * 4;
+                for px in x0..x1 {
+                    let pf_x = px as f32;
+                    let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
+                    if !(cx_cov > 0.0) {
+                        continue;
+                    }
+                    let x = pf_x + 0.5 - cx;
+                    let rad = if x > 0.0 {
+                        if y < 0.0 { rr[1] } else { rr[2] }
+                    } else if y < 0.0 {
+                        rr[0]
+                    } else {
+                        rr[3]
+                    };
+                    let qx = x.abs() - hx + rad;
+                    let qy = y.abs() - hy + rad;
+                    let d = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rad;
+                    let clip_cov = (0.5 - d).clamp(0.0, 1.0);
+                    let a = sa * cx_cov * cy_cov * clip_cov;
+                    if !(a > 0.0) {
+                        continue;
+                    }
+                    let idx = row + px * 4;
+                    if a >= 0.9999 {
+                        rgba[idx] = (sr * 255.0 + 0.5) as u8;
+                        rgba[idx + 1] = (sg * 255.0 + 0.5) as u8;
+                        rgba[idx + 2] = (sb * 255.0 + 0.5) as u8;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        let da = rgba[idx + 3] as f32 / 255.0;
+                        let inv = 1.0 - a;
+                        let out_a = a + da * inv;
+                        if out_a > 0.0 {
+                            let dr = rgba[idx] as f32 / 255.0;
+                            let dg = rgba[idx + 1] as f32 / 255.0;
+                            let db = rgba[idx + 2] as f32 / 255.0;
+                            let inv_out = 1.0 / out_a;
+                            rgba[idx] = (((sr * a + dr * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            rgba[idx + 1] = (((sg * a + dg * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            rgba[idx + 2] = (((sb * a + db * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            rgba[idx + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            return true;
         }
         let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else { return false };
         match &brush.paint {
