@@ -1771,7 +1771,7 @@ impl<'a> Builder<'a> {
                 make(ReplacedKind::Control { label, hint: false, check: None, focused, multiline: false, placeholder: None, arrow }, (width.max(fs * 2.0), fs * 1.2), None)
             }
             "textarea" => {
-                let text = self.doc.text_content(node);
+                let text = self.doc.input_value(node).map(str::to_string).unwrap_or_else(|| self.doc.text_content(node));
                 let hint = text.is_empty();
                 let label = if hint { e.attr("placeholder").map(str::to_string) } else { Some(text) };
                 let (cols, rows) = if style.field_sizing_content {

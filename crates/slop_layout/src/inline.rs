@@ -3351,6 +3351,24 @@ impl<'b> Engine<'_, 'b> {
                                     self.items.push(DisplayItem::PushClip { x: clip_x, y: clip_y, w: clip_w, h: clip_h, radii: clip_radii, corner_shape: [1.0; 4], positioned: false });
                                     if let Some(label) = label {
                                         let lines: Vec<&str> = if *multiline { label.split('\n').collect() } else { vec![label.as_str()] };
+                                        let ta_scroll_y = if *multiline && !*hint {
+                                            let content_h = pad[0] + pad[2] + 2.0 + lines.len() as f32 * line_h;
+                                            let reach_y = (content_h - clip_h).max(0.0);
+                                            if reach_y > 0.5 {
+                                                let max = crate::ScrollOffset::new(0.0, reach_y);
+                                                self.scrollers.insert(r.node, max);
+                                                self.overflow_y.insert(r.node, reach_y);
+                                                let at = self.scroll.get(&r.node).copied().unwrap_or_default().clamp(max);
+                                                if at.y > 0.0 {
+                                                    self.baked_scroll.insert(r.node, at);
+                                                }
+                                                at.y
+                                            } else {
+                                                0.0
+                                            }
+                                        } else {
+                                            0.0
+                                        };
                                         let avail_w = (w - bw[3] - bw[1] - pad[3] - pad[1] - 4.0).max(0.0);
                                         let ctrl_marker = if !*focused && style.ellipsis && check.is_none() {
                                             let raw = match &style.text_overflow.1 {
@@ -3363,7 +3381,10 @@ impl<'b> Engine<'_, 'b> {
                                             None
                                         };
                                         for (i, line) in lines.iter().enumerate() {
-                                            let baseline = first_baseline + i as f32 * line_h;
+                                            let baseline = first_baseline + i as f32 * line_h - ta_scroll_y;
+                                            if baseline + m.descent < clip_y {
+                                                continue;
+                                            }
                                             if baseline - m.ascent > y + h {
                                                 break;
                                             }

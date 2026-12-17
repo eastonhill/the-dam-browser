@@ -5636,10 +5636,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         return frag;
       }
       const isTpl = ctx && ctx.namespaceURI === HTML_NS && ctx.localName === 'template';
+      if (!hasScopedCE && !nodeReg.size && !hasCE && !enforceTrustedTypes && doc === documentObject && (!ctx || ctx.namespaceURI === HTML_NS)) {
+        const tag = ctx && !isTpl ? ctx.localName : 'body';
+        const s = html == null ? '' : typeof html === 'string' ? html : String(html);
+        const holderId = dom.createElement(tag);
+        dom.setInnerHTML(holderId, s, false);
+        const fragId = dom.createFragment();
+        for (const cid of dom.children(holderId)) dom.insertBefore(fragId, cid, null);
+        return wrap(fragId);
+      }
       const reg = isTpl ? null : (ctx ? elementRegistry(ctx._id) : docRegistry(doc));
+      const useScopedReg = hasScopedCE || nodeReg.size > 0;
       const holder = ctx && !isTpl
-        ? doc.createElementNS(ctx.namespaceURI || HTML_NS, ctx.localName, { customElementRegistry: reg })
-        : doc.createElement('body', { customElementRegistry: reg });
+        ? (useScopedReg ? doc.createElementNS(ctx.namespaceURI || HTML_NS, ctx.localName, { customElementRegistry: reg }) : doc.createElementNS(ctx.namespaceURI || HTML_NS, ctx.localName))
+        : (useScopedReg ? doc.createElement('body', { customElementRegistry: reg }) : doc.createElement('body'));
       holder.innerHTML = html;
       const frag = doc.createDocumentFragment();
       while (holder.firstChild) frag.appendChild(holder.firstChild);
