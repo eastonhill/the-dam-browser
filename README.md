@@ -39,11 +39,11 @@ An open web needs independent browser engines, not just more skins on top of Bli
 - **SlopBrowse** is the independent Rust browser engine underneath (`22` crates covering HTTP/1.1–HTTP/3 + QUIC, HTML5, CSS, layout, JS + two-tier JIT, WebAssembly, GPU compositing, media codecs, and OS sandboxing) — think Chrome vs. Chromium.
 - **Says what it is:** TDB identifies honestly and never spoofs Chrome's User-Agent to sneak past bot checks.
 
-## Download
+## Download & Source Code
 
 Pre-built binaries for **Linux** and **Windows** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases).
 
-*(This repository currently hosts releases and documentation while the engine monorepo is being tidied up — the full source code will move here once ready.)*
+**Open source soon:** The full Rust source code will be published as open source right here once the codebase has been tidied up a bit. Until then, this repository hosts pre-built releases and documentation.
 
 ---
 
