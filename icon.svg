@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffa310"/>
+      <stop offset="55%" stop-color="#fe7c04"/>
+      <stop offset="100%" stop-color="#ea4b03"/>
+    </linearGradient>
+    <linearGradient id="tooth" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fffbf8"/>
+      <stop offset="82%" stop-color="#fcf4ee"/>
+      <stop offset="100%" stop-color="#f5e6d9"/>
+    </linearGradient>
+    <clipPath id="circle-clip">
+      <circle cx="128" cy="128" r="115"/>
+    </clipPath>
+  </defs>
+
+  <!-- Orange background circle -->
+  <circle cx="128" cy="128" r="115" fill="url(#bg)"/>
+
+  <!-- Teeth clipped cleanly to the circle -->
+  <g clip-path="url(#circle-clip)">
+    <!-- Left tooth (tapers gently away from center below y=78 to form crisp V-gap) -->
+    <path d="M 127.5 6
+             L 32 6
+             L 43 58
+             L 68 168
+             C 70 176 74.5 180.5 82 183
+             L 104 189
+             C 112 191 117 187 118.5 178
+             L 127.5 82
+             Z"
+          fill="url(#tooth)" stroke="#4a1500" stroke-width="9" stroke-linejoin="round"/>
+
+    <!-- Right tooth (exact mirror around x = 128) -->
+    <path d="M 128.5 6
+             L 224 6
+             L 213 58
+             L 188 168
+             C 186 176 181.5 180.5 174 183
+             L 152 189
+             C 144 191 139 187 137.5 178
+             L 128.5 82
+             Z"
+          fill="url(#tooth)" stroke="#4a1500" stroke-width="9" stroke-linejoin="round"/>
+
+    <!-- Gloss highlights following upper-outer curves -->
+    <path d="M 96 31 C 76 37 62 48 57 62 C 56 76 60 93 65 112"
+          fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+    <path d="M 160 31 C 180 37 194 48 199 62 C 200 76 196 93 191 112"
+          fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  </g>
+
+  <!-- Outer dark brown ring on top for razor-sharp seam -->
+  <circle cx="128" cy="128" r="115" fill="none" stroke="#4a1500" stroke-width="10"/>
+</svg>
