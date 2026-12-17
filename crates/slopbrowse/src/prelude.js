@@ -19192,21 +19192,30 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         }
         for (let i = 0; i < pairs.length; i++) this.append(pairs[i][0], pairs[i][1]);
       } else {
-        const keys = Reflect.ownKeys(init);
-        const pairs = [];
-        for (let i = 0; i < keys.length; i++) {
-          const key = keys[i];
-          const desc = Object.getOwnPropertyDescriptor(init, key);
-          if (desc && desc.enumerable) {
-            if (typeof key === 'symbol') {
-              throw new TypeError("Cannot convert a Symbol value to a string");
-            }
-            const typedKey = toByteString(key);
-            const typedVal = toByteString(init[key]);
-            pairs.push([typedKey, typedVal]);
+        const isPlain = Object.getPrototypeOf(init) === Object.prototype;
+        if (isPlain && Object.getOwnPropertySymbols(init).length === 0) {
+          const keys = Object.keys(init);
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            this.append(key, init[key]);
           }
+        } else {
+          const keys = Reflect.ownKeys(init);
+          const pairs = [];
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            const desc = Object.getOwnPropertyDescriptor(init, key);
+            if (desc && desc.enumerable) {
+              if (typeof key === 'symbol') {
+                throw new TypeError("Cannot convert a Symbol value to a string");
+              }
+              const typedKey = toByteString(key);
+              const typedVal = toByteString(init[key]);
+              pairs.push([typedKey, typedVal]);
+            }
+          }
+          for (let i = 0; i < pairs.length; i++) this.append(pairs[i][0], pairs[i][1]);
         }
-        for (let i = 0; i < pairs.length; i++) this.append(pairs[i][0], pairs[i][1]);
       }
     }
     _appendRaw(k, v) {
@@ -19237,12 +19246,13 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const val = normalizeHeaderValue(v);
       if (this._guard === 'immutable') throw new TypeError("Headers are immutable.");
       if (this._guard === 'request' && isForbiddenRequestHeader(name, val)) return;
+      const prev = this._map.get(name);
       if (this._guard === 'request-no-cors') {
-        const temp = this._map.has(name) ? this._map.get(name) + ', ' + val : val;
+        const temp = prev !== undefined ? prev + ', ' + val : val;
         if (!isNoCorsSafelistedHeader(name, temp)) return;
       }
       if (this._guard === 'response' && isForbiddenResponseHeader(name)) return;
-      if (!this._map.has(name)) headersCaseMap(this).set(name, rawName);
+      if (prev === undefined) headersCaseMap(this).set(name, rawName);
       if (name === 'set-cookie') {
         this._cookies.push(val);
         this._map.set('set-cookie', this._cookies.join(', '));
@@ -19252,7 +19262,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           if (!ctList) headersContentTypes.set(this, ctList = []);
           ctList.push(val);
         }
-        this._map.set(name, this._map.has(name) ? this._map.get(name) + ', ' + val : val);
+        this._map.set(name, prev !== undefined ? prev + ', ' + val : val);
       }
       headersRawList(this).push([rawName, val]);
     }
