@@ -18359,8 +18359,23 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       for (let i = 0; i < l.length; i++) if (l[i][0] === name) return l[i][1];
       return null;
     }
-    getAll(k) { const name = usv(k); return this._list.filter(p => p[0] === name).map(p => p[1]); }
-    has(k, v) { const name = usv(k); const value = v === undefined ? undefined : usv(v); return this._list.some(p => p[0] === name && (value === undefined || p[1] === value)); }
+    getAll(k) {
+      const name = usv(k);
+      const l = this._list, out = [];
+      for (let i = 0; i < l.length; i++) if (l[i][0] === name) out.push(l[i][1]);
+      return out;
+    }
+    has(k, v) {
+      const name = usv(k);
+      const l = this._list;
+      if (v === undefined) {
+        for (let i = 0; i < l.length; i++) if (l[i][0] === name) return true;
+        return false;
+      }
+      const value = usv(v);
+      for (let i = 0; i < l.length; i++) if (l[i][0] === name && l[i][1] === value) return true;
+      return false;
+    }
     set(k, v) {
       const name = usv(k), value = usv(v);
       const l = this._list;
@@ -31452,6 +31467,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     serializeToString(node) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': 1 argument required, but only 0 present.");
       if (!(node instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      if (!elementNames.size && !cdataIds.size && !attrNodes.size && node._kind === 1 && node._id !== undefined) {
+        const fast = dom.serializeXmlFast(node._id);
+        if (fast !== null) return fast;
+      }
       return xmlSerializeNode(node, null, new Map([[XML_NS, ['xml']]]), { value: 1 }, false);
     }
   }

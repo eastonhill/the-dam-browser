@@ -12068,6 +12068,116 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let id = node(rt, &st, args, 0)?;
         Ok(Value::str(&st.dom.borrow().outer_html(id)))
     });
+    native!("serializeXmlFast", 1, |rt, st, args| {
+        let id = node(rt, &st, args, 0)?;
+        let dom = st.dom.borrow();
+        if id >= dom.nodes.len() {
+            return Ok(Value::Null);
+        }
+        fn esc_xml_text(out: &mut String, s: &str) {
+            for b in s.bytes() {
+                if matches!(b, b'&' | b'<' | b'>') {
+                    for ch in s.chars() {
+                        match ch {
+                            '&' => out.push_str("&amp;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    return;
+                }
+            }
+            out.push_str(s);
+        }
+        fn esc_xml_attr(out: &mut String, s: &str) {
+            for b in s.bytes() {
+                if matches!(b, b'&' | b'"' | b'<' | b'>' | b'\t' | b'\n' | b'\r') {
+                    for ch in s.chars() {
+                        match ch {
+                            '&' => out.push_str("&amp;"),
+                            '"' => out.push_str("&quot;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            '\t' => out.push_str("&#x9;"),
+                            '\n' => out.push_str("&#xA;"),
+                            '\r' => out.push_str("&#xD;"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    return;
+                }
+            }
+            out.push_str(s);
+        }
+        fn is_html_void(tag: &str) -> bool {
+            matches!(
+                tag,
+                "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame"
+                    | "hr" | "img" | "input" | "keygen" | "link" | "meta" | "param" | "source"
+                    | "track" | "wbr"
+            )
+        }
+        fn write_node(dom: &Document, id: NodeId, is_root: bool, out: &mut String) -> bool {
+            match &dom.nodes[id].data {
+                NodeData::Element(el) => {
+                    if el.namespace != slop_html::Namespace::Html || el.name == "template" || el.name.contains(':') {
+                        return false;
+                    }
+                    out.push('<');
+                    out.push_str(&el.name);
+                    if is_root {
+                        out.push_str(" xmlns=\"http://www.w3.org/1999/xhtml\"");
+                    }
+                    for attr in &el.attrs {
+                        if attr.name == "xmlns" || attr.name.contains(':') {
+                            return false;
+                        }
+                        out.push(' ');
+                        out.push_str(&attr.name);
+                        out.push_str("=\"");
+                        esc_xml_attr(out, &attr.value);
+                        out.push('"');
+                    }
+                    let kids = dom.children(id);
+                    if kids.is_empty() && is_html_void(&el.name) {
+                        out.push_str(" />");
+                        return true;
+                    }
+                    out.push('>');
+                    for &cid in kids {
+                        if !write_node(dom, cid, false, out) {
+                            return false;
+                        }
+                    }
+                    out.push_str("</");
+                    out.push_str(&el.name);
+                    out.push('>');
+                    true
+                }
+                NodeData::Text(t) => {
+                    esc_xml_text(out, t);
+                    true
+                }
+                NodeData::Comment(c) => {
+                    out.push_str("<!--");
+                    out.push_str(c);
+                    out.push_str("-->");
+                    true
+                }
+                _ => false,
+            }
+        }
+        if !matches!(dom.nodes[id].data, NodeData::Element(_)) {
+            return Ok(Value::Null);
+        }
+        let mut out = String::with_capacity(256);
+        if write_node(&dom, id, true, &mut out) {
+            Ok(Value::str(&out))
+        } else {
+            Ok(Value::Null)
+        }
+    });
     native!("shadowRoot", 1, |rt, st, args| {
         let id = node(rt, &st, args, 0)?;
         Ok(id_value(st.dom.borrow().shadow_root(id)))
