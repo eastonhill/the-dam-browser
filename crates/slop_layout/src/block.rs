@@ -2502,6 +2502,10 @@ impl<'b> Engine<'_, 'b> {
         self.outline(&s, bx, y, width, height);
         if let Some(i) = hit {
             self.boxes[i].h = height;
+            let own_r = crate::radii(&s, width, height);
+            if own_r.iter().any(|&r| r > 0.0) {
+                self.boxes[i].own_radii = Some((own_r, s.corner_shape));
+            }
         }
 
         if emit {

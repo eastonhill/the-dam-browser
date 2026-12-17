@@ -517,6 +517,9 @@ pub struct LinkArea {
     pub transform: Option<Arc<HitTransform>>,
     /// Active non-rectangular clips (`clip-path` shapes / rounded clips) at `at`.
     clips: Option<Arc<Vec<HitClip>>>,
+    /// This box's own `border-radius` + `corner-shape` for CSS Backgrounds 3 §5.3
+    /// corner hit-testing (areas outside the border-radius curve do not accept pointer events).
+    pub(crate) own_radii: Option<([f32; 4], [f32; 4])>,
 }
 
 /// A `position: sticky` box claimed by an inner scroll container, stored so
@@ -3001,7 +3004,23 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
         a.unclipped = [a.x, a.y, a.w, a.h];
         let idx = a.at.min(at.len() - 1);
         a.transform = xform_at[idx].clone();
-        a.clips = shapes_at[idx].clone();
+        a.clips = match (shapes_at[idx].as_ref(), a.own_radii) {
+            (None, None) => None,
+            (Some(s), None) => Some(Arc::clone(s)),
+            (base, Some((radii, corner_shape))) => {
+                let mut v = base.map_or_else(Vec::new, |s| s.as_ref().clone());
+                v.push(HitClip::RoundedRect {
+                    x: a.unclipped[0],
+                    y: a.unclipped[1],
+                    w: a.unclipped[2],
+                    h: a.unclipped[3],
+                    radii,
+                    corner_shape,
+                    transform: a.transform.clone(),
+                });
+                Some(Arc::new(v))
+            }
+        };
         let Some(c) = at.get(idx).and_then(|c| c.0) else { continue };
         let (x0, y0) = (a.x.max(c[0]), a.y.max(c[1]));
         let (x1, y1) = ((a.x + a.w).min(c[2]), (a.y + a.h).min(c[3]));
@@ -4270,7 +4289,7 @@ impl<'b> Engine<'_, 'b> {
         if self.measuring > 0 {
             return;
         }
-        self.links.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit: true, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: false, transform: None, clips: None });
+        self.links.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit: true, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: false, transform: None, clips: None, own_radii: None });
     }
 
     /// Register an element's box for hit testing.
@@ -4278,7 +4297,7 @@ impl<'b> Engine<'_, 'b> {
         if self.measuring > 0 {
             return;
         }
-        self.boxes.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: false, transform: None, clips: None });
+        self.boxes.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: false, transform: None, clips: None, own_radii: None });
     }
 
     /// Register one line's part of an inline element, for its geometry
@@ -4287,7 +4306,7 @@ impl<'b> Engine<'_, 'b> {
         if self.measuring > 0 {
             return;
         }
-        self.boxes.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: true, transform: None, clips: None });
+        self.boxes.push(LinkArea { x, y, w, h, unclipped: [x, y, w, h], node, hit, layer: self.layer, stack: self.stack.clone(), at: self.items.len(), fragment: true, transform: None, clips: None, own_radii: None });
     }
 
     fn mark(&self) -> Mark {
