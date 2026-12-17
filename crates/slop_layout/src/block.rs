@@ -902,6 +902,23 @@ impl<'b> Engine<'_, 'b> {
         let hit = if emit {
             b.node.map(|node| {
                 self.push_box(bx, y, width, 0.0, node, s.visible && s.pointer_events && !s.inert);
+                // CSS 2.1 Appendix E.2: a stacking context's own background/border
+                // (Step 1) sits below its negative z-index descendants (Step 2) and
+                // its in-flow descendants (Step 3). Tag the context root's own box
+                // with `(i32::MIN, 0)` inside its context so `stacked_above` orders
+                // `z-index: -1` children above it without changing its order among
+                // outer siblings.
+                if !self.stack_tail_auto
+                    && !is_root
+                    && let Some(&last) = self.stack.last()
+                    && self.tree_order.get(node).copied() == Some(last.1)
+                {
+                    let mut bg_stack = (*self.stack).clone();
+                    bg_stack.push((i32::MIN, 0));
+                    if let Some(area) = self.boxes.last_mut() {
+                        area.stack = std::sync::Arc::new(bg_stack);
+                    }
+                }
                 self.boxes.len() - 1
             })
         } else {
