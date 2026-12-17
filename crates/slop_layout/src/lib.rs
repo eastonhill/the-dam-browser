@@ -944,6 +944,14 @@ pub struct StickyArea {
     pub viewport: [f32; 2],
     pub links: std::ops::Range<usize>,
     pub boxes: std::ops::Range<usize>,
+    /// Unshifted document-space X coordinates + original horizontal sticky
+    /// insets and layout-time baked horizontal shift, so `getBoundingClientRect`
+    /// can recompute horizontal viewport sticky when `window.scrollX` changes.
+    pub orig_box_x: f32,
+    pub orig_cb_x: f32,
+    pub orig_left: Option<f32>,
+    pub orig_right: Option<f32>,
+    pub baked_dx: f32,
 }
 
 impl StickyArea {
@@ -1016,19 +1024,41 @@ fn sticky_offset_for_node_in(
         let mut shifted_cb = s.cb_rect;
         shifted_cb[0] += parent_shift.0;
         shifted_cb[1] += parent_shift.1;
-        let (dx, dy) = sticky_offset(
+        let (_, dy) = sticky_offset(
             shifted_box,
             shifted_cb,
             s.top,
             s.bottom,
-            s.left,
-            s.right,
+            None,
+            None,
             s.rtl,
-            scroll_x,
+            0.0,
             scroll_y,
             s.viewport[0],
             s.viewport[1],
         );
+        let dx = if s.orig_left.is_some() || s.orig_right.is_some() {
+            let mut h_box = s.box_rect;
+            h_box[0] = s.orig_box_x + parent_shift.0;
+            let mut h_cb = s.cb_rect;
+            h_cb[0] = s.orig_cb_x + parent_shift.0;
+            let (dx_now, _) = sticky_offset(
+                h_box,
+                h_cb,
+                None,
+                None,
+                s.orig_left,
+                s.orig_right,
+                s.rtl,
+                scroll_x,
+                0.0,
+                s.viewport[0],
+                s.viewport[1],
+            );
+            dx_now - s.baked_dx
+        } else {
+            0.0
+        };
         shifts[i] = (parent_shift.0 + dx, parent_shift.1 + dy);
     }
     shifts[target]
@@ -2496,10 +2526,12 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
     // Root-viewport horizontal sticky (`left`/`right`): since root `scroll_x`
     // is baked into `page_items`, resolve the horizontal axis here in
     // outer-to-inner order and clear `left`/`right` on `PushSticky`.
-    for rec in engine.sticky_areas.iter().rev() {
+    let mut horiz_sticky_meta: Vec<Option<(f32, f32, Option<f32>, Option<f32>, f32)>> = vec![None; engine.sticky_areas.len()];
+    for (idx, rec) in engine.sticky_areas.iter().enumerate().rev() {
         if let Some(&DisplayItem::PushSticky { box_rect, cb_rect, left, right, rtl, .. }) = page_items.get(rec.push_idx) {
             if left.is_some() || right.is_some() {
                 let (dx, _) = sticky_offset(box_rect, cb_rect, None, None, left, right, rtl, 0.0, 0.0, viewport.width, viewport.height);
+                horiz_sticky_meta[idx] = Some((box_rect[0] + scroll_x, cb_rect[0] + scroll_x, left, right, dx));
                 if let Some(sn) = rec.node {
                     let edges = sticky_stuck_edges(dx, 0.0, None, None, left, right);
                     if edges != 0 {
@@ -2526,31 +2558,44 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
     let root_scroll_y = resources.scroll.get(&Document::ROOT).map_or(0.0, |s| s.y);
     let sticky = std::mem::take(&mut engine.sticky_areas)
         .into_iter()
-        .filter_map(|rec| match page_items.get(rec.push_idx) {
-            Some(&DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl })
-                if top.is_some() || bottom.is_some() || left.is_some() || right.is_some() =>
-            {
-                if let Some(sn) = rec.node {
-                    let (dx, dy) = sticky_offset(box_rect, cb_rect, top, bottom, left, right, rtl, 0.0, root_scroll_y, viewport.width, viewport.height);
-                    let edges = sticky_stuck_edges(dx, dy, top, bottom, left, right);
-                    if edges != 0 {
-                        *engine.stuck_states.entry(sn).or_insert(0) |= edges;
+        .enumerate()
+        .filter_map(|(idx, rec)| {
+            let hmeta = horiz_sticky_meta[idx];
+            match page_items.get(rec.push_idx) {
+                Some(&DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl })
+                    if top.is_some() || bottom.is_some() || left.is_some() || right.is_some() || hmeta.is_some() =>
+                {
+                    if let Some(sn) = rec.node
+                        && (top.is_some() || bottom.is_some() || left.is_some() || right.is_some())
+                    {
+                        let (dx, dy) = sticky_offset(box_rect, cb_rect, top, bottom, left, right, rtl, 0.0, root_scroll_y, viewport.width, viewport.height);
+                        let edges = sticky_stuck_edges(dx, dy, top, bottom, left, right);
+                        if edges != 0 {
+                            *engine.stuck_states.entry(sn).or_insert(0) |= edges;
+                        }
                     }
+                    let (orig_box_x, orig_cb_x, orig_left, orig_right, baked_dx) =
+                        hmeta.unwrap_or((box_rect[0] + scroll_x, cb_rect[0] + scroll_x, left, right, 0.0));
+                    Some(StickyArea {
+                        box_rect,
+                        cb_rect,
+                        top,
+                        bottom,
+                        left,
+                        right,
+                        rtl,
+                        viewport: [viewport.width, viewport.height],
+                        links: rec.links,
+                        boxes: rec.boxes,
+                        orig_box_x,
+                        orig_cb_x,
+                        orig_left,
+                        orig_right,
+                        baked_dx,
+                    })
                 }
-                Some(StickyArea {
-                    box_rect,
-                    cb_rect,
-                    top,
-                    bottom,
-                    left,
-                    right,
-                    rtl,
-                    viewport: [viewport.width, viewport.height],
-                    links: rec.links,
-                    boxes: rec.boxes,
-                })
+                _ => None,
             }
-            _ => None,
         })
         .collect();
     let mut page_items = place_fixed(page_items, &mut fixed_layers);
