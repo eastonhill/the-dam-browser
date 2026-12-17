@@ -26626,14 +26626,17 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     const ml = parseMargin(style(el, 'scroll-margin-left'));
     let x = r[0] - ml, y = r[1] - mt;
     const ew = Math.max(0, r[2] + ml + mr), eh = Math.max(0, r[3] + mt + mb);
-    let pos = style(el, 'position');
-    for (let p = el.parentNode; p && p.nodeType === 1 && !isPage(p); p = p.parentNode) {
+    let pos = null;
+    const rootEl = documentObject.documentElement;
+    const bodyEl = documentObject.body;
+    for (let p = el.parentNode; p && p._kind === 1 && p !== bodyEl && p !== rootEl; p = p.parentNode) {
+      const before = host.elementScroll(p._id);
+      if (before[1] <= 0 && before[4] <= 0) continue;
+      if (pos === null) pos = style(el, 'position');
       const transformed = style(p, 'transform') !== 'none';
       if (pos === 'fixed' && !transformed) continue;
       if (pos === 'absolute' && !transformed && style(p, 'position') === 'static') continue;
       pos = style(p, 'position');
-      const before = host.elementScroll(p._id);
-      if (before[1] <= 0 && before[4] <= 0) continue;
       const box = host.rect(p._id);
       if (!box) continue;
       const bl = borderWidth(p, 'left'), bt = borderWidth(p, 'top');
@@ -26650,10 +26653,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       x -= after[3] - before[3];
       y -= after[0] - before[0];
     }
-    if (pos === 'fixed') return;
+    if (pos === 'fixed' || (pos === null && style(el, 'position') === 'fixed')) return;
     const [vw, vh] = host.viewport();
     const [sx, sy] = [host.scrollX(), host.scroll()];
-    const rootEl = documentObject.documentElement;
     const pt = rootEl ? parsePad(style(rootEl, 'scroll-padding-top'), vh) : 0;
     const pr = rootEl ? parsePad(style(rootEl, 'scroll-padding-right'), vw) : 0;
     const pb = rootEl ? parsePad(style(rootEl, 'scroll-padding-bottom'), vh) : 0;
@@ -29080,15 +29082,26 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     // Aborted when any of `signals` is (DOM, "create a dependent abort
     // signal"): it follows their sources, never other dependent signals.
     static any(signals) {
-      const result = new AbortSignal(), list = Array.from(signals);
-      const done = list.find(s => s.aborted);
-      if (done) { result.aborted = true; result.reason = done.reason; return result; }
-      result._sources = [];
-      for (const s of list) {
-        for (const source of s._sources || [s]) {
-          if (result._sources.includes(source)) continue;
-          result._sources.push(source);
-          (source._dependents || (source._dependents = [])).push(result);
+      const result = new AbortSignal();
+      const list = Array.isArray(signals) ? signals : Array.from(signals);
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].aborted) { result.aborted = true; result.reason = list[i].reason; return result; }
+      }
+      const srcs = [];
+      result._sources = srcs;
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const sub = s._sources;
+        if (sub) {
+          for (let j = 0; j < sub.length; j++) {
+            const source = sub[j];
+            if (srcs.includes(source)) continue;
+            srcs.push(source);
+            (source._dependents || (source._dependents = [])).push(result);
+          }
+        } else if (!srcs.includes(s)) {
+          srcs.push(s);
+          (s._dependents || (s._dependents = [])).push(result);
         }
       }
       return result;
@@ -29108,24 +29121,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (signal.aborted) return;
     signal.aborted = true;
     signal.reason = abortReason(reason);
-    const dependents = [];
-    for (const d of signal._dependents || []) {
-      if (d.aborted) continue;
-      d.aborted = true; d.reason = signal.reason;
-      dependents.push(d);
+    const rawDeps = signal._dependents;
+    let dependents = null;
+    if (rawDeps && rawDeps.length) {
+      dependents = [];
+      for (let i = 0; i < rawDeps.length; i++) {
+        const d = rawDeps[i];
+        if (d.aborted) continue;
+        d.aborted = true; d.reason = signal.reason;
+        dependents.push(d);
+      }
     }
     let thrown = false, firstErr;
-    for (const s of [signal, ...dependents]) {
+    const runOne = s => {
       if (s._abortAlgos && s._abortAlgos.size) {
         const algos = Array.from(s._abortAlgos);
         s._abortAlgos.clear();
-        for (const algo of algos) {
-          try { algo(); } catch (e) { if (!thrown) { thrown = true; firstErr = e; } }
+        for (let i = 0; i < algos.length; i++) {
+          try { algos[i](); } catch (e) { if (!thrown) { thrown = true; firstErr = e; } }
         }
       }
-      const event = new Event('abort');
-      evSet(event, 'isTrusted', true);
-      s.dispatchEvent(event);
+      if (s._hasLis || s._onabort) {
+        const event = new Event('abort');
+        evSet(event, 'isTrusted', true);
+        s.dispatchEvent(event);
+      }
+    };
+    runOne(signal);
+    if (dependents) {
+      for (let i = 0; i < dependents.length; i++) runOne(dependents[i]);
     }
     if (thrown) throw firstErr;
   }
