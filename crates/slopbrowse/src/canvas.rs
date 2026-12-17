@@ -4664,18 +4664,88 @@ impl Canvas2D {
                 let r1_sq = (*r1) * (*r1);
                 let outer_transparent = concentric && stops[stops.len() - 1].1[3] <= 0.0;
                 let alpha = brush.alpha;
+                let all_opaque = concentric && alpha >= 1.0 && stops.iter().all(|s| s.1[3] >= 1.0);
                 let rgba = &mut self.image.rgba;
-                for y in fy0..fy1 {
+                let ix0 = (cx0.ceil() as usize).clamp(fx0, fx1);
+                let ix1 = (cx1.floor() as usize).clamp(ix0, fx1);
+                let iy0 = (cy0.ceil() as usize).clamp(fy0, fy1);
+                let iy1 = (cy1.floor() as usize).clamp(iy0, fy1);
+                if all_opaque && iy1 > iy0 && ix1 > ix0 {
+                    let mut lut = [[0u8; 4]; 256];
+                    for (k, entry) in lut.iter_mut().enumerate() {
+                        let c = stop_color(stops, k as f32 / 255.0);
+                        *entry = [
+                            (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            255,
+                        ];
+                    }
+                    let scale = inv_dr * 255.0;
+                    let bias = -(*r0) * scale + 0.5;
+                    let step_x = inv_m[0];
+                    let step_y = inv_m[1];
+                    for y in iy0..iy1 {
+                        let py = y as f32 + 0.5;
+                        let row = y * w * 4;
+                        let mut dx = (ix0 as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4] - c0.x;
+                        let mut dy = (ix0 as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5] - c0.y;
+                        let mut x = ix0;
+                        #[cfg(target_arch = "x86_64")]
+                        if is_x86_feature_detected!("sse2") {
+                            // SAFETY: SSE2 is guaranteed on x86_64 and verified above.
+                            unsafe {
+                                use std::arch::x86_64::*;
+                                let v_scale = _mm_set1_ps(scale);
+                                let v_bias = _mm_set1_ps(bias);
+                                let v_zero = _mm_setzero_ps();
+                                let v_max = _mm_set1_ps(255.0);
+                                let v_step4x = _mm_set1_ps(step_x * 4.0);
+                                let v_step4y = _mm_set1_ps(step_y * 4.0);
+                                let mut v_dx = _mm_set_ps(dx + step_x * 3.0, dx + step_x * 2.0, dx + step_x, dx);
+                                let mut v_dy = _mm_set_ps(dy + step_y * 3.0, dy + step_y * 2.0, dy + step_y, dy);
+                                let mut idxs = [0i32; 4];
+                                while x + 4 <= ix1 {
+                                    let d2 = _mm_add_ps(_mm_mul_ps(v_dx, v_dx), _mm_mul_ps(v_dy, v_dy));
+                                    let dist = _mm_sqrt_ps(d2);
+                                    let t = _mm_add_ps(_mm_mul_ps(dist, v_scale), v_bias);
+                                    let clamped = _mm_min_ps(_mm_max_ps(t, v_zero), v_max);
+                                    let vi = _mm_cvttps_epi32(clamped);
+                                    _mm_storeu_si128(idxs.as_mut_ptr() as *mut __m128i, vi);
+                                    let p = row + x * 4;
+                                    rgba[p..p + 4].copy_from_slice(&lut[idxs[0] as usize]);
+                                    rgba[p + 4..p + 8].copy_from_slice(&lut[idxs[1] as usize]);
+                                    rgba[p + 8..p + 12].copy_from_slice(&lut[idxs[2] as usize]);
+                                    rgba[p + 12..p + 16].copy_from_slice(&lut[idxs[3] as usize]);
+                                    v_dx = _mm_add_ps(v_dx, v_step4x);
+                                    v_dy = _mm_add_ps(v_dy, v_step4y);
+                                    x += 4;
+                                }
+                                dx += (x - ix0) as f32 * step_x;
+                                dy += (x - ix0) as f32 * step_y;
+                            }
+                        }
+                        while x < ix1 {
+                            let idx = ((dx * dx + dy * dy).sqrt() * scale + bias).clamp(0.0, 255.0) as usize;
+                            let p = row + x * 4;
+                            rgba[p..p + 4].copy_from_slice(&lut[idx]);
+                            dx += step_x;
+                            dy += step_y;
+                            x += 1;
+                        }
+                    }
+                }
+                let mut blend_radial_row = |y: usize, x_start: usize, x_end: usize| {
                     let yf = y as f32;
                     let cov_y = (cy1.min(yf + 1.0) - cy0.max(yf)).clamp(0.0, 1.0);
                     if cov_y <= 0.0 {
-                        continue;
+                        return;
                     }
                     let py = yf + 0.5;
                     let row = y * w * 4;
-                    let mut ux = (fx0 as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4];
-                    let mut uy = (fx0 as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5];
-                    for x in fx0..fx1 {
+                    let mut ux = (x_start as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4];
+                    let mut uy = (x_start as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5];
+                    for x in x_start..x_end {
                         let xf = x as f32;
                         let cov_x = (cx1.min(xf + 1.0) - cx0.max(xf)).clamp(0.0, 1.0);
                         let cov = cov_x * cov_y;
@@ -4708,6 +4778,28 @@ impl Canvas2D {
                         }
                         ux += inv_m[0];
                         uy += inv_m[1];
+                    }
+                };
+                if all_opaque && iy1 > iy0 && ix1 > ix0 {
+                    if fy0 < iy0 {
+                        blend_radial_row(fy0, fx0, fx1);
+                    }
+                    if fy1 > iy1 {
+                        blend_radial_row(iy1, fx0, fx1);
+                    }
+                    if fx0 < ix0 {
+                        for y in iy0..iy1 {
+                            blend_radial_row(y, fx0, ix0);
+                        }
+                    }
+                    if fx1 > ix1 {
+                        for y in iy0..iy1 {
+                            blend_radial_row(y, ix1, fx1);
+                        }
+                    }
+                } else {
+                    for y in fy0..fy1 {
+                        blend_radial_row(y, fx0, fx1);
                     }
                 }
                 self.mark_dirty();
