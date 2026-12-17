@@ -137,10 +137,12 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "$REPO"
           else
             gh release create "$TAG" dist/* \
+              -R "$REPO" \
               --title "The Dam Browser ${TAG}" \
               $PRERELEASE_FLAG \
               --generate-notes

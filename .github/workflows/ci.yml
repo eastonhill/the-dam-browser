@@ -40,7 +40,7 @@ jobs:
 
       - name: Run browser UI & profile unit tests
         run: >
-          cargo test -p slopbrowse --
+          cargo test -p slopbrowse --bin slopbrowse --
           update::tests
           profile::tests
           settings::tests
