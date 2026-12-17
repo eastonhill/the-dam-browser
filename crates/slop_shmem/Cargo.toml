@@ -1,0 +1,7 @@
+[package]
+name = "slop_shmem"
+description = "Shared Data Blocks: memory shared between agents on other threads, with atomics and waiter lists"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

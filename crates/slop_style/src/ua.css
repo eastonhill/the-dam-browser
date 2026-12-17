@@ -1,0 +1,134 @@
+/* The user-agent style sheet: a subset of the HTML Standard's "Rendering" section. */
+
+html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend,
+listing, main, p, plaintext, pre, search, xmp, details, summary, article, aside, h1, h2, h3, h4, h5, h6,
+hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, optgroup, option { display: block; }
+
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template,
+title, source, track, [hidden]:not([hidden=until-found i]), dialog:not([open]),
+input[type=hidden i] { display: none; }
+
+html { color: CanvasText; }
+body { margin: 8px; }
+
+p, blockquote, figure, listing, plaintext, pre, xmp, dl, ol, ul, menu, dir { margin-block: 1em; }
+blockquote, figure { margin-inline: 40px; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; counter-reset: list-item; }
+ol[reversed] { counter-reset: reversed(list-item); }
+ol { list-style-type: decimal; }
+ul, menu, dir { list-style-type: disc; }
+:is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: circle; }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: square; }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) { margin-block: 0; }
+li { display: list-item; text-align: match-parent; }
+
+h1 { margin-block: 0.67em; margin-inline: 0; font-size: 2em; }
+h2 { margin-block: 0.83em; margin-inline: 0; font-size: 1.5em; }
+h3 { margin-block: 1em; margin-inline: 0; font-size: 1.17em; }
+h4 { margin-block: 1.33em; margin-inline: 0; font-size: 1em; }
+h5 { margin-block: 1.67em; margin-inline: 0; font-size: 0.83em; }
+h6 { margin-block: 2.33em; margin-inline: 0; font-size: 0.67em; }
+:is(article, aside, nav, section) h1 { margin-block: 0.83em; margin-inline: 0; font-size: 1.5em; }
+h1, h2, h3, h4, h5, h6, th { font-weight: bold; }
+b, strong { font-weight: bolder; }
+i, cite, em, var, dfn, address { font-style: italic; }
+pre, listing, plaintext, xmp, code, kbd, samp, tt { font-family: monospace; }
+pre, listing, plaintext, xmp, textarea { white-space: pre; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+:link { color: LinkText; }
+:any-link { text-decoration: underline; }
+mark { background-color: yellow; color: black; }
+abbr[title], acronym[title] { text-decoration: underline dotted; }
+small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+big { font-size: larger; }
+center { text-align: -webkit-center; }
+nobr { white-space: nowrap; }
+
+table { display: table; border-spacing: 2px; box-sizing: border-box; }
+caption { display: table-caption; text-align: center; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: inherit; }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px; }
+th { text-align: center; }
+
+hr { color: gray; border-style: inset; border-width: 1px; margin: 0.5em auto; }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
+legend { padding: 0 2px; }
+
+input, select, button, textarea, img, video, iframe, canvas, embed, object, svg, mspace { display: inline-block; }
+input, select, button, textarea, meter, progress { appearance: auto; }
+[inert] { interactivity: inert !important; }
+video { object-fit: contain; }
+/* Text track cues over a video (WebVTT 7.4), drawn from the video's shadow
+   tree (texttrack.js): the overlay fills the video's picture, a cue's text
+   is 5% of its height (set by the script), white on translucent black. */
+[x-slop-cue=overlay] { display: block; position: relative; overflow: hidden; pointer-events: none; font: 16px sans-serif; color: white; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; text-shadow: none; }
+[x-slop-cue=cue] { display: block; unicode-bidi: plaintext; overflow-wrap: break-word; white-space: pre-line; background: none !important; background-color: transparent !important; background-image: none !important; }
+[x-slop-cue=bg] { background: rgba(0, 0, 0, 0.8); outline: none !important; opacity: 1 !important; }
+[x-slop-cue=lines] { position: absolute; display: flex; align-items: flex-start; }
+[x-slop-cue=region] { position: absolute; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; overflow-wrap: break-word; }
+/* Controls paint their own text colour with their face (CSS Color 4 §6.2 pairs
+   Field with FieldText, ButtonFace with ButtonText), so a page's inherited
+   light text does not land on a light control. */
+input, select, textarea { border: 1px solid #767676; color: FieldText; background-color: Field; }
+input[type=button i], input[type=submit i], input[type=reset i], input[type=color i] { color: ButtonText; background-color: ButtonFace; border-color: ButtonBorder; }
+select, input[type=checkbox i], input[type=radio i] { box-sizing: border-box; }
+input[type=image i] { border: none; background-color: transparent; padding: 0; }
+button { box-sizing: border-box; padding: 1px 6px; border: 1px solid ButtonBorder; color: ButtonText; background-color: ButtonFace; text-align: center; }
+:fullscreen { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; box-sizing: border-box; z-index: 2147483647; }
+iframe { border: 2px inset #c0c0c0; }
+
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; cursor: pointer; counter-increment: list-item 0; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+details::details-content { display: block; }
+details:not([open])::details-content { content-visibility: hidden; }
+
+/* Shadow DOM: a slot is replaced by what is assigned to it. */
+slot { display: contents; }
+
+/* Bidirectional text (15.3.5); `direction` itself comes from the `dir` hint. */
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr,
+legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2,
+h3, h4, h5, h6, hgroup, nav, section, search, table, caption, colgroup, col,
+thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li,
+bdi, output, [dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
+textarea[dir=auto i], pre[dir=auto i] { unicode-bidi: plaintext; }
+input[type=tel i]:dir(ltr) { direction: ltr; }
+
+/* Popovers (HTML 15.3.3 and 6.12): hidden until shown, then above the page, centred. */
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+dialog:popover-open { display: block; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+[popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: #000; background-color: #fff; z-index: 2147483647; }
+/* Dialogs (HTML 15.3.3): centred across the page; a modal one is fixed to
+   the viewport and, standing in for the top layer, above everything. */
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: #fff; color: #000; }
+dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); z-index: 2147483647; }
+
+/* Focus ring for keyboard navigation (HTML 15.3.1). */
+:focus-visible { outline: 2px auto #1a73e8; outline-offset: 1px; }
+
+/* CSS View Transitions 1 §4.1 */
+:root { view-transition-name: root; }
+::view-transition { position: absolute; inset: 0; }
+::view-transition-group(*) { position: absolute; top: 0; left: 0; animation-duration: 0.25s; animation-fill-mode: both; }
+::view-transition-image-pair(*) { position: absolute; inset: 0; animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit; }
+::view-transition-old(*), ::view-transition-new(*) { position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto; animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit; }
+
+/* CSS Ruby Layout 1 Appendix A / HTML 15.3.1 */
+ruby { display: ruby; }
+rb { display: ruby-base; }
+rt { display: ruby-text; font-size: 50%; line-height: 1.2; text-emphasis: none; }
+rbc { display: ruby-base-container; }
+rtc { display: ruby-text-container; font-size: 50%; line-height: 1.2; text-emphasis: none; }
+rtc > rt { font-size: 100%; }

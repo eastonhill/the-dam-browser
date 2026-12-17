@@ -1,0 +1,8 @@
+[package]
+name = "slop_js"
+description = "ECMAScript engine: lexer, parser, bytecode VM, garbage-collected heap and built-ins, from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_shmem = { path = "../slop_shmem" }

@@ -1,0 +1,7 @@
+[package]
+name = "slop_url"
+description = "URL parsing (WHATWG URL Standard)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

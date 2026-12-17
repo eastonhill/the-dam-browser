@@ -1,0 +1,7 @@
+[package]
+name = "slop_html"
+description = "HTML tokenizer, tree builder and DOM, after the WHATWG HTML Standard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

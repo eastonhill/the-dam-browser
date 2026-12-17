@@ -1,0 +1,19 @@
+[package]
+name = "slop_net"
+description = "HTTP/1.1 and HTTP/2 client written from scratch (keep-alive, cookies, cache, text encodings); TLS is pluggable"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["rustls"]
+# The default TLS backend. Turn it off (`default-features = false`) and pass
+# your own `TlsConnector` to `Client::with_tls` to use a home-grown TLS stack.
+rustls = ["dep:rustls", "dep:webpki-roots", "dep:slop_quic"]
+
+[dependencies]
+slop_url = { path = "../slop_url" }
+slop_deflate = { path = "../slop_deflate" }
+slop_brotli = { path = "../slop_brotli" }
+slop_quic = { path = "../slop_quic", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }

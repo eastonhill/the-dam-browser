@@ -1,0 +1,7 @@
+[package]
+name = "slop_deflate"
+description = "DEFLATE, zlib and gzip (RFC 1950-1952) decoder and compressor, from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

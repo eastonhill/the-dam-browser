@@ -1,0 +1,9 @@
+[package]
+name = "slop_quic"
+description = "QUIC v1 (RFC 9000/9001/9002), QPACK (RFC 9204), and HTTP/3 (RFC 9114) written from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"

@@ -1,0 +1,56 @@
+const log = [];
+const p = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = e => { e.preventDefault(); no(r.error); }; });
+const done = tx => new Promise((ok, no) => { tx.oncomplete = () => ok('complete'); tx.onabort = () => ok('abort'); });
+(async () => {
+  const open = indexedDB.open('db', 2);
+  open.onupgradeneeded = e => {
+    const db = open.result;
+    log.push('up' + e.oldVersion + '>' + e.newVersion);
+    const people = db.createObjectStore('people', { keyPath: 'id', autoIncrement: true });
+    people.createIndex('byAge', 'age');
+    people.createIndex('byMail', 'mail', { unique: true });
+    people.createIndex('tags', 'tags', { multiEntry: true });
+    db.createObjectStore('kv');
+    people.add({ name: 'Ada', age: 36, mail: 'a@x', tags: ['x', 'y'] });
+  };
+  const db = await p(open);
+  log.push(db.version, Array.from(db.objectStoreNames).join(), db.objectStoreNames.contains('kv'));
+  let tx = db.transaction(['people', 'kv'], 'readwrite');
+  const people = tx.objectStore('people'), kv = tx.objectStore('kv');
+  log.push(await p(people.add({ name: 'Bo', age: 20, mail: 'b@x', tags: ['y'] })));
+  log.push(await p(people.put({ id: 10, name: 'Cy', age: 36, mail: 'c@x', tags: [] })));
+  log.push(await p(people.add({ name: 'Di', age: 50, mail: 'd@x' })));
+  kv.put(new Uint8Array([1, 2]), 'bytes'); kv.put({ when: new Date(5) }, [1, 'a']); kv.put('v', 3);
+  log.push(await p(people.add({ id: 10 })).catch(e => e.name));
+  log.push(await p(people.add({ name: 'Dup', mail: 'b@x' })).catch(e => e.name));
+  log.push(await done(tx));
+  tx = db.transaction('people');
+  const s = tx.objectStore('people');
+  log.push((await p(s.get(2))).name, await p(s.count()), (await p(s.getAll(IDBKeyRange.bound(2, 10)))).map(x => x.name).join(''), (await p(s.getAllKeys())).join());
+  log.push((await p(s.index('byAge').getAll(36))).map(x => x.name).join(''), await p(s.index('byMail').getKey('d@x')), await p(s.index('tags').count('y')), await p(s.index('byAge').count(IDBKeyRange.lowerBound(36, true))));
+  const seen = [];
+  await new Promise(ok => { s.index('byAge').openCursor(null, 'prev').onsuccess = e => { const c = e.target.result; if (!c) return ok(); seen.push(c.key + c.value.name + c.primaryKey); c.continue(); }; });
+  log.push(seen.join());
+  try { s.put({}); } catch (e) { log.push(e.name); }
+  await done(tx);
+  tx = db.transaction('kv', 'readwrite');
+  const k = tx.objectStore('kv');
+  log.push((await p(k.getAllKeys())).map(x => JSON.stringify(x)).join(), (await p(k.get([1, 'a']))).when.getTime(), (await p(k.get('bytes'))).length);
+  k.clear(); log.push(await p(k.count()));
+  tx.abort();
+  log.push(await done(tx).catch(() => 'x'));
+  tx = db.transaction('kv');
+  log.push(await p(tx.objectStore('kv').count()));
+  const del = [];
+  tx = db.transaction('people', 'readwrite');
+  await new Promise(ok => { tx.objectStore('people').openCursor().onsuccess = e => { const c = e.target.result; if (!c) return ok(); if (c.value.age === 36) c.delete(); else c.update(Object.assign(c.value, { age: 1 })); c.continue(); }; });
+  log.push((await p(tx.objectStore('people').getAll())).map(x => x.name + x.age).join());
+  db.close();
+  const again = indexedDB.open('db', 3);
+  again.onupgradeneeded = e => { log.push('up' + e.oldVersion); again.result.deleteObjectStore('kv'); again.transaction.objectStore('people').deleteIndex('tags'); };
+  const db2 = await p(again);
+  log.push(Array.from(db2.objectStoreNames).join(), Array.from(db2.transaction('people').objectStore('people').indexNames).join(), (await indexedDB.databases()).filter(d => d.name === 'db').map(d => d.name + d.version).join(), indexedDB.cmp([1], 'a'), indexedDB.cmp(2, 2));
+  log.push(await p(indexedDB.open('db', 1)).catch(e => e.name));
+  try { db2.transaction('nope'); } catch (e) { log.push(e.name); }
+  document.title = log.join(' ');
+})().catch(e => { document.title = 'ERROR ' + e + ' ' + (e && e.stack) + ' ' + log.join(' '); });

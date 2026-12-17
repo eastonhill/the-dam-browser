@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0-preview or v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          SLOP_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: cargo build --release -p slopbrowse --bin slopbrowse
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./target/release/slopbrowse --version
+          SLOP_NO_JS=1 ./target/release/slopbrowse --dump "data:text/html,<h1>ok</h1>"
+
+      - name: Package tarball + checksum
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="the-dam-browser-${TAG}-linux-x86_64"
+          mkdir -p "dist/${STAGE}"
+          cp target/release/slopbrowse "dist/${STAGE}/slopbrowse"
+          cp README.md LICENSE icon.svg "dist/${STAGE}/"
+          chmod +x "dist/${STAGE}/slopbrowse"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          SLOP_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: cargo build --release -p slopbrowse --bin slopbrowse
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          .\target\release\slopbrowse.exe --version
+          $env:SLOP_NO_JS = "1"
+          .\target\release\slopbrowse.exe --dump "data:text/html,<h1>ok</h1>"
+
+      - name: Package zip + checksum
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = "the-dam-browser-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist\$stage" | Out-Null
+          Copy-Item target\release\slopbrowse.exe "dist\$stage\slopbrowse.exe"
+          Copy-Item README.md, LICENSE, icon.svg "dist\$stage\"
+          Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip" -Force
+          $hash = (Get-FileHash "dist\$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "dist\$stage.zip.sha256"
+          Get-ChildItem dist\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "The Dam Browser ${TAG}" \
+              $PRERELEASE_FLAG \
+              --generate-notes
+          fi

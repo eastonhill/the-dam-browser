@@ -1,0 +1,11 @@
+[package]
+name = "slop_font"
+description = "TrueType/OpenType parser, text shaper and anti-aliased glyph rasterizer, from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_brotli = { path = "../slop_brotli" }
+slop_deflate = { path = "../slop_deflate" }
+# PNG decoding for colour emoji bitmaps (CBDT, sbix).
+slop_image = { path = "../slop_image" }

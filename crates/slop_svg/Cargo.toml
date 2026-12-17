@@ -1,0 +1,13 @@
+[package]
+name = "slop_svg"
+description = "SVG rendering: paths, shapes, strokes, text, transforms, paint servers, clipping and masking"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_html = { path = "../slop_html" }
+slop_css = { path = "../slop_css" }
+slop_style = { path = "../slop_style" }
+slop_image = { path = "../slop_image" }
+slop_font = { path = "../slop_font" }
+slop_gfx = { path = "../slop_gfx" }

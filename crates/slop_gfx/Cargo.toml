@@ -1,0 +1,8 @@
+[package]
+name = "slop_gfx"
+description = "Software canvas and text drawing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_font = { path = "../slop_font" }

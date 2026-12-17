@@ -1,0 +1,7 @@
+[package]
+name = "slop_adblock"
+description = "A content blocker: Adblock Plus filter lists (network rules and element hiding), written from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: Build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check entire workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run core crate tests
+        run: >
+          cargo test
+          -p slop_url
+          -p slop_html
+          -p slop_css
+          -p slop_deflate
+          -p slop_brotli
+          -p slop_adblock
+          -p slop_ipc
+
+      - name: Run browser UI & profile unit tests
+        run: >
+          cargo test -p slopbrowse --
+          update::tests
+          profile::tests
+          settings::tests
+          menu::tests
+          chrome::tests

@@ -1,0 +1,7 @@
+[package]
+name = "slop_ipc"
+description = "Zero-dependency IPC, framing, and shared-memory buffers for SlopBrowse multi-process architecture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

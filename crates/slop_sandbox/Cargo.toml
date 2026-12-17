@@ -1,0 +1,7 @@
+[package]
+name = "slop_sandbox"
+description = "Zero-dependency OS process sandbox (Linux Landlock/seccomp-bpf/namespaces and Windows Job/Mitigations) for SlopBrowse"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

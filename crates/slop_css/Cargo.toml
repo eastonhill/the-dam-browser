@@ -1,0 +1,8 @@
+[package]
+name = "slop_css"
+description = "CSS syntax, selectors and media queries"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_html = { path = "../slop_html" }

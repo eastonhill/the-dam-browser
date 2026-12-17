@@ -1,0 +1,8 @@
+[package]
+name = "slop_wasm"
+description = "WebAssembly: binary decoder, validator and interpreter, from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_shmem = { path = "../slop_shmem" }

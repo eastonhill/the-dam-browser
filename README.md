@@ -12,6 +12,8 @@
 <p align="center">
   <a href="https://github.com/eastonhill/the-dam-browser/releases"><strong>Download Latest Release</strong></a>
   &nbsp;·&nbsp;
+  <a href="#build-from-source">Build from source</a>
+  &nbsp;·&nbsp;
   <a href="#where-we-shine-vs-where-we-suck">Where we shine / suck</a>
   &nbsp;·&nbsp;
   <a href="#conformance--benchmarks">Benchmarks</a>
@@ -23,11 +25,11 @@
 
 > [!WARNING]
 > **Fair warning — experimental & unaudited.**
-> Tabs and cross-site iframes run in OS-sandboxed per-site renderer processes by default (`Landlock`/`seccomp-bpf` on Linux, lockdown-level restricted low-integrity token + Job Object on Windows, plus an isolated `--media-process`), **but** TDB's custom Rust/JS/JIT/Wasm engines have **not** undergone a third-party security audit. Keep it for exploration, testing, and tinkering — **not** online banking, sensitive logins, or daily-driver passwords yet.
+> Tabs and cross-site iframes run in OS-sandboxed per-site renderer processes by default (`Landlock`/`seccomp-bpf` on Linux, lockdown-level restricted low-integrity token + Job Object on Windows, plus an isolated `--media-process`), **but** TDB's custom Rust/JS/JIT/Wasm engines have **not** undergone a third-party security audit. Keep it for exploration, testing, and tinkering — **not** online banking, sensitive logins, or daily-driver passwords yet. See [SECURITY.md](SECURITY.md).
 
 > [!NOTE]
 > **100% open about being AI slop.**
-> No pretending this is artisanal hand-carved C++: virtually all **~609,500 lines** across **22 Rust crates** (~1,700 commits) were written by AI coding agents steered by a human, verified against official conformance suites (`test262`, `web-platform-tests`, `html5lib`), external open-source benchmarks, and real websites rather than line-by-line human code review.
+> No pretending this is artisanal hand-carved C++: virtually all **~610,000 lines** across **22 Rust crates** were written by AI coding agents steered by a human, verified against official conformance suites (`test262`, `web-platform-tests`, `html5lib`), external open-source benchmarks, and real websites rather than line-by-line human code review.
 
 ---
 
@@ -36,14 +38,31 @@
 An open web needs independent browser engines, not just more skins on top of Blink and V8. Like fellow independent efforts such as Ladybird and Servo, **The Dam Browser (TDB)** runs on its own from-scratch stack rather than wrapping Chromium, WebKit, or Gecko:
 
 - **The Dam Browser (TDB)** is the browser you download and run — beaver branding, themes, UI, and a built-in content dam (ad & tracker blocker).
-- **SlopBrowse** is the independent Rust browser engine underneath (`22` crates covering HTTP/1.1–HTTP/3 + QUIC, HTML5, CSS, layout, JS + two-tier JIT, WebAssembly, GPU compositing, media codecs, and OS sandboxing) — think Chrome vs. Chromium.
+- **SlopBrowse** is the independent Rust browser engine underneath (`22` crates in `crates/` covering HTTP/1.1–HTTP/3 + QUIC, HTML5, CSS, layout, JS + two-tier JIT, WebAssembly, GPU compositing, media codecs, and OS sandboxing) — think Chrome vs. Chromium.
 - **Says what it is:** TDB identifies honestly and never spoofs Chrome's User-Agent to sneak past bot checks.
 
-## Download & Source Code
+## Download & Build from Source
 
-Pre-built binaries for **Linux** and **Windows** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases).
+Pre-built binaries for **Linux (x86_64)** and **Windows (x86_64)** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases).
 
-**Open source soon:** The full Rust source code will be published as open source right here once the codebase has been tidied up a bit. Until then, this repository hosts pre-built releases and documentation.
+### Build from source
+
+Requires a current stable Rust toolchain (edition 2024):
+
+```sh
+git clone https://github.com/eastonhill/the-dam-browser.git
+cd the-dam-browser
+cargo build --release
+./target/release/slopbrowse https://example.com
+```
+
+Run tests:
+
+```sh
+cargo test -p slopbrowse
+```
+
+On Linux, X11/Wayland, OpenGL/EGL, PulseAudio/PipeWire, and FFmpeg (`libavcodec` for H.264/AAC) are loaded dynamically at runtime if present — no extra system `-dev` packages are required to build.
 
 ---
 
@@ -54,14 +73,14 @@ Pre-built binaries for **Linux** and **Windows** are published under [**Releases
 | **100.000% core `test262`** (`42,115 / 42,115`, **0 failures**) & **99.7% `intl402`**, **100% `html5lib-tests`**, **100% Wasm GC & JSPI**, **100% `IdnaTestV2`** (Unicode 17/18). | **No third-party security audit**, no HSTS preload list, no signed auto-updates, no continuous fuzzing yet. |
 | **Own two-tier x86-64 JS JIT** (Baseline + Optimizing): `slop_js` bench down to **0.25 s** (14.3× faster than start), beats Node v24 V8 geomean on `compare.js` (`0.70×` / `1.43×` faster), and beats Chrome on **DBMonster** (**60.9 vs. 50.1 fps**) and several **WebKit Layout** float/deep-nesting benchmarks (up to 9.4× faster). | **Heavy real-world JS/framework benchmarks still trail Chrome hard:** on Linux, **Speedometer 3** is **~1.0** vs. Chrome's **19.6** (~20× gap), **StyleBench 0.4** is ~9× slower, and **Octane 2.0** (11-subtest subset) is **1,710** vs. Chrome's **64,854** (polymorphic OOP/hot loops). |
 | **Full modern network stack from scratch:** HTTP/1.1, HTTP/2, **and QUIC v1 / QPACK / HTTP/3 with 0-RTT** (`slop_quic`, zero extra Cargo deps beyond `rustls`), plus native ad & tracker blocking (`EasyList`, `EasyPrivacy`, element hiding). | **Bot walls & web compat gaps:** Google Search and Cloudflare-gated sites treat TDB as a bot; full WPT `css/` is **65.2%** (Dec 14 sweep; several subdirs now 86–98%) and Interop 2023–2026 sits at **47–67%** — plenty of edge cases remain. |
-| **Small, fast & multi-process sandboxed:** ~36 MB release binary (incl. debuginfo, ~29× smaller than Chrome's install dir), **8.0× faster** minimal cold start (`82 ms` vs. `662 ms`), per-site OS-sandboxed renderers, OOPIFs, isolated `--media-process`, and ChaCha20-Poly1305 encrypted cookie storage. | **Missing platform features:** no WebGL 2 / WebGPU, no WebRTC / WebTransport, no full background Service Workers, no browser extensions, no DRM, and no macOS build yet. |
-| **Real modern web, 600-app stress suite & media:** 37/37 checked real-world site tasks passing, **600** stress/compat apps tested head-to-head against Chrome, YouTube plays with synced audio (own VP9 + Opus via MSE), Web Audio 1.1 (**97.8%** WPT subtests), and AVIF/HEIC/JPEG XL image decoding. | **Not a daily driver yet** — YouTube watch pages still take patience, some GPU/WGL drivers have rough edges, and it remains a fast-moving engineering experiment. |
+| **Small, fast & multi-process sandboxed:** ~17 MB compressed release archive (~29× smaller than Chrome's install dir), **8.0× faster** minimal cold start (`82 ms` vs. `662 ms`), per-site OS-sandboxed renderers, OOPIFs, isolated `--media-process`, and ChaCha20-Poly1305 encrypted cookie storage. | **Missing platform features:** no WebGL 2 / WebGPU, no WebRTC / WebTransport, no full background Service Workers, no browser extensions, no DRM, and no macOS build yet. |
+| **Real modern web, 780-app stress suite & media:** 37/37 checked real-world site tasks passing, **780** stress/compat apps tested head-to-head against Chrome, YouTube plays with synced audio (own VP9 + Opus via MSE), Web Audio 1.1 (**97.8%** WPT subtests), and AVIF/HEIC/JPEG XL image decoding. | **Not a daily driver yet** — YouTube watch pages still take patience, some GPU/WGL drivers have rough edges, and it remains a fast-moving engineering experiment. |
 
 ---
 
 ## Conformance & Benchmarks
 
-Measured against official suites and external open-source benchmarks (as of **Dec 16–17, 2026**, ~1,700 commits):
+Measured against official suites and external open-source benchmarks (as of **Dec 16–17, 2026**):
 
 ### Standards & Conformance
 
@@ -78,7 +97,7 @@ Measured against official suites and external open-source benchmarks (as of **De
 | **WPT** | `webaudio` (HTTPS) | **83.3%** files · **97.8%** subtests (5,654/5,783; `audioworklet` 96.0%) |
 | **WPT** | Full `css/` sweep (35,722 tests, Dec 14) | **65.2%** (22,318 pass, 0 crashes) |
 | **Interop** | 2023 / 2024 / 2025 / 2026 (Dec 14) | **67.4% / 63.7% / 50.6% / 47.1%** |
-| **Real-world corpus** | 38 sites (Dec 14) + 600-app stress suite (Dec 17) | **37 / 37** checked site tasks (100%) · **Milestone 600** stress apps |
+| **Real-world corpus** | 38 sites (Dec 14) + 780-app stress suite (Dec 17) | **37 / 37** checked site tasks (100%) · **780** stress apps |
 
 ### Performance vs. Chrome & Node (V8)
 
@@ -96,7 +115,7 @@ Measured against official suites and external open-source benchmarks (as of **De
 
 ## Inside the SlopBrowse Engine
 
-Everything is home-made across **22 Rust crates** (~609,500 lines of Rust + JS):
+Everything is home-made across **22 Rust crates** (`crates/`):
 
 - **Networking & Blocking:** URL Standard (Unicode 17/18 UTS #46 IDNA, `URLPattern`), HTTP/1.1, HTTP/2 (ALPN, dynamic HPACK), **QUIC v1 + QPACK + HTTP/3 with 0-RTT** (`slop_quic`), own DEFLATE/gzip & Brotli decoders, WebSocket, SSE, cookies (PSL, schemeful `SameSite`, CHIPS), HTTP cache, and Adblock Plus filter engine (`EasyList`, `EasyPrivacy`, regional lists, element hiding).
 - **HTML, CSS & Layout:** WHATWG HTML5 & XML parser + arena DOM, CSS Syntax 3 (`:has()`, `@layer`, `@container` incl. `style()`/`scroll-state()`, `@scope`, `@starting-style`, Anchor Positioning, View Transitions 1 & 2, CSS Gaps), Cascade (`oklch`/`lab`/`display-p3`, `color-mix()`, `contrast-color()`, `calc()`, Typed OM), Block/Inline/Floats/Flexbox/Grid/Subgrid/Tables/Multi-column/Fragmentation/Vertical writing modes/Bidi.
@@ -110,6 +129,10 @@ Only minimal cryptography and OS/hardware glue:
 - **TLS:** [`rustls`](https://github.com/rustls/rustls) + `webpki-roots` (behind a swappable `TlsConnector` trait, also used by `slop_quic`)
 - **Windowing & Clipboard:** `winit`, `softbuffer` (software fallback), `arboard`
 - **Runtime OS libraries (loaded dynamically if present):** OpenGL/EGL/WGL, PulseAudio/PipeWire or WASAPI for audio, and FFmpeg / Media Foundation for patent-encumbered H.264 & AAC video/audio decoding (VP8, VP9, Opus, and Vorbis are decoded by our own code).
+
+## License
+
+Licensed under the [MIT License](LICENSE).
 
 ---
 

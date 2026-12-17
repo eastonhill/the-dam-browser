@@ -1,0 +1,7 @@
+[package]
+name = "slop_media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_image = { path = "../slop_image" }

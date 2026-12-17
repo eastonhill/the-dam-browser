@@ -1,0 +1,9 @@
+[package]
+name = "slop_style"
+description = "The cascade: computed styles for every element"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_css = { path = "../slop_css" }
+slop_html = { path = "../slop_html" }

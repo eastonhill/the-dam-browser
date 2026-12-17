@@ -1,0 +1,32 @@
+[package]
+name = "slopbrowse"
+description = "The SlopBrowse web browser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_html = { path = "../slop_html" }
+slop_css = { path = "../slop_css" }
+slop_style = { path = "../slop_style" }
+slop_layout = { path = "../slop_layout" }
+slop_url = { path = "../slop_url" }
+slop_net = { path = "../slop_net" }
+slop_gfx = { path = "../slop_gfx" }
+slop_gpu = { path = "../slop_gpu" }
+slop_image = { path = "../slop_image" }
+slop_js = { path = "../slop_js" }
+slop_svg = { path = "../slop_svg" }
+slop_deflate = { path = "../slop_deflate" }
+slop_brotli = { path = "../slop_brotli" }
+slop_media = { path = "../slop_media" }
+slop_wasm = { path = "../slop_wasm" }
+slop_adblock = { path = "../slop_adblock" }
+slop_ipc = { path = "../slop_ipc" }
+slop_sandbox = { path = "../slop_sandbox" }
+
+# Platform glue only: opening a window, presenting a pixel buffer, clipboard.
+winit = "0.30"
+softbuffer = "0.4"
+arboard = { version = "3", default-features = false }
+# Hardware-accelerated WebCrypto primitives (AES-GCM, SHA-2, HMAC, PBKDF2); already in Cargo.lock via rustls.
+ring = "0.17"

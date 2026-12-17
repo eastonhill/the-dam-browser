@@ -1,0 +1,8 @@
+[package]
+name = "slop_image"
+description = "Image decoding (PNG, JPEG, GIF, BMP, ICO, WebP, TIFF, AVIF, HEIC, JPEG XL), from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_deflate = { path = "../slop_deflate" }

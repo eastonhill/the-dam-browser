@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebAssembly page test</title>
+<!-- A page that loads demo.wasm (built from demo/) the way generated glue
+     does (wasm-bindgen, Emscripten): instantiateStreaming with a fallback,
+     strings through memory with TextEncoder/TextDecoder, views that are
+     made again after memory grows. Each line says PASS or FAIL. -->
+<pre id="out">running</pre>
+<script>
+const lines = [];
+const check = (name, ok, detail) => lines.push(`${ok ? 'PASS' : 'FAIL'} ${name}${detail === undefined ? '' : ': ' + detail}`);
+let wasm, logged = [];
+let cachedU8 = null;
+const u8 = () => {
+  // A view goes stale (detached) when memory grows: make it again.
+  if (cachedU8 === null || cachedU8.byteLength === 0) cachedU8 = new Uint8Array(wasm.memory.buffer);
+  return cachedU8;
+};
+const dec = new TextDecoder('utf-8'), enc = new TextEncoder();
+const getString = (p, n) => dec.decode(u8().subarray(p, p + n));
+const passString = s => {
+  const bytes = enc.encode(s);
+  const p = wasm.alloc(bytes.length);
+  u8().set(bytes, p);
+  return [p, bytes.length];
+};
+const imports = { env: {
+  log: (p, n) => logged.push(getString(p, n)),
+  js_double: x => x * 2,
+} };
+
+async function load() {
+  // As wasm-bindgen's init: streaming when the server says application/wasm.
+  const response = fetch('demo.wasm');
+  try {
+    const { instance } = await WebAssembly.instantiateStreaming(response, imports);
+    check('instantiateStreaming', true);
+    return instance;
+  } catch (e) {
+    check('instantiateStreaming (falls back on a wrong MIME type)', e instanceof TypeError, String(e));
+    const bytes = await (await response).arrayBuffer();
+    const { instance, module } = await WebAssembly.instantiate(bytes, imports);
+    check('Module.exports lists', WebAssembly.Module.exports(module).some(e => e.name === 'grey' && e.kind === 'function'));
+    return instance;
+  }
+}
+
+load().then(instance => {
+  wasm = instance.exports;
+  check('exports', typeof wasm.grey === 'function' && wasm.memory instanceof WebAssembly.Memory);
+
+  const [p, n] = passString('Wörld');
+  wasm.greet(p, n);
+  const s = getString(wasm.out_ptr(), wasm.out_len());
+  check('strings through memory', s === 'Hello, Wörld! ünïcödé ✓', s);
+  check('import called from wasm', logged[0] === s);
+
+  check('calls into script', wasm.sum_doubles(100) === 10100, wasm.sum_doubles(100));
+  check('i64 as BigInt', wasm.mul64(123456789n, 1000000007n) === 123456789864197523n, String(wasm.mul64(123456789n, 1000000007n)));
+
+  // SIMD over pixels; compare with the same sum in script.
+  const count = 1003, px = wasm.alloc(count * 4);
+  const before = wasm.memory.buffer;
+  const img = new Uint8Array(wasm.memory.buffer, px, count * 4);
+  for (let i = 0; i < img.length; i++) img[i] = (i * 37 + 11) & 255;
+  const want = img.slice();
+  for (let i = 0; i < count; i++) {
+    const g = (want[i * 4] * 77 + want[i * 4 + 1] * 150 + want[i * 4 + 2] * 29) >> 8;
+    want[i * 4] = want[i * 4 + 1] = want[i * 4 + 2] = g;
+  }
+  wasm.grey(px, count);
+  const got = new Uint8Array(wasm.memory.buffer, px, count * 4);
+  let same = true;
+  for (let i = 0; i < want.length; i++) if (got[i] !== want[i]) { same = false; break; }
+  check('SIMD greyscale', same);
+  let h = 0x811c9dc5;
+  for (const b of want) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  check('checksum', wasm.fnv(px, count * 4) === h, `${wasm.fnv(px, count * 4)} vs ${h}`);
+
+  // Memory grows: the old buffer is detached, views are made again.
+  const pages = wasm.memory.buffer.byteLength / 65536;
+  const t0 = performance.now();
+  const primes = wasm.count_primes(5000000);
+  const ms = Math.round(performance.now() - t0);
+  check('primes below 5e6', primes === 348513, `${primes} in ${ms} ms`);
+  check('memory grew', wasm.memory.buffer.byteLength / 65536 > pages && before.byteLength === 0,
+    `${pages} -> ${wasm.memory.buffer.byteLength / 65536} pages`);
+
+  try {
+    wasm.checked_div(1, 0);
+    check('a panic traps', false);
+  } catch (e) {
+    check('a panic traps', e instanceof WebAssembly.RuntimeError, String(e));
+  }
+  check('after a trap', wasm.checked_div(84, 2) === 42);
+}).catch(e => check('load', false, String(e) + (e && e.stack ? '\n' + e.stack : ''))).finally(() => {
+  const fails = lines.filter(l => l.startsWith('FAIL')).length;
+  document.getElementById('out').textContent = lines.join('\n') + `\n${fails ? fails + ' FAILED' : 'ALL PASSED'}`;
+  document.title = fails ? 'FAIL' : 'PASS';
+});
+</script>

@@ -1,0 +1,552 @@
+//! What the browser remembers between runs: the pages visited (for the
+//! address bar's suggestions and the new tab page) and the open tabs (to
+//! restore them at the next start). Plain tab-separated text files in the
+//! profile directory, each written whole to a temporary file and renamed
+//! over the old one, so a crash mid-write cannot leave half a file.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Where the profile lives: `SLOP_PROFILE` if set, else the platform's
+/// per-user data directory. None when neither can be found.
+pub fn directory() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SLOP_PROFILE") {
+        return Some(PathBuf::from(dir));
+    }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return env("LOCALAPPDATA").map(|d| d.join("SlopBrowse"));
+    }
+    env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("slopbrowse"))
+}
+
+/// Write `contents` to `path` atomically: a temporary file next to it, then a rename.
+pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// How long ago `when` (seconds since 1970) was, in words.
+pub fn ago(when: u64) -> String {
+    ago_from(when, now())
+}
+
+/// Time bucket heading for `about:history` grouping.
+pub fn time_bucket(when: u64) -> &'static str {
+    let s = now().saturating_sub(when);
+    match s {
+        0..86_400 => "Idag",
+        86_400..172_800 => "Igår",
+        172_800..604_800 => "Senaste 7 dagarna",
+        _ => "Äldre",
+    }
+}
+
+fn ago_from(when: u64, now: u64) -> String {
+    let s = now.saturating_sub(when);
+    match s {
+        0..60 => "nyss".into(),
+        60..3600 => format!("{} min sedan", s / 60),
+        3600..86_400 => format!("{} tim sedan", s / 3600),
+        86_400..172_800 => "i går".into(),
+        _ => format!("{} dagar sedan", s / 86_400),
+    }
+}
+
+/// Tabs and newlines would break the line format.
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Visit {
+    pub url: String,
+    pub title: String,
+    pub visits: u32,
+    /// Seconds since 1970.
+    pub last: u64,
+}
+
+impl Visit {
+    /// "Frecency": often and recently visited pages first. Each visit
+    /// counts for less the longer ago the last one was (halving every two weeks).
+    pub fn score(&self, now: u64) -> f64 {
+        let days = now.saturating_sub(self.last) as f64 / 86_400.0;
+        self.visits as f64 * 0.5f64.powf(days / 14.0)
+    }
+}
+
+/// What kind of suggestion a row under the address bar represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SuggestionKind {
+    Tab,
+    Bookmark,
+    History,
+    Search,
+}
+
+/// A suggestion under the address field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    /// Already open in a tab (switch to it instead of loading it again).
+    pub tab: Option<usize>,
+    pub kind: SuggestionKind,
+}
+
+/// The URL without its scheme and a leading `www.`: what people type.
+pub fn typed_form(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.strip_prefix("www.").unwrap_or(rest)
+}
+
+/// Pages visited, by URL.
+#[derive(Default)]
+pub struct History {
+    visits: HashMap<String, Visit>,
+    path: Option<PathBuf>,
+}
+
+/// More than this, and the least-scored are forgotten.
+const MAX_HISTORY: usize = 5000;
+
+impl History {
+    /// The history in the profile directory (empty if there is none).
+    pub fn load() -> History {
+        let path = directory().map(|d| d.join("history.tsv"));
+        let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        History { visits: History::parse(&text), path }
+    }
+
+    /// One visit per line: url, title, count, time of the last.
+    fn parse(text: &str) -> HashMap<String, Visit> {
+        let mut out = HashMap::new();
+        for line in text.lines() {
+            let mut f = line.split('\t');
+            let (Some(url), Some(title), Some(visits), Some(last)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+            let (Ok(visits), Ok(last)) = (visits.parse(), last.parse()) else { continue };
+            out.insert(url.to_string(), Visit { url: url.to_string(), title: title.to_string(), visits, last });
+        }
+        out
+    }
+
+    fn serialize(&self) -> String {
+        let mut list: Vec<&Visit> = self.visits.values().collect();
+        list.sort_by(|a, b| b.last.cmp(&a.last));
+        list.iter().map(|v| format!("{}\t{}\t{}\t{}\n", v.url, clean(&v.title), v.visits, v.last)).collect()
+    }
+
+    pub fn save(&self) {
+        if let Some(path) = &self.path {
+            let _ = write_atomic(path, &self.serialize());
+        }
+    }
+
+    /// Forget every visit.
+    pub fn clear(&mut self) {
+        self.visits.clear();
+    }
+
+    /// Forget a single visited URL. Returns true if it was present.
+    pub fn remove(&mut self, url: &str) -> bool {
+        self.visits.remove(url).is_some()
+    }
+
+    /// A page was shown. Internal pages (about:) and pages from forms sent
+    /// by POST are not remembered.
+    pub fn record(&mut self, url: &str, title: &str) {
+        self.record_at(url, title, now());
+    }
+
+    fn record_at(&mut self, url: &str, title: &str, when: u64) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let url = url.split('#').next().unwrap_or(url);
+        let v = self.visits.entry(url.to_string()).or_insert_with(|| Visit { url: url.to_string(), title: String::new(), visits: 0, last: 0 });
+        v.visits += 1;
+        v.last = when;
+        if !title.trim().is_empty() {
+            v.title = clean(title.trim());
+        }
+        if self.visits.len() > MAX_HISTORY {
+            let mut scores: Vec<(f64, String)> = self.visits.values().map(|v| (v.score(when), v.url.clone())).collect();
+            scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, url) in scores.iter().take(self.visits.len() - MAX_HISTORY) {
+                self.visits.remove(url);
+            }
+        }
+    }
+
+    /// The title a URL had when last visited.
+    pub fn title(&self, url: &str) -> Option<&str> {
+        self.visits.get(url.split('#').next().unwrap_or(url)).map(|v| v.title.as_str()).filter(|t| !t.is_empty())
+    }
+
+    /// The most visited pages (for the new tab page), best first.
+    pub fn top(&self, n: usize) -> Vec<&Visit> {
+        let now = now();
+        let mut list: Vec<&Visit> = self.visits.values().collect();
+        list.sort_by(|a, b| b.score(now).total_cmp(&a.score(now)).then_with(|| a.url.cmp(&b.url)));
+        list.truncate(n);
+        list
+    }
+
+    /// The most recently visited pages, newest first.
+    pub fn recent(&self, n: usize) -> Vec<&Visit> {
+        let mut list: Vec<&Visit> = self.visits.values().collect();
+        list.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.url.cmp(&b.url)));
+        list.truncate(n);
+        list
+    }
+
+    /// Suggestions for what is typed in the address field: open tabs first,
+    /// then visited pages whose address or title contains every word,
+    /// those whose address starts with it before the rest, best scored first.
+    pub fn suggest(&self, input: &str, tabs: &[(usize, String, String)], n: usize) -> Vec<Suggestion> {
+        self.suggest_at(input, tabs, n, now())
+    }
+
+    fn suggest_at(&self, input: &str, tabs: &[(usize, String, String)], n: usize, now: u64) -> Vec<Suggestion> {
+        let query = input.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let matches = |url: &str, title: &str| {
+            let (url, title) = (url.to_lowercase(), title.to_lowercase());
+            words.iter().all(|w| url.contains(w) || title.contains(w))
+        };
+        let mut out: Vec<Suggestion> = tabs
+            .iter()
+            .filter(|(_, url, title)| matches(url, title))
+            .take(2)
+            .map(|(i, url, title)| Suggestion { url: url.clone(), title: title.clone(), tab: Some(*i), kind: SuggestionKind::Tab })
+            .collect();
+        let mut found: Vec<&Visit> = self.visits.values().filter(|v| matches(&v.url, &v.title) && !out.iter().any(|s| s.url == v.url)).collect();
+        let prefix = |v: &Visit| typed_form(&v.url).to_lowercase().starts_with(&query);
+        found.sort_by(|a, b| prefix(b).cmp(&prefix(a)).then(b.score(now).total_cmp(&a.score(now))).then_with(|| a.url.len().cmp(&b.url.len())));
+        out.extend(found.into_iter().map(|v| Suggestion { url: v.url.clone(), title: v.title.clone(), tab: None, kind: SuggestionKind::History }));
+        out.truncate(n);
+        out
+    }
+
+    /// What typing `input` completes to inline: the host (and `/`) of the
+    /// best scored visited site whose host starts with it, as typed (no
+    /// scheme, no `www.`). Only for input that could be the start of a host.
+    pub fn complete(&self, input: &str) -> Option<String> {
+        self.complete_at(input, now())
+    }
+
+    fn complete_at(&self, input: &str, now: u64) -> Option<String> {
+        let lower = input.to_lowercase();
+        if lower.is_empty() || lower.contains(|c: char| c.is_whitespace() || c == '/' || c == ':') {
+            return None;
+        }
+        let mut best: Option<(f64, &str)> = None;
+        for v in self.visits.values() {
+            let typed = typed_form(&v.url);
+            let host = &typed[..typed.find(['/', '?', '#']).unwrap_or(typed.len())];
+            if host.len() > lower.len() && host.to_lowercase().starts_with(&lower) {
+                let s = v.score(now);
+                if best.is_none_or(|(b, h)| s > b || (s == b && host < h)) {
+                    best = Some((s, host));
+                }
+            }
+        }
+        // Keep what was typed, add the rest of the host.
+        best.map(|(_, host)| format!("{input}{}/", &host[input.len()..]))
+    }
+}
+
+/// The bookmarks of a new profile. Empty by default so a fresh install starts
+/// clean; users add their own bookmarks with Ctrl+D.
+pub const DEFAULT_BOOKMARKS: &[(&str, &str)] = &[];
+
+/// Bookmarked pages (Ctrl+D), in the order they were added.
+#[derive(Default)]
+pub struct Bookmarks {
+    list: Vec<(String, String)>,
+    path: Option<PathBuf>,
+}
+
+impl Bookmarks {
+    /// The saved bookmarks. A profile that has never saved any starts with
+    /// [`DEFAULT_BOOKMARKS`]; they are written with the first change, and
+    /// from then on the file is the whole truth (also when it is empty).
+    pub fn load() -> Bookmarks {
+        let path = directory().map(|d| d.join("bookmarks.tsv"));
+        let list = match path.as_ref().map(std::fs::read_to_string) {
+            Some(Ok(text)) => Bookmarks::parse(&text),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Bookmarks::defaults(),
+            _ => Vec::new(),
+        };
+        Bookmarks { list, path }
+    }
+
+    fn defaults() -> Vec<(String, String)> {
+        DEFAULT_BOOKMARKS.iter().map(|(url, title)| (url.to_string(), title.to_string())).collect()
+    }
+
+    /// One bookmark per line: url, title.
+    fn parse(text: &str) -> Vec<(String, String)> {
+        text.lines().filter_map(|l| l.split_once('\t').or(Some((l, ""))).filter(|(u, _)| !u.is_empty())).map(|(u, t)| (u.to_string(), t.to_string())).collect()
+    }
+
+    fn serialize(&self) -> String {
+        self.list.iter().map(|(u, t)| format!("{}\t{}\n", clean(u), clean(t))).collect()
+    }
+
+    pub fn contains(&self, url: &str) -> bool {
+        self.list.iter().any(|(u, _)| u == url)
+    }
+
+    /// Add `url` if it is not bookmarked, else remove it. Returns whether
+    /// it is bookmarked now.
+    pub fn toggle(&mut self, url: &str, title: &str) -> bool {
+        let had = self.contains(url);
+        if had {
+            self.list.retain(|(u, _)| u != url);
+        } else {
+            self.list.push((url.to_string(), clean(title.trim())));
+        }
+        if let Some(path) = &self.path {
+            let _ = write_atomic(path, &self.serialize());
+        }
+        !had
+    }
+
+    pub fn all(&self) -> &[(String, String)] {
+        &self.list
+    }
+
+    /// Bookmarks whose address or title has every word of `input`.
+    pub fn matching(&self, input: &str) -> Vec<Suggestion> {
+        let query = input.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.list
+            .iter()
+            .filter(|(u, t)| query.split_whitespace().all(|w| u.to_lowercase().contains(w) || t.to_lowercase().contains(w)))
+            .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, kind: SuggestionKind::Bookmark })
+            .collect()
+    }
+}
+
+/// One tab as saved: its back list, the page shown, its forward list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedTab {
+    pub back: Vec<String>,
+    pub current: String,
+    pub forward: Vec<String>,
+    pub pinned: bool,
+}
+
+/// The open tabs, and which one was shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+}
+
+impl Session {
+    fn path() -> Option<PathBuf> {
+        directory().map(|d| d.join("session.tsv"))
+    }
+
+    /// The session saved last time, if there is one with tabs.
+    pub fn load() -> Option<Session> {
+        let text = std::fs::read_to_string(Session::path()?).ok()?;
+        Some(Session::parse(&text)).filter(|s| !s.tabs.is_empty())
+    }
+
+    pub fn save(&self) {
+        if let Some(path) = Session::path() {
+            let _ = write_atomic(&path, &self.serialize());
+        }
+    }
+
+    /// A `tab` line starts each tab (`tab active` for the shown one), then
+    /// `back`, `current` and `forward` lines with one URL each.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            out.push_str(if i == self.active { "tab\tactive\n" } else { "tab\n" });
+            if t.pinned {
+                out.push_str("pinned\t1\n");
+            }
+            for u in &t.back {
+                out.push_str(&format!("back\t{}\n", clean(u)));
+            }
+            out.push_str(&format!("current\t{}\n", clean(&t.current)));
+            for u in &t.forward {
+                out.push_str(&format!("forward\t{}\n", clean(u)));
+            }
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Session {
+        let mut s = Session::default();
+        for line in text.lines() {
+            let (kind, value) = line.split_once('\t').unwrap_or((line, ""));
+            match kind {
+                "tab" => {
+                    if value == "active" {
+                        s.active = s.tabs.len();
+                    }
+                    s.tabs.push(SavedTab::default());
+                }
+                "pinned" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.pinned = value == "1";
+                    }
+                }
+                "back" | "current" | "forward" if !value.is_empty() => {
+                    let Some(t) = s.tabs.last_mut() else { continue };
+                    match kind {
+                        "back" => t.back.push(value.to_string()),
+                        "current" => t.current = value.to_string(),
+                        _ => t.forward.push(value.to_string()),
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.tabs.retain(|t| !t.current.is_empty());
+        s.active = s.active.min(s.tabs.len().saturating_sub(1));
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: u64 = 86_400;
+
+    fn history(list: &[(&str, &str, u32, u64)]) -> History {
+        let mut h = History::default();
+        for &(url, title, visits, last) in list {
+            h.visits.insert(url.into(), Visit { url: url.into(), title: title.into(), visits, last });
+        }
+        h
+    }
+
+    #[test]
+    fn history_survives_a_round_trip_and_ignores_junk() {
+        let mut h = History::default();
+        h.record_at("https://example.com/#top", "Exempel\tsida", 100);
+        h.record_at("https://example.com/", "", 200);
+        h.record_at("about:blank", "Tom", 200);
+        let v = &h.visits["https://example.com/"];
+        assert_eq!((v.visits, v.last, v.title.as_str()), (2, 200, "Exempel sida"));
+        assert_eq!(h.visits.len(), 1);
+        let text = h.serialize() + "garbage line\nhttps://x/\tX\tnot-a-number\t1\n";
+        assert_eq!(History::parse(&text), h.visits);
+    }
+
+    #[test]
+    fn frequent_and_recent_sites_rank_first() {
+        let now = 100 * DAY;
+        let h = history(&[
+            ("https://www.moma.org/", "MoMA", 30, now - DAY),
+            ("https://mozilla.org/", "Mozilla", 30, now - 90 * DAY),
+            ("https://example.com/moma", "About moma", 1, now),
+        ]);
+        let s = h.suggest_at("mo", &[], 5, now);
+        let urls: Vec<&str> = s.iter().map(|s| s.url.as_str()).collect();
+        // Both hosts start with "mo"; MoMA is visited more recently.
+        assert_eq!(urls, ["https://www.moma.org/", "https://mozilla.org/", "https://example.com/moma"]);
+        assert_eq!(h.complete_at("mo", now).as_deref(), Some("moma.org/"));
+        assert_eq!(h.complete_at("Moz", now).as_deref(), Some("Mozilla.org/"));
+        assert_eq!(h.complete_at("moma.org", now), None, "a whole host is not completed");
+        assert_eq!(h.complete_at("mo ma", now), None);
+        // Every word must match, in the address or the title.
+        let s = h.suggest_at("about moma", &[], 5, now);
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn open_tabs_are_suggested_first() {
+        let h = history(&[("https://rust-lang.org/", "Rust", 3, 0)]);
+        let tabs = [(2, "https://rust-lang.org/".to_string(), "Rust".to_string())];
+        let s = h.suggest_at("rust", &tabs, 5, 0);
+        assert_eq!(s.len(), 1, "the open tab is not listed twice");
+        assert_eq!(s[0].tab, Some(2));
+    }
+
+    #[test]
+    fn sessions_round_trip() {
+        let s = Session {
+            tabs: vec![
+                SavedTab { back: vec!["https://a/".into()], current: "https://b/".into(), forward: vec!["https://c/".into()], pinned: true },
+                SavedTab { back: vec![], current: "https://d/".into(), forward: vec![], pinned: false },
+            ],
+            active: 1,
+        };
+        assert_eq!(Session::parse(&s.serialize()), s);
+        // A tab without a page is dropped; the active index stays in range.
+        let s = Session::parse("tab\ntab\tactive\nback\thttps://x/\n");
+        assert_eq!((s.tabs.len(), s.active), (0, 0));
+    }
+
+    #[test]
+    fn default_bookmarks_are_well_formed() {
+        let defaults = Bookmarks::defaults();
+        assert!(defaults.is_empty());
+        for (url, title) in &defaults {
+            assert!(slop_url::Url::parse(url).is_ok_and(|u| u.scheme() == "https"), "{url}");
+            assert!(!title.is_empty() && !title.contains(['\t', '\n']), "{title}");
+            assert_eq!(defaults.iter().filter(|(u, _)| u == url).count(), 1, "{url} twice");
+        }
+        // They survive being written and read back, as after the first change.
+        let all = Bookmarks { list: defaults.clone(), path: None };
+        assert_eq!(Bookmarks::parse(&all.serialize()), defaults);
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_match() {
+        let mut b = Bookmarks::default();
+        assert!(b.toggle("https://rust-lang.org/", "Rust\tProgramming"));
+        assert!(b.toggle("https://example.com/", ""));
+        assert!(b.contains("https://example.com/"));
+        assert_eq!(Bookmarks::parse(&b.serialize()), b.list);
+        assert_eq!(b.matching("rust prog").len(), 1);
+        assert!(b.matching("").is_empty());
+        assert!(!b.toggle("https://example.com/", ""));
+        assert_eq!(b.all().len(), 1);
+    }
+
+    #[test]
+    fn times_read_as_words() {
+        assert_eq!(ago_from(1000, 1030), "nyss");
+        assert_eq!(ago_from(0, 300), "5 min sedan");
+        assert_eq!(ago_from(0, 7300), "2 tim sedan");
+        assert_eq!(ago_from(0, DAY + 5), "i går");
+        assert_eq!(ago_from(0, 3 * DAY), "3 dagar sedan");
+        assert_eq!(ago_from(500, 100), "nyss", "a clock set back is not negative");
+    }
+
+    #[test]
+    fn files_are_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("slop-profile-{}", std::process::id()));
+        let path = dir.join("a.tsv");
+        write_atomic(&path, "one").unwrap();
+        write_atomic(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

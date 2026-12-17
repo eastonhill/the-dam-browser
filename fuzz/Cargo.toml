@@ -1,0 +1,55 @@
+[package]
+name = "slopbrowse-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+slop_ipc = { path = "../crates/slop_ipc" }
+slop_html = { path = "../crates/slop_html" }
+slop_css = { path = "../crates/slop_css" }
+slop_url = { path = "../crates/slop_url" }
+slop_image = { path = "../crates/slop_image" }
+slop_js = { path = "../crates/slop_js" }
+slop_wasm = { path = "../crates/slop_wasm" }
+
+[[bin]]
+name = "fuzz_ipc_codec"
+path = "fuzz_targets/fuzz_ipc_codec.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_html"
+path = "fuzz_targets/fuzz_html.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_css"
+path = "fuzz_targets/fuzz_css.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_url"
+path = "fuzz_targets/fuzz_url.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_image"
+path = "fuzz_targets/fuzz_image.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_js"
+path = "fuzz_targets/fuzz_js.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wasm"
+path = "fuzz_targets/fuzz_wasm.rs"
+doc = false

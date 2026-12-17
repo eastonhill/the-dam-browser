@@ -1,0 +1,14 @@
+[package]
+name = "slop_layout"
+description = "Box tree, block/inline/table layout and the display list"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slop_html = { path = "../slop_html" }
+slop_style = { path = "../slop_style" }
+slop_gfx = { path = "../slop_gfx" }
+slop_font = { path = "../slop_font" }
+slop_svg = { path = "../slop_svg" }
+# Option selectedness and form control helpers (slop_css::validity).
+slop_css = { path = "../slop_css" }

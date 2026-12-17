@@ -1,0 +1,7 @@
+[package]
+name = "slop_brotli"
+description = "Brotli decompression (RFC 7932), from scratch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

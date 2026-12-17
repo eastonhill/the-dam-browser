@@ -1,0 +1,10 @@
+[package]
+name = "slop_gpu"
+description = "API-independent 2D/compositor GPU renderer with zero-crate OpenGL/GLES backend"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Zero external crate dependencies: platform GPU APIs (EGL/GL/GLES on Linux,
+# WGL/GL on Windows) are loaded dynamically at run time, matching audio.rs
+# and sysdec.rs.
