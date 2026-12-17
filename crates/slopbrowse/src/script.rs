@@ -16597,6 +16597,42 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         st.client.clear_cookies();
         Ok(Value::Undefined)
     });
+    native!("isDisplayed", 1, |_rt, st, args| {
+        let Some(id) = args.first().and_then(Value::as_number).map(|n| n as NodeId) else {
+            return Ok(Value::Bool(false));
+        };
+        let mut chain: Vec<(NodeId, Option<NodeId>)> = Vec::with_capacity(8);
+        {
+            let dom = st.dom.borrow();
+            let mut cur = Some(id);
+            let mut prev = None;
+            while let Some(a) = cur {
+                if let Some(el) = dom.element(a) {
+                    if a != id && dom.attribute(a, "hidden").is_some_and(|v| v.eq_ignore_ascii_case("until-found")) {
+                        return Ok(Value::Bool(false));
+                    }
+                    if let Some(p) = prev
+                        && el.is_html("details")
+                        && dom.attribute(a, "open").is_none()
+                    {
+                        let first_summary = dom.children(a).iter().copied().find(|&c| dom.element(c).is_some_and(|ce| ce.is_html("summary")));
+                        if first_summary != Some(p) {
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                    chain.push((a, prev));
+                }
+                prev = Some(a);
+                cur = dom.flat_parent(a);
+            }
+        }
+        for &(a, _) in &chain {
+            if st.computed_style_with(a, None, false).is_none_or(|s| s.display == slop_style::Display::None) {
+                return Ok(Value::Bool(false));
+            }
+        }
+        Ok(Value::Bool(true))
+    });
     native!("computedStyle", 5, |rt, st, args| {
         let id = args.first().and_then(Value::as_number).map(|n| n as NodeId);
         let property = text(rt, args, 1);

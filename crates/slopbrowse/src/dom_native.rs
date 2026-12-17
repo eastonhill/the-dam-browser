@@ -96,6 +96,7 @@ struct NativeEventEnv {
     any_handler_values: Cell<bool>,
     any_frame_realms: Cell<bool>,
     capture_listener_count: Cell<usize>,
+    type_listener_counts: RefCell<std::collections::HashMap<String, usize>>,
     wrappers: Cell<Option<RootId>>,
     wrap_fn: Cell<Option<RootId>>,
     report_error_fn: Cell<Option<RootId>>,
@@ -112,6 +113,7 @@ impl NativeEventEnv {
             any_handler_values: Cell::new(false),
             any_frame_realms: Cell::new(false),
             capture_listener_count: Cell::new(0),
+            type_listener_counts: RefCell::new(std::collections::HashMap::new()),
             wrappers: Cell::new(None),
             wrap_fn: Cell::new(None),
             report_error_fn: Cell::new(None),
@@ -280,6 +282,14 @@ fn remove_listener_entry(
             let c = env.capture_listener_count.get();
             if c > 0 {
                 env.capture_listener_count.set(c - 1);
+            }
+        }
+        let mut counts = env.type_listener_counts.borrow_mut();
+        if let Some(cnt) = counts.get_mut(ty) {
+            if *cnt > 1 {
+                *cnt -= 1;
+            } else {
+                counts.remove(ty);
             }
         }
         true
@@ -714,7 +724,7 @@ pub(super) fn install(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) {
             let once = args.get(4).is_some_and(|v| rt.to_bool(v));
             let passive = args.get(5).is_some_and(|v| rt.to_bool(v));
             let mut map = host.listeners.borrow_mut();
-            let list = map.entry(ty).or_default();
+            let list = map.entry(ty.clone()).or_default();
             if list.iter().any(|e| e.capture == capture && rt.strict_equal(&e.callback, &cb)) {
                 return Ok(Value::Bool(false));
             }
@@ -729,6 +739,7 @@ pub(super) fn install(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) {
             if capture {
                 env_add.capture_listener_count.set(env_add.capture_listener_count.get() + 1);
             }
+            *env_add.type_listener_counts.borrow_mut().entry(ty).or_insert(0) += 1;
             Ok(Value::Bool(true))
         });
 
@@ -761,6 +772,12 @@ pub(super) fn install(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) {
         let env_cap = env_init.clone();
         let cap_count_fn = rt.new_function("captureListenerCount", 0, move |_rt, _this, _args| {
             Ok(Value::Number(env_cap.capture_listener_count.get() as f64))
+        });
+
+        let env_type_cnt = env_init.clone();
+        let has_type_listeners_fn = rt.new_function("hasTypeListeners", 1, move |rt, _this, args| {
+            let ty = args.first().map(|v| rt.to_string(v)).unwrap_or_default();
+            Ok(Value::Bool(env_type_cnt.type_listener_counts.borrow().get(&ty).copied().unwrap_or(0) > 0))
         });
 
         // Native listener loop for the fallback `_invokeType` path (handles
@@ -1187,6 +1204,7 @@ pub(super) fn install(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) {
         let _ = rt.set(&out, "targetHasListeners", has_listeners_fn);
         let _ = rt.set(&out, "targetHasNonPassive", has_non_passive_fn);
         let _ = rt.set(&out, "captureListenerCount", cap_count_fn);
+        let _ = rt.set(&out, "hasTypeListeners", has_type_listeners_fn);
         let _ = rt.set(&out, "invokeTargetListeners", invoke_listeners_fn);
         let seq_fn = rt.new_function("listenerSeq", 0, |_rt, _this, _args| Ok(Value::Number(LISTENER_SEQ.with(Cell::get) as f64)));
         let _ = rt.set(&out, "listenerSeq", seq_fn);

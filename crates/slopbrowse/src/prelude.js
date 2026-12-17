@@ -10781,25 +10781,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   const focusable = el => {
     if (!el || el.nodeType !== 1 || !el.isConnected) return false;
     if (isNodeInert(el)) return false;
-    let prev = null;
-    for (let a = el; a; prev = a, a = flatParent(a)) {
-      if (a.nodeType === 1) {
-        if (host.computedStyle(a._id, 'display') === 'none') return false;
-        if (a !== el && a.hidden === 'until-found') return false;
-        if (prev && a.localName === 'details' && a.namespaceURI === HTML_NS && !a.hasAttribute('open') && !isFirstSummaryOf(prev, a)) return false;
+    if (isFace(el) && faceIsDisabled(el)) return false;
+    let canFocus = el.hasAttribute('tabindex') || el.isContentEditable;
+    if (!canFocus) {
+      switch (el.localName) {
+        case 'input': canFocus = el.type !== 'hidden' && !dom.disabled(el._id); break;
+        case 'select': case 'textarea': case 'button': canFocus = !dom.disabled(el._id); break;
+        case 'a': case 'area': canFocus = el.hasAttribute('href'); break;
+        case 'iframe': case 'dialog': canFocus = true; break;
+        case 'summary': canFocus = isFirstSummaryOf(el, el.parentNode); break;
+        default: return false;
       }
     }
-    if (isFace(el) && faceIsDisabled(el)) return false;
-    if (el.hasAttribute('tabindex') || el.isContentEditable) return true;
-    switch (el.localName) {
-      case 'input': return el.type !== 'hidden' && !dom.disabled(el._id);
-      case 'select': case 'textarea': case 'button': return !dom.disabled(el._id);
-      case 'a': case 'area': return el.hasAttribute('href');
-      case 'iframe': return true;
-      case 'dialog': return true;
-      case 'summary': return isFirstSummaryOf(el, el.parentNode);
-      default: return false;
-    }
+    if (!canFocus) return false;
+    return host.isDisplayed(el._id);
   };
   let focusVisibleState = false;
   let lastInputWasKeyboard = null;
@@ -10910,19 +10905,26 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       scrollFocusedIntoView(next);
     }
     if (mainNav) mainNav.focusChanged();
+    const anyOnOrInline = anyHandlerValues || host.hasAnyInlineHandlers();
     if (old && old.isConnected) {
-      old.dispatchEvent(new FocusEvent('blur', { view: global, relatedTarget: next, composed: true }));
-      old.dispatchEvent(new FocusEvent('focusout', { view: global, bubbles: true, relatedTarget: next, composed: true }));
+      if (anyOnOrInline || nativeEvents.hasTypeListeners('blur')) {
+        old.dispatchEvent(new FocusEvent('blur', { view: global, relatedTarget: next, composed: true }));
+      }
+      if (anyOnOrInline || nativeEvents.hasTypeListeners('focusout')) {
+        old.dispatchEvent(new FocusEvent('focusout', { view: global, bubbles: true, relatedTarget: next, composed: true }));
+      }
     }
     if (next && focusedElement === next) {
-      next.dispatchEvent(new FocusEvent('focus', { view: global, relatedTarget: old, composed: true }));
-      if (focusedElement === next && !next.isConnected) {
-        focusedElement = null;
-        focusVisibleState = false;
-        host.focused(null, false);
-        return;
+      if (anyOnOrInline || nativeEvents.hasTypeListeners('focus')) {
+        next.dispatchEvent(new FocusEvent('focus', { view: global, relatedTarget: old, composed: true }));
+        if (focusedElement === next && !next.isConnected) {
+          focusedElement = null;
+          focusVisibleState = false;
+          host.focused(null, false);
+          return;
+        }
       }
-      if (focusedElement === next) {
+      if (focusedElement === next && (anyOnOrInline || nativeEvents.hasTypeListeners('focusin'))) {
         next.dispatchEvent(new FocusEvent('focusin', { view: global, bubbles: true, relatedTarget: old, composed: true }));
         if (focusedElement === next && !next.isConnected) {
           focusedElement = null;
