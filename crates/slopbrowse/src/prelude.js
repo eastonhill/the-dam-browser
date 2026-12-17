@@ -9778,14 +9778,52 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       deleteTHead() { const c = this.tHead; if (c) c.remove(); },
       deleteTFoot() { const c = this.tFoot; if (c) c.remove(); },
       insertRow(index = -1) {
-        const rows = tableRows(this);
         index = Number(index) | 0;
+        if (index === -1) {
+          // O(1) fast path: find last row in HTML §4.9.1 order (tfoot -> tbody/tr -> thead)
+          // without materializing the full tableRows() array.
+          let lastFootTr = null, lastBodyTr = null, lastHeadTr = null, lastTbody = null;
+          for (let c = this.lastElementChild; c; c = c.previousElementSibling) {
+            const tag = c.localName;
+            if (tag === 'tfoot') {
+              if (!lastFootTr) {
+                for (let r = c.lastElementChild; r; r = r.previousElementSibling) {
+                  if (r.localName === 'tr') { lastFootTr = r; break; }
+                }
+              }
+            } else if (tag === 'tbody') {
+              if (!lastTbody) lastTbody = c;
+              if (!lastBodyTr) {
+                for (let r = c.lastElementChild; r; r = r.previousElementSibling) {
+                  if (r.localName === 'tr') { lastBodyTr = r; break; }
+                }
+              }
+            } else if (tag === 'tr') {
+              if (!lastBodyTr) lastBodyTr = c;
+            } else if (tag === 'thead') {
+              if (!lastHeadTr) {
+                for (let r = c.lastElementChild; r; r = r.previousElementSibling) {
+                  if (r.localName === 'tr') { lastHeadTr = r; break; }
+                }
+              }
+            }
+          }
+          const tr = htmlEl(this, 'tr');
+          const lastRow = lastFootTr || lastBodyTr || lastHeadTr;
+          if (!lastRow) {
+            (lastTbody || this.createTBody()).appendChild(tr);
+          } else {
+            lastRow.parentNode.appendChild(tr);
+          }
+          return tr;
+        }
+        const rows = tableRows(this);
         if (index < -1 || index > rows.length) throw indexError();
         const tr = htmlEl(this, 'tr');
         if (!rows.length) {
           const bodies = kids(this, 'tbody');
           (bodies.length ? bodies[bodies.length - 1] : this.createTBody()).appendChild(tr);
-        } else if (index === -1 || index === rows.length) {
+        } else if (index === rows.length) {
           rows[rows.length - 1].parentNode.appendChild(tr);
         } else {
           rows[index].parentNode.insertBefore(tr, rows[index]);
@@ -9794,8 +9832,39 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       },
       deleteRow(index) {
         if (arguments.length === 0) throw new TypeError("Failed to execute 'deleteRow' on 'HTMLTableElement': 1 argument required, but only 0 present.");
-        const rows = tableRows(this);
         index = Number(index) | 0;
+        if (index === 0) {
+          let firstHeadTr = null, firstBodyTr = null, firstFootTr = null;
+          for (let c = this.firstElementChild; c; c = c.nextElementSibling) {
+            const tag = c.localName;
+            if (tag === 'thead') {
+              if (!firstHeadTr) {
+                for (let r = c.firstElementChild; r; r = r.nextElementSibling) {
+                  if (r.localName === 'tr') { firstHeadTr = r; break; }
+                }
+              }
+            } else if (tag === 'tbody') {
+              if (!firstBodyTr) {
+                for (let r = c.firstElementChild; r; r = r.nextElementSibling) {
+                  if (r.localName === 'tr') { firstBodyTr = r; break; }
+                }
+              }
+            } else if (tag === 'tr') {
+              if (!firstBodyTr) firstBodyTr = c;
+            } else if (tag === 'tfoot') {
+              if (!firstFootTr) {
+                for (let r = c.firstElementChild; r; r = r.nextElementSibling) {
+                  if (r.localName === 'tr') { firstFootTr = r; break; }
+                }
+              }
+            }
+          }
+          const firstRow = firstHeadTr || firstBodyTr || firstFootTr;
+          if (!firstRow) throw indexError();
+          firstRow.remove();
+          return;
+        }
+        const rows = tableRows(this);
         if (index === -1) { if (rows.length) rows[rows.length - 1].remove(); return; }
         if (index < 0 || index >= rows.length) throw indexError();
         rows[index].remove();
@@ -32077,17 +32146,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return this;
     }
     translateSelf(tx = 0, ty = 0, tz = 0) {
-      const t = IDENTITY.slice(); t[12] = +tx; t[13] = +ty; t[14] = +tz;
-      this._m = multiplyArrays(this._m, t);
-      if (tz) this.is2D = false;
+      tx = +tx; ty = +ty; tz = +tz;
+      const m = this._m;
+      if (this.is2D && tz === 0) {
+        m[12] += m[0] * tx + m[4] * ty;
+        m[13] += m[1] * tx + m[5] * ty;
+      } else {
+        m[12] += m[0] * tx + m[4] * ty + m[8] * tz;
+        m[13] += m[1] * tx + m[5] * ty + m[9] * tz;
+        m[14] += m[2] * tx + m[6] * ty + m[10] * tz;
+        m[15] += m[3] * tx + m[7] * ty + m[11] * tz;
+        if (tz) this.is2D = false;
+      }
       return this;
     }
     scaleSelf(sx = 1, sy = sx, sz = 1, ox = 0, oy = 0, oz = 0) {
-      this.translateSelf(ox, oy, oz);
-      const s = IDENTITY.slice(); s[0] = +sx; s[5] = +sy; s[10] = +sz;
-      this._m = multiplyArrays(this._m, s);
-      if (sz !== 1) this.is2D = false;
-      return this.translateSelf(-ox, -oy, -oz);
+      sx = +sx; sy = +sy; sz = +sz; ox = +ox; oy = +oy; oz = +oz;
+      if (ox || oy || oz) this.translateSelf(ox, oy, oz);
+      const m = this._m;
+      if (this.is2D && sz === 1) {
+        m[0] *= sx; m[1] *= sx;
+        m[4] *= sy; m[5] *= sy;
+      } else {
+        m[0] *= sx; m[1] *= sx; m[2] *= sx; m[3] *= sx;
+        m[4] *= sy; m[5] *= sy; m[6] *= sy; m[7] *= sy;
+        m[8] *= sz; m[9] *= sz; m[10] *= sz; m[11] *= sz;
+        if (sz !== 1) this.is2D = false;
+      }
+      if (ox || oy || oz) this.translateSelf(-ox, -oy, -oz);
+      return this;
     }
     scale3dSelf(s = 1, ox = 0, oy = 0, oz = 0) { return this.scaleSelf(s, s, s, ox, oy, oz); }
     rotateSelf(rx = 0, ry, rz) {
@@ -32155,8 +32242,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     setMatrixValue(text) { const p = parseTransformList(text); this._m = p._m; this.is2D = p.is2D; return this; }
     multiply(o) { return DOMMatrix.fromMatrix(this).multiplySelf(o); }
-    translate(...a) { return DOMMatrix.fromMatrix(this).translateSelf(...a); }
-    scale(...a) { return DOMMatrix.fromMatrix(this).scaleSelf(...a); }
+    translate(tx = 0, ty = 0, tz = 0) { return DOMMatrix.fromMatrix(this).translateSelf(tx, ty, tz); }
+    scale(sx = 1, sy = sx, sz = 1, ox = 0, oy = 0, oz = 0) { return DOMMatrix.fromMatrix(this).scaleSelf(sx, sy, sz, ox, oy, oz); }
     scale3d(...a) { return DOMMatrix.fromMatrix(this).scale3dSelf(...a); }
     scaleNonUniform(sx = 1, sy = 1) { return DOMMatrix.fromMatrix(this).scaleSelf(sx, sy); }
     rotate(...a) { return DOMMatrix.fromMatrix(this).rotateSelf(...a); }
