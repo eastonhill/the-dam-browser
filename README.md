@@ -132,7 +132,7 @@ Only minimal cryptography and OS/hardware glue:
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party data and dependency licenses.
 
 ---
 

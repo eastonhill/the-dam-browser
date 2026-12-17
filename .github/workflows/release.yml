@@ -52,7 +52,7 @@ jobs:
           STAGE="the-dam-browser-${TAG}-linux-x86_64"
           mkdir -p "dist/${STAGE}"
           cp target/release/slopbrowse "dist/${STAGE}/slopbrowse"
-          cp README.md LICENSE icon.svg "dist/${STAGE}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md icon.svg "dist/${STAGE}/"
           chmod +x "dist/${STAGE}/slopbrowse"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
@@ -104,7 +104,7 @@ jobs:
           $stage = "the-dam-browser-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist\$stage" | Out-Null
           Copy-Item target\release\slopbrowse.exe "dist\$stage\slopbrowse.exe"
-          Copy-Item README.md, LICENSE, icon.svg "dist\$stage\"
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md, icon.svg "dist\$stage\"
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip" -Force
           $hash = (Get-FileHash "dist\$stage.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "dist\$stage.zip.sha256"

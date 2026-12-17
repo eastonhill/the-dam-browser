@@ -1,5 +1,10 @@
 //! Embedded Public Suffix List (ICANN + Private multi-tenant domains).
 //!
+//! Public Suffix List data derived from <https://publicsuffix.org/> is
+//! subject to the terms of the Mozilla Public License, v. 2.0. If a copy of
+//! the MPL was not distributed with this file, you can obtain one at
+//! <https://mozilla.org/MPL/2.0/>.
+//!
 //! Used by the cookie jar (RFC 6265 / 6265bis), Schemeful Same-Site
 //! computation, HTTP cache partitioning, Site Isolation (`SiteKey`), and
 //! WebAuthn `rpId` validation.
