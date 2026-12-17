@@ -6353,6 +6353,11 @@ fn blend_solid_span_fast(span: &mut [u8], color: Rgba, src_u8: [u8; 3], sa: f32)
                 let sb = (src_u8[2] as u16 * a + 128) as i16;
                 let sa_lane = (255u16 * a + 128) as i16;
                 let v_src = _mm_set_epi16(sa_lane, sb, sg, sr, sa_lane, sb, sg, sr);
+                let src_px32 = u32::from_ne_bytes([src_u8[0], src_u8[1], src_u8[2], a_u8 as u8]) as i32;
+                let v_src_px = _mm_set1_epi32(src_px32);
+                let mut last_da: u8 = 0;
+                let mut last_v_inv = zero;
+                let mut last_v_src = zero;
                 let ptr = span.as_mut_ptr();
                 for c in 0..n_chunks {
                     let p = ptr.add(c * 16);
@@ -6368,9 +6373,39 @@ fn blend_solid_span_fast(span: &mut [u8], color: Rgba, src_u8: [u8; 3], sa: f32)
                         let out = _mm_packus_epi16(r_lo, r_hi);
                         _mm_storeu_si128(p as *mut __m128i, out);
                     } else {
-                        for k in 0..4 {
-                            let s = std::slice::from_raw_parts_mut(p.add(k * 4), 4);
-                            source_over_pixel_fast(s, color, src_u8, sa);
+                        let zmask = _mm_movemask_epi8(_mm_cmpeq_epi8(d, zero));
+                        if (zmask & 0x8888) == 0x8888 {
+                            _mm_storeu_si128(p as *mut __m128i, v_src_px);
+                        } else {
+                            let d0 = *p.add(3);
+                            if d0 != 0 && d0 != 255 && d0 == *p.add(7) && d0 == *p.add(11) && d0 == *p.add(15) {
+                                if d0 != last_da {
+                                    last_da = d0;
+                                    let out_a_255 = a_u8 * 255 + (d0 as u32) * (255 - a_u8);
+                                    let w_src = ((a_u8 * 255 * 255 + (out_a_255 >> 1)) / out_a_255).min(255) as u16;
+                                    let w_dst = (255 - w_src) as i16;
+                                    let out_a = ((out_a_255 + 127) / 255).min(255) as u16;
+                                    last_v_inv = _mm_set_epi16(0, w_dst, w_dst, w_dst, 0, w_dst, w_dst, w_dst);
+                                    let tr = (src_u8[0] as u16 * w_src + 128) as i16;
+                                    let tg = (src_u8[1] as u16 * w_src + 128) as i16;
+                                    let tb = (src_u8[2] as u16 * w_src + 128) as i16;
+                                    let ta = (out_a * 255 + 128) as i16;
+                                    last_v_src = _mm_set_epi16(ta, tb, tg, tr, ta, tb, tg, tr);
+                                }
+                                let lo = _mm_unpacklo_epi8(d, zero);
+                                let hi = _mm_unpackhi_epi8(d, zero);
+                                let t_lo = _mm_add_epi16(_mm_mullo_epi16(lo, last_v_inv), last_v_src);
+                                let t_hi = _mm_add_epi16(_mm_mullo_epi16(hi, last_v_inv), last_v_src);
+                                let r_lo = _mm_srli_epi16::<8>(_mm_add_epi16(t_lo, _mm_srli_epi16::<8>(t_lo)));
+                                let r_hi = _mm_srli_epi16::<8>(_mm_add_epi16(t_hi, _mm_srli_epi16::<8>(t_hi)));
+                                let out = _mm_packus_epi16(r_lo, r_hi);
+                                _mm_storeu_si128(p as *mut __m128i, out);
+                            } else {
+                                for k in 0..4 {
+                                    let s = std::slice::from_raw_parts_mut(p.add(k * 4), 4);
+                                    source_over_pixel_fast(s, color, src_u8, sa);
+                                }
+                            }
                         }
                     }
                 }

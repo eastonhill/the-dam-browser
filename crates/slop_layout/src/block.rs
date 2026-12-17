@@ -2204,27 +2204,39 @@ impl<'b> Engine<'_, 'b> {
             self.translate(content_start, end, 0.0, (content_h - laid_h) / 2.0);
         }
         // Sticky children stop at the edges of this box's content.
+        // Anonymous block boxes wrapping inline runs next to block siblings are
+        // not containing blocks for `position: sticky` (CSS Positioned Layout 3
+        // §3.3 / CSS 2.1 §10.1); propagate their sticky descendants up to the
+        // enclosing real block container instead.
         if emit && (!s.overflow_scroll_container || is_root) {
             let depth = self.depth;
-            let cb_rtl = s.direction.is_rtl();
-            let items = &mut self.items;
-            self.stickies.retain(|&(i, d, m)| {
-                if d == depth + 1 {
-                    if let DisplayItem::PushSticky { cb_rect, rtl, .. } = &mut items[i] {
-                        *cb_rect = [
-                            cx + m[3],
-                            cy + m[0],
-                            (content_w - m[1] - m[3]).max(0.0),
-                            (content_h - m[0] - m[2]).max(0.0),
-                        ];
-                        *rtl = cb_rtl;
+            if b.node.is_none() && !is_root && matches!(b.kind, Kind::Block) {
+                for (_, d, _) in &mut self.stickies {
+                    if *d == depth + 1 {
+                        *d = depth;
                     }
-                    sticky_children.push(i);
-                    false
-                } else {
-                    true
                 }
-            });
+            } else {
+                let cb_rtl = s.direction.is_rtl();
+                let items = &mut self.items;
+                self.stickies.retain(|&(i, d, m)| {
+                    if d == depth + 1 {
+                        if let DisplayItem::PushSticky { cb_rect, rtl, .. } = &mut items[i] {
+                            *cb_rect = [
+                                cx + m[3],
+                                cy + m[0],
+                                (content_w - m[1] - m[3]).max(0.0),
+                                (content_h - m[0] - m[2]).max(0.0),
+                            ];
+                            *rtl = cb_rtl;
+                        }
+                        sticky_children.push(i);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
         let height = content_h + vb;
         // The table's own box leaves out its captions.
