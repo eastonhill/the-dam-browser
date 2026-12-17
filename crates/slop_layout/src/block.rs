@@ -1927,8 +1927,9 @@ impl<'b> Engine<'_, 'b> {
                 self.baked_scroll.insert(node, at);
             }
             baked_at = at;
+            let phys_at_x = if s.direction.is_rtl() { -at.x } else { at.x };
             let end = self.mark();
-            self.translate(content_start, end, -at.x, -at.y);
+            self.translate(content_start, end, -phys_at_x, -at.y);
         }
         // Sticky descendants inside a scroll container (`overflow: hidden | auto | scroll`,
         // NOT `overflow: clip`) stick to this container's scrollport (CSS Positioned
@@ -1942,7 +1943,8 @@ impl<'b> Engine<'_, 'b> {
             let sp_w = (width - bw[1] - bw[3]).max(0.0);
             let sp_h = (content_h + vb - bw[0] - bw[2]).max(0.0);
             let cb_w = (content_w + reach_x).max(content_w);
-            let cb_x = if s.direction.is_rtl() { cx - reach_x - baked_at.x } else { cx - baked_at.x };
+            let phys_baked_x = if s.direction.is_rtl() { -baked_at.x } else { baked_at.x };
+            let cb_x = if s.direction.is_rtl() { cx - reach_x - phys_baked_x } else { cx - phys_baked_x };
             let cb_y = cy - baked_at.y;
             let cb_h = (content_h + reach_y).max(laid_h).max(content_h);
             let cb_rtl = s.direction.is_rtl();
@@ -2048,7 +2050,8 @@ impl<'b> Engine<'_, 'b> {
             let at = baked_at;
             // Bracket the scrolled content so the GPU compositor can shift it
             // smoothly on wheel scroll without re-running layout.
-            self.items.insert(content_start.items, DisplayItem::PushScroll { node, baked: at, multiplier: crate::ScrollOffset::new(-1.0, -1.0), positioned: pending_done });
+            let scroll_mult_x = if s.direction.is_rtl() { 1.0 } else { -1.0 };
+            self.items.insert(content_start.items, DisplayItem::PushScroll { node, baked: at, multiplier: crate::ScrollOffset::new(scroll_mult_x, -1.0), positioned: pending_done });
             let mut shift_n = 1usize;
             if local_bg_color {
                 let lbi = content_start.items + shift_n;

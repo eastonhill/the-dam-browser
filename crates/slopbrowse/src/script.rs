@@ -17488,6 +17488,17 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                         }
                     }
                     if let Some((p, dx, dy)) = delta {
+                        let p_rtl = if has_last_styles {
+                            st.last_styles
+                                .borrow()
+                                .as_ref()
+                                .and_then(|m| m.get(p).cloned().flatten())
+                                .is_some_and(|s| s.direction.is_rtl())
+                        } else {
+                            st.computed_style_with(p, None, false)
+                                .is_some_and(|s| s.direction.is_rtl())
+                        };
+                        let phys_dx = if p_rtl { -dx } else { dx };
                         let dom = st.dom.borrow();
                         let styles = st.last_styles.borrow();
                         let style = |k: NodeId| styles.as_ref().and_then(|m| m.get(k).cloned().flatten());
@@ -17508,7 +17519,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                                         .and_then(|l| l.inner_stickies.get(&(p, sn)).copied())
                                 };
                                 if let Some(is) = inner_sticky {
-                                    let (ddx, ddy) = is.scroll_delta(dx, dy);
+                                    let (ddx, ddy) = is.scroll_delta(phys_dx, dy);
                                     r[0] += ddx;
                                     r[1] += ddy;
                                 } else {
@@ -17516,7 +17527,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                                     break;
                                 }
                             } else {
-                                r[0] -= dx;
+                                r[0] -= phys_dx;
                                 r[1] -= dy;
                             }
                         }
