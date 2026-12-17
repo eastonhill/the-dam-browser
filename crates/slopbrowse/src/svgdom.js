@@ -3747,7 +3747,25 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       return chars;
     }
     const textRoot = el => { for (let n = el; n && n.namespaceURI === SVG_NS; n = n.parentElement) if (n.localName === 'text') return n; return null; };
+    let charsCacheVer = -1;
+    let charsCache = new WeakMap();
     function charsOf(el) {
+      if (domVersion) {
+        const ver = domVersion();
+        if (ver !== charsCacheVer) {
+          charsCacheVer = ver;
+          charsCache = new WeakMap();
+        } else {
+          const hit = charsCache.get(el);
+          if (hit !== undefined) return hit;
+        }
+        const root = textRoot(el);
+        const res = (!root || !connected(root) || !displayed(el))
+          ? []
+          : (el === root ? layoutTextChars(root) : layoutTextChars(root).filter(c => c.el === el || el.contains(c.el)));
+        charsCache.set(el, res);
+        return res;
+      }
       const root = textRoot(el);
       if (!root || !connected(root) || !displayed(el)) return [];
       return layoutTextChars(root).filter(c => c.el === el || el.contains(c.el));

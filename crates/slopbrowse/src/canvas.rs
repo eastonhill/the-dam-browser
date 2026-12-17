@@ -4805,6 +4805,145 @@ impl Canvas2D {
                 self.mark_dirty();
                 return true;
             }
+            Paint::Conic { center, angle, stops } if !stops.is_empty() => {
+                let Some(inverse) = self.state.transform.invert() else { return false };
+                self.ensure_cpu();
+                self.cpu_dirty_for_gpu = true;
+                self.gpu_clear_first = false;
+                let (w, h) = (self.width(), self.height());
+                let cx0 = ax0.max(clip_x0).min(clip_x1);
+                let cy0 = ay0.max(clip_y0).min(clip_y1);
+                let cx1 = ax1.max(clip_x0).min(clip_x1);
+                let cy1 = ay1.max(clip_y0).min(clip_y1);
+                if cx1 <= cx0 || cy1 <= cy0 {
+                    return true;
+                }
+                let fx0 = (cx0.floor() as usize).min(w);
+                let fy0 = (cy0.floor() as usize).min(h);
+                let fx1 = (cx1.ceil() as usize).min(w);
+                let fy1 = (cy1.ceil() as usize).min(h);
+                if fx1 <= fx0 || fy1 <= fy0 {
+                    return true;
+                }
+                let inv_m = inverse.0;
+                let inv_tau = 1.0 / TAU;
+                let alpha = brush.alpha;
+                let all_opaque = alpha >= 1.0 && stops.iter().all(|s| s.1[3] >= 1.0);
+                let rgba = &mut self.image.rgba;
+                let ix0 = (cx0.ceil() as usize).clamp(fx0, fx1);
+                let ix1 = (cx1.floor() as usize).clamp(ix0, fx1);
+                let iy0 = (cy0.ceil() as usize).clamp(fy0, fy1);
+                let iy1 = (cy1.floor() as usize).clamp(iy0, fy1);
+                #[inline(always)]
+                fn fast_atan2(y: f32, x: f32) -> f32 {
+                    let ax = x.abs();
+                    let ay = y.abs();
+                    let mn = ax.min(ay);
+                    let mx = ax.max(ay);
+                    if mx == 0.0 {
+                        return 0.0;
+                    }
+                    let z = mn / mx;
+                    let z2 = z * z;
+                    let mut r = z * (0.9998660 + z2 * (-0.3302995 + z2 * (0.1801410 - 0.0851330 * z2)));
+                    if ay > ax {
+                        r = std::f32::consts::FRAC_PI_2 - r;
+                    }
+                    if x < 0.0 {
+                        r = std::f32::consts::PI - r;
+                    }
+                    if y < 0.0 {
+                        r = -r;
+                    }
+                    r
+                }
+                if all_opaque && iy1 > iy0 && ix1 > ix0 {
+                    let mut lut = [[0u8; 4]; 256];
+                    for (k, entry) in lut.iter_mut().enumerate() {
+                        let c = stop_color(stops, k as f32 / 255.0);
+                        *entry = [
+                            (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            255,
+                        ];
+                    }
+                    let step_x = inv_m[0];
+                    let step_y = inv_m[1];
+                    for y in iy0..iy1 {
+                        let py = y as f32 + 0.5;
+                        let row = y * w * 4;
+                        let mut dx = (ix0 as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4] - center.x;
+                        let mut dy = (ix0 as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5] - center.y;
+                        for x in ix0..ix1 {
+                            let mut t = (fast_atan2(dy, dx) - *angle) * inv_tau;
+                            t -= t.floor();
+                            let idx = ((t * 255.0 + 0.5) as usize).min(255);
+                            let p = row + x * 4;
+                            rgba[p..p + 4].copy_from_slice(&lut[idx]);
+                            dx += step_x;
+                            dy += step_y;
+                        }
+                    }
+                }
+                let mut blend_conic_row = |y: usize, x_start: usize, x_end: usize| {
+                    let yf = y as f32;
+                    let cov_y = (cy1.min(yf + 1.0) - cy0.max(yf)).clamp(0.0, 1.0);
+                    if cov_y <= 0.0 {
+                        return;
+                    }
+                    let py = yf + 0.5;
+                    let row = y * w * 4;
+                    let mut ux = (x_start as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4];
+                    let mut uy = (x_start as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5];
+                    for x in x_start..x_end {
+                        let xf = x as f32;
+                        let cov_x = (cx1.min(xf + 1.0) - cx0.max(xf)).clamp(0.0, 1.0);
+                        let cov = cov_x * cov_y;
+                        if cov > 0.0 {
+                            let mut t = (fast_atan2(uy - center.y, ux - center.x) - *angle) * inv_tau;
+                            t -= t.floor();
+                            let color = stop_color(stops, t);
+                            let sa = (color[3] * alpha * cov).clamp(0.0, 1.0);
+                            if sa > 0.0 {
+                                let src_u8 = [
+                                    (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                ];
+                                let i = row + x * 4;
+                                source_over_pixel_fast(&mut rgba[i..i + 4], color, src_u8, sa);
+                            }
+                        }
+                        ux += inv_m[0];
+                        uy += inv_m[1];
+                    }
+                };
+                if all_opaque && iy1 > iy0 && ix1 > ix0 {
+                    if fy0 < iy0 {
+                        blend_conic_row(fy0, fx0, fx1);
+                    }
+                    if fy1 > iy1 {
+                        blend_conic_row(iy1, fx0, fx1);
+                    }
+                    if fx0 < ix0 {
+                        for y in iy0..iy1 {
+                            blend_conic_row(y, fx0, ix0);
+                        }
+                    }
+                    if fx1 > ix1 {
+                        for y in iy0..iy1 {
+                            blend_conic_row(y, ix1, fx1);
+                        }
+                    }
+                } else {
+                    for y in fy0..fy1 {
+                        blend_conic_row(y, fx0, fx1);
+                    }
+                }
+                self.mark_dirty();
+                return true;
+            }
             Paint::Image { image, to_image, repeat, smooth, clamp } if image.width > 0 && image.height > 0 => {
                 let Some(inverse) = self.state.transform.invert() else { return false };
                 self.ensure_cpu();
