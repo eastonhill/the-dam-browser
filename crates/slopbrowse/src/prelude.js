@@ -34855,13 +34855,19 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           throw new DOMException("Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length (" + array.byteLength + ") exceeds the number of bytes of entropy available via this API (65536).", 'QuotaExceededError');
         }
         if (array.byteLength === 0) return array;
-        const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-        const random = host.randomBytes(array.byteLength);
-        for (let i = 0; i < bytes.length; i++) bytes[i] = random === null ? Math.floor(Math.random() * 256) : random.charCodeAt(i);
+        const bytes = array instanceof Uint8Array ? array : new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+        const random = host.randomUint8(array.byteLength);
+        if (random !== null) {
+          bytes.set(random);
+        } else {
+          for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+        }
         return array;
       },
       randomUUID() {
         if (!cryptoInstances.has(this)) throw new TypeError('Illegal invocation');
+        const u = host.randomUuid();
+        if (u !== null) return u;
         const b = this.getRandomValues(new Uint8Array(16));
         b[6] = (b[6] & 0x0f) | 0x40;
         b[8] = (b[8] & 0x3f) | 0x80;

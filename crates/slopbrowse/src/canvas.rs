@@ -1628,6 +1628,17 @@ pub fn measure_text_full(
     measure_text_styled(text, font, web_font, layout, letter_spacing, word_spacing, TextStyleOpts::default())
 }
 
+struct AsciiFontMetricsCache {
+    ascent: f32,
+    descent: f32,
+    glyphs: Box<[Option<(f32, Option<[f32; 4]>)>; 95]>,
+}
+
+thread_local! {
+    static ASCII_MEASURE_CACHE: std::cell::RefCell<std::collections::HashMap<(u32, bool, bool), AsciiFontMetricsCache>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 pub fn measure_text_styled(
     text: &str,
     font: &Font,
@@ -1637,6 +1648,112 @@ pub fn measure_text_styled(
     word_spacing: f32,
     opts: TextStyleOpts,
 ) -> TextMetrics {
+    // Fast path for printable ASCII system fonts: cache per-glyph (advance, bbox)
+    // and font metrics instead of building and flattening full Bezier outlines
+    // on every measureText() call.
+    if web_font.is_none()
+        && !opts.rtl
+        && opts.variant_caps == FontVariantCaps::Normal
+        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        let key = (font.size.to_bits(), font.bold, font.mono);
+        let (width, min_x, max_x, min_y, max_y, font_ascent, font_descent) =
+            ASCII_MEASURE_CACHE.with(|cell| {
+                let mut map = cell.borrow_mut();
+                if map.len() > 256 && !map.contains_key(&key) {
+                    map.clear();
+                }
+                let entry = map.entry(key).or_insert_with(|| {
+                    let (a, d) = geo::font_metrics(font.size, font.bold, font.mono);
+                    AsciiFontMetricsCache {
+                        ascent: a,
+                        descent: d,
+                        glyphs: vec![None; 95].into_boxed_slice().try_into().unwrap(),
+                    }
+                });
+                let mut pen = 0.0f32;
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let bytes = text.as_bytes();
+                let n = bytes.len();
+                for (i, &b) in bytes.iter().enumerate() {
+                    let slot = &mut entry.glyphs[(b - 0x20) as usize];
+                    let (adv, bbox) = *slot.get_or_insert_with(|| {
+                        let ch_bytes = [b];
+                        let s = std::str::from_utf8(&ch_bytes).unwrap();
+                        let (segs, adv) = geo::text_outline_spaced(s, font.size, font.bold, font.mono, 0.0, 0.0);
+                        let bbox = if segs.is_empty() {
+                            None
+                        } else {
+                            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                            for poly in geo::flatten(&segs, 0.2) {
+                                for p in poly.points {
+                                    x0 = x0.min(p.x);
+                                    x1 = x1.max(p.x);
+                                    y0 = y0.min(p.y);
+                                    y1 = y1.max(p.y);
+                                }
+                            }
+                            if x0 <= x1 && y0 <= y1 { Some([x0, y0, x1, y1]) } else { None }
+                        };
+                        (adv, bbox)
+                    });
+                    if let Some([bx0, by0, bx1, by1]) = bbox {
+                        min_x = min_x.min(pen + bx0);
+                        max_x = max_x.max(pen + bx1);
+                        min_y = min_y.min(by0);
+                        max_y = max_y.max(by1);
+                    }
+                    pen += adv;
+                    if b == b' ' {
+                        pen += word_spacing;
+                    }
+                    if i + 1 < n {
+                        pen += letter_spacing;
+                    }
+                }
+                (pen, min_x, max_x, min_y, max_y, entry.ascent, entry.descent)
+            });
+        let total_font = font_ascent + font_descent;
+        let (em_ascent, em_descent) = if total_font > 0.0 {
+            let ea = font.size * (font_ascent / total_font);
+            (ea, font.size - ea)
+        } else {
+            (font.size * 0.8, font.size * 0.2)
+        };
+        let hang_y = font_ascent * 0.8;
+        let ideo_y = -font_descent;
+        let baseline_shift = match layout.baseline {
+            Baseline::Alphabetic => 0.0,
+            Baseline::Top => em_ascent,
+            Baseline::Hanging => hang_y,
+            Baseline::Middle => (em_ascent - em_descent) * 0.5,
+            Baseline::Ideographic => ideo_y,
+            Baseline::Bottom => -em_descent,
+        };
+        let anchor_x = layout.align * width;
+        let (actual_left, actual_right, actual_ascent, actual_descent) = if min_x <= max_x && min_y <= max_y {
+            (anchor_x - min_x, max_x - anchor_x, -(min_y + baseline_shift), max_y + baseline_shift)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        return TextMetrics {
+            width,
+            actual_left,
+            actual_right,
+            actual_ascent,
+            actual_descent,
+            font_ascent: font_ascent - baseline_shift,
+            font_descent: font_descent + baseline_shift,
+            em_ascent: em_ascent - baseline_shift,
+            em_descent: em_descent + baseline_shift,
+            hanging_baseline: hang_y - baseline_shift,
+            alphabetic_baseline: -baseline_shift,
+            ideographic_baseline: ideo_y - baseline_shift,
+        };
+    }
     let (segs, width) = outline_text_styled(text, font, web_font, letter_spacing, word_spacing, opts);
     let (font_ascent, font_descent, hang, ideo) = match web_font {
         Some(wf) => wf.canvas_baselines(font.size),

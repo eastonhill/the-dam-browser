@@ -15809,14 +15809,17 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         st.ensure_geometry();
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
-        if st.computed_style_in(id, None).is_some_and(|s| s.overflow_scroll_container) {
+        let style = st.computed_style_in(id, None);
+        let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
             max = ScrollOffset::new(max.x.max(ov.x), max.y.max(ov.y));
         }
         let at = st.element_scroll.borrow().get(&id).copied().unwrap_or_default().clamp(max);
         let overflow = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
+        let scroll_left = if is_rtl && at.x > 0.0 { -at.x } else { at.x };
         let n = |v: f32| Value::Number(f64::from(v));
-        Ok(rt.new_array(vec![n(at.y), n(max.y), n(overflow.y.max(max.y)), n(at.x), n(max.x), n(overflow.x.max(max.x))]))
+        Ok(rt.new_array(vec![n(at.y), n(max.y), n(overflow.y.max(max.y)), n(scroll_left), n(max.x), n(overflow.x.max(max.x))]))
     });
     // elementScrollTo(node, y, relative) and elementScrollToXY(node, x, y,
     // relative): a coordinate that is not a number keeps its axis where it is.
@@ -15828,13 +15831,19 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         st.ensure_geometry();
         st.scroll_initial_target_overridden.borrow_mut().insert(Some(id));
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
-        if st.computed_style_in(id, None).is_some_and(|s| s.overflow_scroll_container) {
+        let style = st.computed_style_in(id, None);
+        let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
             max = ScrollOffset::new(max.x.max(ov.x), max.y.max(ov.y));
         }
         let now = st.element_scroll.borrow().get(&id).copied().unwrap_or_default();
-        let coord = |rt: &mut Runtime, v: Option<&Value>, keep: f32| v.map(|v| rt.to_number(v)).filter(|n| n.is_finite()).map_or(keep, |n| n as f32);
-        let dest = ScrollOffset::new(coord(rt, x, now.x), coord(rt, y, now.y)).clamp(max);
+        let coord = |rt: &mut Runtime, v: Option<&Value>, keep: f32, negate: bool| {
+            v.map(|v| rt.to_number(v))
+                .filter(|n| n.is_finite())
+                .map_or(keep, |n| if negate { -(n as f32) } else { n as f32 })
+        };
+        let dest = ScrollOffset::new(coord(rt, x, now.x, is_rtl), coord(rt, y, now.y, false)).clamp(max);
         let intent = if relative.is_some_and(|v| rt.to_bool(v)) { crate::snap::Intent::Direction } else { crate::snap::Intent::End };
         let [x, y] = st.snap_dest(Some(id), [now.x, now.y], [dest.x, dest.y], intent);
         let to = ScrollOffset::new(x, y).clamp(max);
@@ -16202,6 +16211,34 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             return Ok(Value::Null);
         }
         Ok(Value::str(&buf.iter().map(|&b| b as char).collect::<String>()))
+    });
+    native!("randomUint8", 1, |rt, _st, args| {
+        let n = args.first().map_or(0.0, |v| rt.to_number(v)).clamp(0.0, 65536.0) as usize;
+        let mut buf = vec![0u8; n];
+        if !slop_net::fill_secure_random(&mut buf) {
+            return Ok(Value::Null);
+        }
+        rt.new_uint8_array(buf)
+    });
+    native!("randomUuid", 0, |_rt, _st, _args| {
+        let mut b = [0u8; 16];
+        if !slop_net::fill_secure_random(&mut b) {
+            return Ok(Value::Null);
+        }
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [b'-'; 36];
+        let mut pos = 0usize;
+        for (i, &byte) in b.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                pos += 1;
+            }
+            out[pos] = HEX[(byte >> 4) as usize];
+            out[pos + 1] = HEX[(byte & 0x0f) as usize];
+            pos += 2;
+        }
+        Ok(Value::str(std::str::from_utf8(&out).unwrap()))
     });
     // A URL with one part set as the `URL` setters do (`slop_url`), as parts.
     native!("setUrlPart", 3, |rt, _st, args| {
