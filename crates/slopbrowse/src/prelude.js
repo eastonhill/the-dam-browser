@@ -14905,6 +14905,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     nodeList: array => nodeList(array),
     setSvgTime: (el, t) => { if (host.setSvgTime) host.setSvgTime(el._id, t); },
     treeVersion: host.treeVersion,
+    domVersion: host.domVersion,
     hasCssD: host.hasCssD,
   });
   delete global.__svgDomModule;
@@ -18209,6 +18210,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return null;
     }
     nextNode() {
+      if (this._filterFn === null && !this._active) {
+        const id = dom.twNext(this.root._id, this._current, this._whatToShow);
+        return id == null ? null : this._accept(id);
+      }
       let id = this._current, result = FILTER_ACCEPT;
       for (;;) {
         for (let c = dom.child(id, false); result !== FILTER_REJECT && c != null; c = dom.child(id, false)) {

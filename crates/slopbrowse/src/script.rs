@@ -1892,6 +1892,7 @@ struct State {
     /// The DOM version and geometry count `frames` was last matched against.
     frames_key: Cell<(u64, u64)>,
     geometry_count: Cell<u64>,
+    tw_last_idx: Cell<(NodeId, usize)>,
     /// Pictures of frames that arrived, for whoever draws this document.
     frame_pictures: RefCell<Vec<(NodeId, slop_image::Image)>>,
     /// A frame sent the whole page somewhere.
@@ -6424,6 +6425,7 @@ impl ScriptHost {
             frames_enabled: Cell::new(false),
             frames_key: Cell::new((u64::MAX, u64::MAX)),
             geometry_count: Cell::new(0),
+            tw_last_idx: Cell::new((0, 0)),
             frame_pictures: RefCell::default(),
             top_navigation: RefCell::new(None),
             frame_unscrolled: Cell::new(0.0),
@@ -11292,6 +11294,69 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Ok(Value::Null)
         } else {
             Ok(rt.new_array(out))
+        }
+    });
+    native!("twNext", 3, |rt, st, args| {
+        let root_id = node(rt, &st, args, 0)?;
+        let mut id = node(rt, &st, args, 1)?;
+        let mask = args.get(2).and_then(|v| v.as_number()).map_or(u32::MAX, |n| n as u32);
+        let dom = st.dom.borrow();
+        let (mut cached_id, mut cached_idx) = st.tw_last_idx.get();
+        let matches = |nid: NodeId| -> bool {
+            let k: u32 = match &dom.node(nid).data {
+                NodeData::Element(_) => 1,
+                NodeData::Text(_) => 3,
+                NodeData::ProcessingInstruction { .. } => 7,
+                NodeData::Comment(_) => 8,
+                NodeData::Document => 9,
+                NodeData::Doctype { .. } => 10,
+                NodeData::DocumentFragment => 11,
+            };
+            (mask & (1u32 << (k - 1))) != 0
+        };
+        loop {
+            while let Some(&c) = dom.children(id).first() {
+                id = c;
+                cached_id = id;
+                cached_idx = 0;
+                if matches(id) {
+                    st.tw_last_idx.set((cached_id, cached_idx));
+                    return Ok(Value::Number(id as f64));
+                }
+            }
+            let mut next = None;
+            let mut next_idx = 0usize;
+            let mut t = id;
+            loop {
+                if t == root_id {
+                    return Ok(Value::Null);
+                }
+                let Some(p) = dom.node(t).parent else {
+                    return Ok(Value::Null);
+                };
+                let ch = dom.children(p);
+                let pos = if t == cached_id && ch.get(cached_idx) == Some(&t) {
+                    Some(cached_idx)
+                } else {
+                    ch.iter().position(|&c| c == t)
+                };
+                if let Some(pos) = pos {
+                    if let Some(&s) = ch.get(pos + 1) {
+                        next = Some(s);
+                        next_idx = pos + 1;
+                        break;
+                    }
+                }
+                t = p;
+            }
+            let Some(n) = next else { return Ok(Value::Null) };
+            id = n;
+            cached_id = id;
+            cached_idx = next_idx;
+            if matches(id) {
+                st.tw_last_idx.set((cached_id, cached_idx));
+                return Ok(Value::Number(id as f64));
+            }
         }
     });
     native!("createElement", 2, |rt, st, args| {

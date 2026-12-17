@@ -17,7 +17,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
   configurable: true,
   value: function svgDomModule(deps) {
     'use strict';
-    const { global, SVGElement, DOMException, DOMRect, DOMTokenList, styleOf, layoutRect, scroll, nodeList, setSvgTime, treeVersion, hasCssD } = deps;
+    const { global, SVGElement, DOMException, DOMRect, DOMTokenList, styleOf, layoutRect, scroll, nodeList, setSvgTime, treeVersion, domVersion, hasCssD } = deps;
     // DOMMatrix and DOMPoint are made after this runs (prelude.js); late() gives them.
     let DOMMatrix = null, DOMPoint = null;
     const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -3080,10 +3080,28 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (!svg.contains(el) || !rendered(el, svg) || !isPointerSensitive(el)) return false;
       return !!meets(boxIn(svg, el), r, enclose);
     }
+    let bboxCacheVer = -1;
+    let bboxCache = new WeakMap();
     function bbox(el, options) {
       if (!connected(el) && !['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'].includes(el.localName)) return null;
-      const opts = { fill: options.fill !== false, stroke: !!options.stroke, clipped: !!options.clipped };
-      return boxOf(el, null, opts, true);
+      const fill = options.fill !== false, stroke = !!options.stroke, clipped = !!options.clipped;
+      if (domVersion) {
+        const ver = domVersion();
+        const key = (fill ? 1 : 0) | (stroke ? 2 : 0) | (clipped ? 4 : 0);
+        if (ver !== bboxCacheVer) {
+          bboxCacheVer = ver;
+          bboxCache = new WeakMap();
+        } else {
+          const entry = bboxCache.get(el);
+          if (entry && entry[key] !== undefined) return entry[key];
+        }
+        const b = boxOf(el, null, { fill, stroke, clipped }, true);
+        let entry = bboxCache.get(el);
+        if (!entry) { entry = new Array(8); bboxCache.set(el, entry); }
+        entry[key] = b;
+        return b;
+      }
+      return boxOf(el, null, { fill, stroke, clipped }, true);
     }
     function bboxRect(b) {
       const r = b ? [b[0], b[1], b[2] - b[0], b[3] - b[1]].map(Math.fround) : [0, 0, 0, 0];
