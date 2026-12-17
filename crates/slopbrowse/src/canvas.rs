@@ -5443,8 +5443,11 @@ impl Canvas2D {
     /// `getImageData`: straight RGBA, transparent outside the bitmap.
     pub fn get_image_data(&mut self, x: i64, y: i64, w: usize, h: usize) -> Vec<u8> {
         self.ensure_cpu();
-        let mut out = vec![0u8; w * h * 4];
         let (cw, ch) = (self.width() as i64, self.height() as i64);
+        if x == 0 && y == 0 && w as i64 == cw && h as i64 == ch {
+            return self.image.rgba.clone();
+        }
+        let mut out = vec![0u8; w * h * 4];
         for row in 0..h as i64 {
             let sy = y + row;
             if sy < 0 || sy >= ch {
@@ -5481,20 +5484,23 @@ impl Canvas2D {
         let x1 = (x0 + dirty_w).min(w as i64);
         let y1 = (y0 + dirty_h).min(h as i64);
         let (cw, ch) = (self.width() as i64, self.height() as i64);
-        for sy in y0c..y1 {
-            let ty = dy + sy;
-            if ty < 0 || ty >= ch {
-                continue;
-            }
-            for sx in x0c..x1 {
-                let tx = dx + sx;
-                if tx < 0 || tx >= cw {
-                    continue;
-                }
-                let s = ((sy * w as i64 + sx) * 4) as usize;
-                let d = ((ty * cw + tx) * 4) as usize;
-                if s + 4 <= data.len() {
-                    self.image.rgba[d..d + 4].copy_from_slice(&data[s..s + 4]);
+        let sx0 = x0c.max(-dx);
+        let sx1 = x1.min(cw - dx);
+        let sy0 = y0c.max(-dy);
+        let sy1 = y1.min(ch - dy);
+        if sx0 < sx1 && sy0 < sy1 {
+            let row_bytes = ((sx1 - sx0) * 4) as usize;
+            for sy in sy0..sy1 {
+                let ty = dy + sy;
+                let s = ((sy * w as i64 + sx0) * 4) as usize;
+                let d = ((ty * cw + (dx + sx0)) * 4) as usize;
+                if s + row_bytes <= data.len() {
+                    self.image.rgba[d..d + row_bytes].copy_from_slice(&data[s..s + row_bytes]);
+                } else if s < data.len() {
+                    let avail = (data.len() - s) & !3;
+                    if avail > 0 {
+                        self.image.rgba[d..d + avail].copy_from_slice(&data[s..s + avail]);
+                    }
                 }
             }
         }

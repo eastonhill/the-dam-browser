@@ -11238,8 +11238,61 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 }
             }
         }
-        copy_input_state(&mut dom, id, cloned, deep);
+        if !dom.input_values.is_empty()
+            || !dom.input_checked.is_empty()
+            || !dom.indeterminate_nodes.is_empty()
+        {
+            copy_input_state(&mut dom, id, cloned, deep);
+        }
         Ok(Value::Number(cloned as f64))
+    });
+    native!("cloneSpecials", 4, |rt, st, args| {
+        let from_root = node(rt, &st, args, 0)?;
+        let to_root = node(rt, &st, args, 1)?;
+        let deep = args.get(2).is_some_and(|v| rt.to_bool(v));
+        let check_indet = args.get(3).is_some_and(|v| rt.to_bool(v));
+        let dom = st.dom.borrow();
+        let hidden_nonces = st.hidden_nonces.borrow();
+        let has_hidden = !hidden_nonces.is_empty();
+        let mut stack: Vec<(NodeId, NodeId)> = Vec::with_capacity(if deep { 32 } else { 2 });
+        stack.push((from_root, to_root));
+        let mut out: Vec<Value> = Vec::new();
+        while let Some((f, t)) = stack.pop() {
+            if let NodeData::Element(e) = &dom.nodes[t].data {
+                if (has_hidden && hidden_nonces.contains_key(&f)) || e.attr("nonce").is_some() {
+                    out.push(Value::Number(f as f64));
+                    out.push(Value::Number(t as f64));
+                    out.push(Value::Number(3.0));
+                }
+                if e.namespace == Namespace::Html {
+                    if e.name == "script" {
+                        out.push(Value::Number(f as f64));
+                        out.push(Value::Number(t as f64));
+                        out.push(Value::Number(1.0));
+                    } else if check_indet && e.name == "input" {
+                        out.push(Value::Number(f as f64));
+                        out.push(Value::Number(t as f64));
+                        out.push(Value::Number(2.0));
+                    }
+                }
+            }
+            if deep || dom.is_shadow_root(f) {
+                let fc = dom.children(f);
+                let tc = dom.children(t);
+                let n = fc.len().min(tc.len());
+                for i in (0..n).rev() {
+                    stack.push((fc[i], tc[i]));
+                }
+            }
+            if let (Some(fsr), Some(tsr)) = (dom.shadow_root(f), dom.shadow_root(t)) {
+                stack.push((fsr, tsr));
+            }
+        }
+        if out.is_empty() {
+            Ok(Value::Null)
+        } else {
+            Ok(rt.new_array(out))
+        }
     });
     native!("createElement", 2, |rt, st, args| {
         let name = text(rt, args, 0);

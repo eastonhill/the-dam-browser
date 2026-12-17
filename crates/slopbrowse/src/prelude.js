@@ -55,10 +55,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     return typeof value === 'string' ? value : String(value);
   }
+  let hasExplicitNonces = 0;
+  let hasInputIndeterminate = 0;
   const elementNonce = el => {
     if (el._nonce !== undefined) return el._nonce;
     const hidden = host.getHiddenNonce ? host.getHiddenNonce(el._id) : '';
-    if (hidden) { el._nonce = hidden; return hidden; }
+    if (hidden) { el._nonce = hidden; hasExplicitNonces = 1; return hidden; }
     return dom.getAttrNS(el._id, null, 'nonce') || '';
   };
 
@@ -2034,7 +2036,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (movingNode || !el.isConnected) return;
     if (host.cspHasHeaderPolicy && !host.cspHasHeaderPolicy()) return;
     const nv = dom.getAttrNS(el._id, null, 'nonce');
-    if (nv) { el._nonce = nv; dom.setAttr(el._id, 'nonce', ''); }
+    if (nv) { el._nonce = nv; hasExplicitNonces = 1; dom.setAttr(el._id, 'nonce', ''); }
   }
   function runPostConnect(parentId, moved, wasConnected) {
     const parentRoot = dom.rootOf(parentId);
@@ -3949,7 +3951,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     const qname = el.namespaceURI === HTML_NS && !el.ownerDocument._xml ? asciiLower(name) : name;
     if (qname === 'is' && el.namespaceURI === HTML_NS) freezeIsValue(id);
     const isHtmlDetails = local === 'details' && el.namespaceURI === HTML_NS;
-    if (qname === 'nonce') el._nonce = value === null ? '' : value;
+    if (qname === 'nonce') { el._nonce = value === null ? '' : value; hasExplicitNonces = 1; }
     const detailsWasOpen = isHtmlDetails && qname === 'open' ? dom.getAttrNS(id, null, 'open') !== null : false;
     const detailsOpenChanged = isHtmlDetails && qname === 'open' && detailsWasOpen !== (value !== null);
     const detailsNameChanged = isHtmlDetails && qname === 'name' && value !== null && value !== '' && dom.getAttrNS(id, null, 'open') !== null;
@@ -4358,7 +4360,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         };
         copyNames(this._id, id);
       }
-      markScripts(this._id, id);
+      if (hasExplicitNonces) {
+        markScripts(this._id, id);
+      } else {
+        const specials = dom.cloneSpecials(this._id, id, !!deep, hasInputIndeterminate);
+        if (specials !== null) {
+          for (let i = 0; i < specials.length; i += 3) {
+            const from = specials[i], to = specials[i + 1], kind = specials[i + 2];
+            const origW = wrappers[from];
+            if (kind === 3) {
+              if (origW) {
+                const n = elementNonce(origW);
+                if (n || origW._nonce !== undefined) { wrap(to)._nonce = n; hasExplicitNonces = 1; }
+              }
+            } else if (kind === 1) {
+              if (origW && startedScripts.has(origW)) {
+                startedScripts.add(wrap(to));
+              } else {
+                const w = wrap(to);
+                w._forceAsync = true;
+                pendingScripts.add(w);
+                hasPendingScripts = pendingScripts.size;
+                dom.setDomFlags(domSlow, hasCE, hasPendingScripts, domSlowNoDocs, hasOtherDocs);
+              }
+            } else if (kind === 2) {
+              if (origW && inputIndeterminate.get(origW)) inputIndeterminate.set(wrap(to), true);
+            }
+          }
+        }
+      }
       if (ceRegistry.size && !fromInert) ceUpgradeTree(id);
       return wrap(id);
     }
@@ -5848,10 +5878,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const t = dom.attrTriple(el._id, local, ns);
       dom.removeAttrNS(el._id, ns, local);
       detachAttrNode(el, ns, t[1], old);
-      if (ns === null && local === 'nonce') el._nonce = '';
+      if (ns === null && local === 'nonce') { el._nonce = ''; hasExplicitNonces = 1; }
     } else {
       dom.setAttrNS(el._id, ns, qualified, value);
-      if (ns === null && local === 'nonce') el._nonce = value;
+      if (ns === null && local === 'nonce') { el._nonce = value; hasExplicitNonces = 1; }
     }
     if (ns === null && local === 'type') el._inputType = undefined;
     queueMutation(el._id, 'attributes', { attributeName: local, attributeNamespace: ns, oldValue: old });
@@ -8218,7 +8248,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         if (attr._ns === null && attr.localName === 'is' && this.namespaceURI === HTML_NS) freezeIsValue(this._id);
         const oldValue = dom.getAttrNS(this._id, old._ns, old.localName);
         dom.replaceAttrNS(this._id, attr._ns, attr._name, value);
-        if (attr._ns === null && attr.localName === 'nonce') this._nonce = value;
+        if (attr._ns === null && attr.localName === 'nonce') { this._nonce = value; hasExplicitNonces = 1; }
         queueMutation(this._id, 'attributes', { attributeName: attr.localName, attributeNamespace: attr._ns, oldValue });
         if (this._ce === 'custom') ceAttributeChanged(this, attr.localName, oldValue, value, attr._ns);
         detachAttrNode(this, old._ns, old._name, oldValue);
@@ -9981,12 +10011,13 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (!this || this._id === undefined) return undefined;
       if (this._nonce !== undefined) return this._nonce;
       const hidden = host.getHiddenNonce ? host.getHiddenNonce(this._id) : '';
-      if (hidden) { this._nonce = hidden; return hidden; }
+      if (hidden) { this._nonce = hidden; hasExplicitNonces = 1; return hidden; }
       return dom.getAttrNS(this._id, null, 'nonce') || '';
     },
     set(v) {
       if (!this || this._id === undefined) { plainProperty(this, 'nonce', v); return; }
       this._nonce = v == null ? '' : String(v);
+      hasExplicitNonces = 1;
     },
   };
   function installReflection() {
@@ -14712,7 +14743,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   });
   defineOn(global.HTMLInputElement, {
     get indeterminate() { return !!inputIndeterminate.get(this); },
-    set indeterminate(v) { inputIndeterminate.set(this, !!v); if (host.setIndeterminate) host.setIndeterminate(this._id, !!v); },
+    set indeterminate(v) { if (v) hasInputIndeterminate = 1; inputIndeterminate.set(this, !!v); if (host.setIndeterminate) host.setIndeterminate(this._id, !!v); },
     get list() {
       const id = this.getAttribute('list');
       if (!id) return null;
