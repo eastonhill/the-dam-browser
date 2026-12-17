@@ -2742,7 +2742,7 @@ impl<'b> Engine<'_, 'b> {
                 let parent_persp = my_persp.filter(|_| m3d.is_some() || eff_preserve_3d).map(|(_, d, po)| (d, po));
                 let has_persp = parent_persp.is_some();
                 let need_m3d = !s.compositor_transform
-                    && m3d.is_some_and(|m| !slop_style::is_matrix_2d(&m) || eff_preserve_3d || s.backface_hidden || has_persp);
+                    && m3d.is_some_and(|m| !slop_style::is_matrix_2d(&m) || eff_preserve_3d || s.backface_hidden || has_persp || sticky.is_some());
                 let matrix3d = if need_m3d {
                     used_matrix3d = true;
                     m3d

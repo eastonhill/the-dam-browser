@@ -2445,7 +2445,30 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       return m;
     }
     // The CTM (screen: to client coordinates; else to the nearest viewport's).
+    let ctmCacheVer = -1;
+    let ctmCache = new WeakMap();
     function ctm(el, screen) {
+      if (domVersion) {
+        const ver = domVersion();
+        if (ver !== ctmCacheVer) {
+          ctmCacheVer = ver;
+          ctmCache = new WeakMap();
+        }
+        const sk = screen && scroll ? scroll().join(',') : '';
+        let entry = ctmCache.get(el);
+        if (entry) {
+          if (!screen && entry[0] !== undefined) return entry[0];
+          if (screen && entry[1] !== undefined && entry[2] === sk) return entry[1];
+        }
+        const res = ctmUncached(el, screen);
+        entry = ctmCache.get(el);
+        if (!entry) { entry = [undefined, undefined, '']; ctmCache.set(el, entry); }
+        if (screen) { entry[1] = res; entry[2] = sk; } else { entry[0] = res; }
+        return res;
+      }
+      return ctmUncached(el, screen);
+    }
+    function ctmUncached(el, screen) {
       let m = isSvg(el, 'svg') ? [1, 0, 0, 1, 0, 0] : ownTransform(el);
       if (isSvg(el, 'svg')) {
         if (!screen && !ownerSvg(el)) return m;
