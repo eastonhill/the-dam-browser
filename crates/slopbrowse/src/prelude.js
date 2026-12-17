@@ -10998,7 +10998,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (first && report && first.unhandled && typeof first.target.focus === 'function') first.target.focus();
       return !first;
     }
-    if (!el.willValidate || el.validity.valid) return true;
+    if (!el.willValidate) return true;
+    const isValid = el.localName === 'select'
+      ? el.validity.valid
+      : (!el._customValidity && !(dom.validity(el._id)?.length));
+    if (isValid) return true;
     const unhandled = el.dispatchEvent(new Event('invalid', { cancelable: true }));
     if (report && unhandled) el.focus();
     return false;

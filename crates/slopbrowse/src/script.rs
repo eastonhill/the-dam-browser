@@ -2130,6 +2130,9 @@ struct State {
     layout_scroll: Cell<f32>,
     /// The elements' scroll offsets `geometry` was laid out with.
     geometry_element_scroll: RefCell<std::collections::HashMap<NodeId, ScrollOffset>>,
+    /// Per-DOM-version cache of `<form>` named control `id`/`name` values for
+    /// O(1) `dom.formHasNamed` lookups on repeated `form.elements` accesses.
+    form_named_cache: RefCell<Option<(u64, NodeId, std::collections::HashSet<String>)>>,
     /// Each snap container's remembered target elements and reported
     /// `scrollsnapchange` targets (`None`: the page).
     snap_memory: RefCell<std::collections::HashMap<Option<NodeId>, SnapRecord>>,
@@ -6526,6 +6529,7 @@ impl ScriptHost {
             layout_canvas_images: Cell::new(0),
             layout_scroll: Cell::new(0.0),
             geometry_element_scroll: RefCell::default(),
+            form_named_cache: RefCell::default(),
             snap_memory: RefCell::default(),
             snap_pending: RefCell::default(),
             snap_events: RefCell::default(),
@@ -12939,12 +12943,31 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
     native!("formHasNamed", 2, |rt, st, args| {
         let id = node(rt, &st, args, 0)?;
         let key = text(rt, args, 1);
+        let ver = st.version.get();
+        let mut cache = st.form_named_cache.borrow_mut();
+        if let Some((cver, cid, set)) = cache.as_ref()
+            && *cver == ver
+            && *cid == id
+        {
+            return Ok(Value::Bool(set.contains(key.as_str())));
+        }
         let dom = st.dom.borrow();
-        let found = slop_css::validity::form_controls(&dom, id).into_iter().any(|cid| {
-            dom.attribute(cid, "id") == Some(key.as_str())
-                || (dom.element(cid).is_some_and(|e| e.namespace == Namespace::Html)
-                    && dom.attribute(cid, "name") == Some(key.as_str()))
-        });
+        let mut set = std::collections::HashSet::new();
+        for cid in slop_css::validity::form_controls(&dom, id) {
+            if let Some(v) = dom.attribute(cid, "id")
+                && !v.is_empty()
+            {
+                set.insert(v.to_string());
+            }
+            if dom.element(cid).is_some_and(|e| e.namespace == Namespace::Html)
+                && let Some(v) = dom.attribute(cid, "name")
+                && !v.is_empty()
+            {
+                set.insert(v.to_string());
+            }
+        }
+        let found = set.contains(key.as_str());
+        *cache = Some((ver, id, set));
         Ok(Value::Bool(found))
     });
     // selectOptions(select, selectedOnly): the options of a <select>.
@@ -17195,7 +17218,21 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             out
         });
         let found = bounds.get(&id).map(|&([x, y, w, h], fixed)| {
-            [x, if fixed { y + st.scroll.get() } else { y }, w, h]
+            if fixed {
+                [x, y + st.scroll.get(), w, h]
+            } else {
+                let [sx, sy] = st.page_scroll();
+                let (sdx, sdy) = if !st.geometry_own.get()
+                    && let Some((_, h)) = st.renderer_hit_layout.borrow().as_ref()
+                {
+                    h.sticky_offset_for_node(id, sx, sy)
+                } else if let Some(l) = st.hit_layout.borrow().as_ref() {
+                    l.sticky_offset_for_node(id, sx, sy)
+                } else {
+                    (0.0, 0.0)
+                };
+                [x + sdx, y + sdy, w, h]
+            }
         });
         drop(cached);
         Ok(match found {
@@ -17372,6 +17409,20 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             st.layout_struct_dirty.set(true);
             st.ensure_geometry_inner(false, true);
             rect = st.geometry.borrow().get(&id).copied();
+        }
+        if let Some(r) = rect.as_mut() {
+            let [sx, sy] = st.page_scroll();
+            let (sdx, sdy) = if !st.geometry_own.get()
+                && let Some((_, h)) = st.renderer_hit_layout.borrow().as_ref()
+            {
+                h.sticky_offset_for_node(id, sx, sy)
+            } else if let Some(l) = st.hit_layout.borrow().as_ref() {
+                l.sticky_offset_for_node(id, sx, sy)
+            } else {
+                (0.0, 0.0)
+            };
+            r[0] += sdx;
+            r[1] += sdy;
         }
         if missing && st.debug_turns {
             let (q, still) = st.missing_queries.get();

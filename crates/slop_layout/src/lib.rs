@@ -582,6 +582,12 @@ impl HitLayout {
         sticky_hit_area_in(&self.sticky, &self.links, &self.boxes, x, y, scroll_y, boxes)
     }
 
+    /// Viewport-level `position: sticky` offset `(dx, dy)` for `node` at
+    /// `(scroll_x, scroll_y)` (CSS Positioned Layout 3 §3.6).
+    pub fn sticky_offset_for_node(&self, node: slop_html::NodeId, scroll_x: f32, scroll_y: f32) -> (f32, f32) {
+        sticky_offset_for_node_in(&self.sticky, &self.links, &self.boxes, node, scroll_x, scroll_y)
+    }
+
     pub fn element_at_viewport(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
         let fixed = pick_link_or_box(
             topmost_area(&self.fixed_links, x, y),
@@ -966,6 +972,68 @@ impl StickyArea {
 
 /// Hit-test sticky areas at viewport `(x, y)` and vertical scroll `scroll_y`,
 /// accumulating offsets for nested sticky ancestors.
+fn sticky_offset_for_node_in(
+    sticky: &[StickyArea],
+    links: &[LinkArea],
+    boxes: &[LinkArea],
+    node: slop_html::NodeId,
+    scroll_x: f32,
+    scroll_y: f32,
+) -> (f32, f32) {
+    if sticky.is_empty() {
+        return (0.0, 0.0);
+    }
+    // `sticky` is recorded inner-before-outer; find the innermost sticky area
+    // whose `boxes` or `links` range contains `node`.
+    let mut target_idx = None;
+    for (i, s) in sticky.iter().enumerate() {
+        let in_boxes = s.boxes.end <= boxes.len() && boxes[s.boxes.clone()].iter().any(|b| b.node == node);
+        let in_links = !in_boxes && s.links.end <= links.len() && links[s.links.clone()].iter().any(|b| b.node == node);
+        if in_boxes || in_links {
+            target_idx = Some(i);
+            break;
+        }
+    }
+    let Some(target) = target_idx else {
+        return (0.0, 0.0);
+    };
+    let mut shifts = vec![(0.0f32, 0.0f32); sticky.len()];
+    for i in (target..sticky.len()).rev() {
+        let s = &sticky[i];
+        let mut parent_shift = (0.0f32, 0.0f32);
+        for j in (i + 1)..sticky.len() {
+            let p = &sticky[j];
+            let contains_boxes = !s.boxes.is_empty() && p.boxes.start <= s.boxes.start && s.boxes.end <= p.boxes.end;
+            let contains_links = !s.links.is_empty() && p.links.start <= s.links.start && s.links.end <= p.links.end;
+            if contains_boxes || contains_links {
+                parent_shift = shifts[j];
+                break;
+            }
+        }
+        let mut shifted_box = s.box_rect;
+        shifted_box[0] += parent_shift.0;
+        shifted_box[1] += parent_shift.1;
+        let mut shifted_cb = s.cb_rect;
+        shifted_cb[0] += parent_shift.0;
+        shifted_cb[1] += parent_shift.1;
+        let (dx, dy) = sticky_offset(
+            shifted_box,
+            shifted_cb,
+            s.top,
+            s.bottom,
+            s.left,
+            s.right,
+            s.rtl,
+            scroll_x,
+            scroll_y,
+            s.viewport[0],
+            s.viewport[1],
+        );
+        shifts[i] = (parent_shift.0 + dx, parent_shift.1 + dy);
+    }
+    shifts[target]
+}
+
 fn sticky_hit_area_in<'a>(
     sticky: &[StickyArea],
     links: &'a [LinkArea],
@@ -1460,6 +1528,12 @@ impl LayoutResult {
     /// What a viewport point hits inside a sticky box that has moved.
     fn sticky_hit_area(&self, x: f32, y: f32, scroll_y: f32, boxes: bool) -> Option<&LinkArea> {
         sticky_hit_area_in(&self.sticky, &self.links, &self.boxes, x, y, scroll_y, boxes)
+    }
+
+    /// Viewport-level `position: sticky` offset `(dx, dy)` for `node` at
+    /// `(scroll_x, scroll_y)` (CSS Positioned Layout 3 §3.6).
+    pub fn sticky_offset_for_node(&self, node: slop_html::NodeId, scroll_x: f32, scroll_y: f32) -> (f32, f32) {
+        sticky_offset_for_node_in(&self.sticky, &self.links, &self.boxes, node, scroll_x, scroll_y)
     }
 
     /// The innermost element box at a page position (links win within the same
