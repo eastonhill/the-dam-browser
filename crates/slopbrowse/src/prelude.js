@@ -1598,11 +1598,54 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   function checkShadowSlots(rootId) {
     if (rootId == null || !dom.isShadowRoot(rootId)) return;
     const slotIds = dom.query(rootId, 'slot', true);
+    if (!slotIds.length) return;
+    const root = wrap(rootId);
+    if (root.slotAssignment === 'manual') {
+      for (let i = 0; i < slotIds.length; i++) {
+        const slot = wrap(slotIds[i]);
+        const now = assignedTo(slot);
+        const prev = slotCache.get(slot);
+        const same = prev ? prev.length === now.length && prev.every((n, j) => n === now[j]) : now.length === 0;
+        if (!same) {
+          slotCache.set(slot, now);
+          signalSlotChange(slot);
+        }
+      }
+      return;
+    }
+    // Named slot assignment: build first-slot-per-name map once in O(S)
+    // and partition host children once in O(C), avoiding O(S*C*Q) queries.
+    const firstByName = new Map();
+    const bySlot = new Map();
     for (let i = 0; i < slotIds.length; i++) {
-      const slot = wrap(slotIds[i]);
-      const now = assignedTo(slot);
+      const sid = slotIds[i];
+      const name = dom.getAttrNS(sid, null, 'name') || '';
+      if (!firstByName.has(name)) firstByName.set(name, sid);
+      bySlot.set(sid, []);
+    }
+    const hostId = dom.parent(rootId);
+    if (hostId != null) {
+      const kids = dom.children(hostId);
+      for (let i = 0; i < kids.length; i++) {
+        const cid = kids[i];
+        const k = dom.kind(cid);
+        if (k !== 1 && k !== 3) continue;
+        const sname = k === 1 ? (dom.getAttrNS(cid, null, 'slot') || '') : '';
+        const sid = firstByName.get(sname);
+        if (sid !== undefined) bySlot.get(sid).push(wrap(cid));
+      }
+    }
+    for (let i = 0; i < slotIds.length; i++) {
+      const sid = slotIds[i];
+      const slot = wrap(sid);
+      const now = bySlot.get(sid);
       const prev = slotCache.get(slot);
-      const same = prev ? prev.length === now.length && prev.every((n, j) => n === now[j]) : now.length === 0;
+      let same = prev ? prev.length === now.length : now.length === 0;
+      if (same && prev) {
+        for (let j = 0; j < now.length; j++) {
+          if (prev[j] !== now[j]) { same = false; break; }
+        }
+      }
       if (!same) {
         slotCache.set(slot, now);
         signalSlotChange(slot);
@@ -7967,7 +8010,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   Object.defineProperty(DOMRect.prototype, Symbol.toStringTag, { value: 'DOMRect', configurable: true });
 
   // ---- Element names (DOM §1.6 / §4.9) ----
-  const asciiLower = s => s.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
+  const asciiLower = s => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 65 && c <= 90) {
+        let out = s.slice(0, i) + String.fromCharCode(c + 32);
+        for (let j = i + 1; j < s.length; j++) {
+          const cj = s.charCodeAt(j);
+          out += (cj >= 65 && cj <= 90) ? String.fromCharCode(cj + 32) : s[j];
+        }
+        return out;
+      }
+    }
+    return s;
+  };
   // tagName asks for this on every read: cache by name.
   const upperCache = new Map();
   const asciiUpper = s => {
@@ -8360,33 +8416,70 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       this.replaceWith(...holder.childNodes);
     }
     insertAdjacentElement(where, element) {
-      const w = asciiLower(String(where));
+      const w = (where === 'beforeend' || where === 'afterbegin' || where === 'beforebegin' || where === 'afterend')
+        ? where : asciiLower(String(where));
       // Before or after an element with no parent: nothing (DOM 4.9).
-      if ((w === 'beforebegin' || w === 'afterend') && !this.parentNode) return null;
-      switch (w) {
-        case 'beforebegin': this.before(element); break;
-        case 'afterbegin': this.prepend(element); break;
-        case 'beforeend': this.append(element); break;
-        case 'afterend': this.after(element); break;
-        default: throw new DOMException('Invalid position', 'SyntaxError');
+      if (w === 'beforeend') {
+        if (element instanceof Node) this.appendChild(element); else this.append(element);
+        return element;
       }
-      return element;
+      if (w === 'afterbegin') {
+        if (element instanceof Node) this.insertBefore(element, this.firstChild); else this.prepend(element);
+        return element;
+      }
+      if (w === 'beforebegin') {
+        const p = this.parentNode;
+        if (!p) return null;
+        if (element instanceof Node) p.insertBefore(element, this); else this.before(element);
+        return element;
+      }
+      if (w === 'afterend') {
+        const p = this.parentNode;
+        if (!p) return null;
+        if (element instanceof Node) p.insertBefore(element, this.nextSibling); else this.after(element);
+        return element;
+      }
+      throw new DOMException('Invalid position', 'SyntaxError');
     }
     insertAdjacentHTML(where, html) {
       const s = enforceTrustedTypes ? ttRequireHTML(html, 'Element insertAdjacentHTML') : (html == null ? '' : typeof html === 'string' ? html : String(html));
-      const w = asciiLower(String(where));
-      if (w !== 'beforebegin' && w !== 'afterbegin' && w !== 'beforeend' && w !== 'afterend') {
-        throw new DOMException('Invalid position', 'SyntaxError');
-      }
+      const w = (where === 'beforeend' || where === 'afterbegin' || where === 'beforebegin' || where === 'afterend')
+        ? where : asciiLower(String(where));
+      let posCode = -1;
+      if (w === 'beforebegin') posCode = 0;
+      else if (w === 'afterbegin') posCode = 1;
+      else if (w === 'beforeend') posCode = 2;
+      else if (w === 'afterend') posCode = 3;
+      else throw new DOMException('Invalid position', 'SyntaxError');
       // Parsed in the context it lands in: `<tr>` into a tbody, `<option>`
       // into a select, SVG children into `<svg>`.
-      const outside = w === 'beforebegin' || w === 'afterend';
+      const outside = posCode === 0 || posCode === 3;
+      const doc = this.ownerDocument || documentObject;
+      if (!doc._xml && !domSlow && !hasPendingScripts && !(hasScopedCE || nodeReg.size)
+          && !s.includes('customelementregistry') && !s.includes('CUSTOMELEMENTREGISTRY')) {
+        if (outside) {
+          const pId = dom.parent(this._id);
+          if (pId == null || dom.kind(pId) === 9) {
+            throw new DOMException('The element has no parent', 'NoModificationAllowedError');
+          }
+        }
+        const res = dom.insertAdjacentHTML(this._id, posCode, s);
+        if (res !== null) {
+          const hostEl = outside ? this.parentNode : this;
+          if (res && hostEl && hostEl.isConnected) exposeNamesIn(hostEl);
+          if (hostEl && (s.includes('details') || s.includes('DETAILS'))) detailsTreeInserted([hostEl], true);
+          if (hostEl && (s.includes('autofocus') || s.includes('AUTOFOCUS')) && hostEl.isConnected) enqueueAutofocusTree(hostEl);
+          if (hostEl && /refresh/i.test(s) && /<meta/i.test(s)) {
+            for (const m of hostEl.querySelectorAll('meta[http-equiv]')) maybeTriggerMetaRefresh(m);
+          }
+          return;
+        }
+      }
       let context = outside ? this.parentNode : this;
       if (outside && (!context || context.nodeType === 9)) {
         throw new DOMException('The element has no parent', 'NoModificationAllowedError');
       }
       if (outside && context.nodeType !== 1) context = null;
-      const doc = this.ownerDocument || documentObject;
       if (doc._xml) {
         const fragId = parseXmlFragment(doc, context, s);
         const frag = wrap(fragId);
@@ -12166,15 +12259,36 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     return null;
   };
   const assignedTo = slot => {
-    const root = slot.getRootNode();
-    if (!(root instanceof ShadowRoot)) return [];
+    const rootId = dom.root(slot._id);
+    if (!dom.isShadowRoot(rootId)) return [];
+    const root = wrap(rootId);
     if (root.slotAssignment === 'manual') {
       const list = slot._manualNodes;
       if (!list || !list.length) return [];
       const host = root.host;
       return list.filter(n => n.parentNode === host && n._manualSlot === slot);
     }
-    return Array.from(root.host.childNodes).filter(n => (n.nodeType === 1 || n.nodeType === 3) && slotFor(n, false) === slot);
+    const targetName = dom.getAttrNS(slot._id, null, 'name') || '';
+    const slotIds = dom.query(rootId, 'slot', true);
+    for (let i = 0; i < slotIds.length; i++) {
+      const sid = slotIds[i];
+      if ((dom.getAttrNS(sid, null, 'name') || '') === targetName) {
+        if (sid !== slot._id) return [];
+        break;
+      }
+    }
+    const hostId = dom.parent(rootId);
+    if (hostId == null) return [];
+    const kids = dom.children(hostId);
+    const out = [];
+    for (let i = 0; i < kids.length; i++) {
+      const cid = kids[i];
+      const k = dom.kind(cid);
+      if (k !== 1 && k !== 3) continue;
+      const sname = k === 1 ? (dom.getAttrNS(cid, null, 'slot') || '') : '';
+      if (sname === targetName) out.push(wrap(cid));
+    }
+    return out;
   };
   // "Find flattened slotables": slots among them give theirs, and an
   // empty slot its own children.

@@ -3378,45 +3378,82 @@ impl State {
                 roots.extend(moved.iter().filter(|&&c| dom.parent(c) == Some(level)));
             }
             if structural {
+                let level_already_dirty = matches!(&*self.style_dirty.borrow(), StyleDirty::Subtrees(v) if v.contains(&level));
+                if level_already_dirty {
+                    continue;
+                }
                 // `+`, `~` and counting from the start reach only the
                 // siblings after an inserted node; counting from the end,
                 // a removal or a move (whose old place is gone), all of them.
                 let kids = dom.children(level);
-                let from = if inserted && old_parent.is_none() && !p.has_positional_from_end() {
-                    kids.iter().position(|c| moved.contains(c)).unwrap_or(0)
-                } else {
-                    0
-                };
-                // The elements right before and after the inserted nodes
-                // (for `:last-child`, `:first-child`, `+`); a removal or a
-                // move leaves no place to look at, so any may be.
+                let (mut first, mut last) = (None::<usize>, None::<usize>);
+                for &m in moved {
+                    if dom.parent(m) == Some(level)
+                        && let Some(idx) = dom.index_in_parent(m)
+                    {
+                        first = Some(first.map_or(idx, |f| f.min(idx)));
+                        last = Some(last.map_or(idx, |l| l.max(idx)));
+                    }
+                }
                 let known = inserted && old_parent.is_none();
-                let first = kids.iter().position(|c| moved.contains(c));
-                let last = kids.iter().rposition(|c| moved.contains(c));
                 let is_el = |c: &&NodeId| dom.element(**c).is_some();
                 let next = last.and_then(|i| kids[i + 1..].iter().find(is_el)).copied();
                 let prev = first.and_then(|i| kids[..i].iter().rev().find(is_el)).copied();
                 let (mut deep, mut shallow) = (Vec::new(), Vec::new());
-                for &c in &kids[from..] {
-                    let Some(e) = dom.element(c).filter(|_| !moved.contains(&c)) else { continue };
-                    let (n, pv) = if known { (Some(c) == next, Some(c) == prev) } else { (true, true) };
-                    // (Classes match case-insensitively in quirks mode.)
-                    match if dom.quirks_mode { Some(true) } else { p.sibling_change_reaches(e, n, pv) } {
-                        Some(true) => deep.push(c),
-                        Some(false) => shallow.push(c | slop_style::SHALLOW_ROOT),
-                        None => {}
+                if known && !dom.quirks_mode && !p.has_far_sibling_reach() {
+                    // Only immediate neighbors can be reached (e.g. `:first-child`,
+                    // `:last-child`, `+`): O(1) instead of scanning all siblings.
+                    for (cand, n, pv) in [(next, true, false), (prev, false, true)] {
+                        if let Some(c) = cand
+                            && let Some(e) = dom.element(c)
+                        {
+                            match p.sibling_change_reaches(e, n, pv) {
+                                Some(true) => deep.push(c),
+                                Some(false) => shallow.push(c | slop_style::SHALLOW_ROOT),
+                                None => {}
+                            }
+                        }
                     }
-                }
-                if deep.len() > 64 || shallow.len() > 256 {
-                    if !is_top(level) {
-                        roots.push(level);
-                        continue;
+                } else {
+                    let from = if known && !p.has_positional_from_end() {
+                        first.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let mut overflow = false;
+                    for &c in &kids[from..] {
+                        let Some(e) = dom.element(c).filter(|_| !moved.contains(&c)) else { continue };
+                        let (n, pv) = if known { (Some(c) == next, Some(c) == prev) } else { (true, true) };
+                        // (Classes match case-insensitively in quirks mode.)
+                        match if dom.quirks_mode { Some(true) } else { p.sibling_change_reaches(e, n, pv) } {
+                            Some(true) => {
+                                deep.push(c);
+                                if deep.len() > 64 {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                            Some(false) => {
+                                shallow.push(c | slop_style::SHALLOW_ROOT);
+                                if shallow.len() > 256 {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                            None => {}
+                        }
                     }
-                    if debug_restyle() {
-                        eprintln!("[restyle] siblings: {} deep, {} shallow of {}", deep.len(), shallow.len(), kids.len());
+                    if overflow {
+                        if !is_top(level) {
+                            roots.push(level);
+                            continue;
+                        }
+                        if debug_restyle() {
+                            eprintln!("[restyle] siblings: {} deep, {} shallow of {}", deep.len(), shallow.len(), kids.len());
+                        }
+                        self.touch();
+                        return;
                     }
-                    self.touch();
-                    return;
                 }
                 roots.extend(deep);
                 roots.extend(shallow);
@@ -12024,6 +12061,101 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 st.ui_resources_dirty.set(true);
             }
             st.touch_tree_change(&dom, id, None, None, false, false, has_sheet, true);
+        } else {
+            st.bump_tree_only();
+            st.touch_detached();
+        }
+        Ok(Value::Bool(has_named))
+    });
+    native!("insertAdjacentHTML", 3, |rt, st, args| {
+        let id = node(rt, &st, args, 0)?;
+        let pos = args.get(1).map(|v| rt.to_number(v) as u8).unwrap_or(255);
+        let html = text(rt, args, 2);
+        let mut dom = st.dom.borrow_mut();
+        let Some((parent, inserted)) = dom.insert_adjacent_html(id, pos, &html) else {
+            return Ok(Value::Null);
+        };
+        if inserted.is_empty() {
+            return Ok(Value::Bool(false));
+        }
+        st.bump_style_rev(&dom, parent);
+        let connected = State::in_main_doc(&dom, parent);
+        let mut need_inline = !st.has_inline_on_attr.get();
+        let mut need_inert = !st.has_inert_attr.get();
+        let mut need_ce_attr = !st.has_contenteditable_attr.get();
+        let mut need_named_details = !st.has_named_details.get();
+        let mut has_sheet = false;
+        let mut has_media = false;
+        let mut has_resources = false;
+        let mut has_named = false;
+        let need_named = connected;
+        if need_inline || need_inert || need_ce_attr || need_named_details || connected {
+            let mut scan_node = |n: NodeId| {
+                if let Some(e) = dom.element(n) {
+                    if connected {
+                        if !has_sheet && (e.is_html("style") || e.is_html("link")) {
+                            has_sheet = true;
+                        }
+                        if !has_media && is_media_element(e) {
+                            has_media = true;
+                            has_resources = true;
+                        } else if !has_resources && is_resource_element(e) {
+                            has_resources = true;
+                        }
+                    }
+                    let check_details = need_named_details && e.is_html("details");
+                    let check_named = need_named
+                        && !has_named
+                        && matches!(e.namespace, Namespace::Html | Namespace::Svg | Namespace::MathMl);
+                    if need_inline || need_inert || need_ce_attr || check_details || check_named {
+                        let is_named_tag = check_named
+                            && matches!(e.name.as_str(), "embed" | "form" | "img" | "object" | "iframe");
+                        for a in &e.attrs {
+                            let bytes = a.name.as_bytes();
+                            if need_inline && bytes.len() > 2 && bytes[..2].eq_ignore_ascii_case(b"on") {
+                                st.has_inline_on_attr.set(true);
+                                need_inline = false;
+                            } else if need_inert && bytes.len() == 5 && a.name.eq_ignore_ascii_case("inert") {
+                                st.has_inert_attr.set(true);
+                                need_inert = false;
+                            } else if need_ce_attr
+                                && bytes.len() == 15
+                                && a.name.eq_ignore_ascii_case("contenteditable")
+                            {
+                                st.has_contenteditable_attr.set(true);
+                                need_ce_attr = false;
+                            }
+                            if check_details && need_named_details && a.ns.is_none() && !a.value.is_empty() && a.name.eq_ignore_ascii_case("name") {
+                                st.has_named_details.set(true);
+                                need_named_details = false;
+                            }
+                            if check_named && !has_named && !a.value.is_empty() {
+                                if a.name == "id" || (is_named_tag && a.name == "name") {
+                                    has_named = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            for &root in &inserted {
+                scan_node(root);
+                for n in dom.descendants(root) {
+                    scan_node(n);
+                }
+            }
+        }
+        if connected {
+            if has_media {
+                st.media_scan.set(true);
+            }
+            if has_resources {
+                st.ui_resources_dirty.set(true);
+            }
+            let single = (inserted.len() == 1).then_some(inserted[0]);
+            let is_comment = single.is_some_and(|c| matches!(dom.nodes[c].data, NodeData::Comment(_)));
+            let is_text = single.is_some_and(|c| matches!(dom.nodes[c].data, NodeData::Text(_)));
+            st.touch_tree_change_of(&dom, parent, None, single, &inserted, is_comment, is_text, has_sheet, true);
         } else {
             st.bump_tree_only();
             st.touch_detached();

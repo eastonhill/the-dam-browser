@@ -9174,6 +9174,12 @@ impl PreparedSheets {
         self.prepared.meta.has_positional_from_end
     }
 
+    /// Whether any structural selector can reach siblings beyond the immediate
+    /// previous/next element (`~`, `:nth-child`, `:nth-of-type`, etc.).
+    pub fn has_far_sibling_reach(&self) -> bool {
+        self.prepared.meta.structural.iter().any(|&(_, _, how)| how & REACH_FAR != 0)
+    }
+
     /// Whether any selector uses `:empty`.
     pub fn has_empty(&self) -> bool {
         self.prepared.meta.has_empty

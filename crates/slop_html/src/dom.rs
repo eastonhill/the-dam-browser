@@ -1244,6 +1244,51 @@ impl Document {
         self.move_children_from(target, fragment, Self::ROOT);
     }
 
+    /// `element.insertAdjacentHTML(pos, html)`: parse `html` in the context of
+    /// the insertion parent and insert directly at `pos` (`0` = beforebegin,
+    /// `1` = afterbegin, `2` = beforeend, `3` = afterend). Returns `None` when
+    /// the context needs fallback (e.g. `<html>` or non-element parent), or
+    /// `Some((parent, inserted_top_level_nodes))`.
+    pub fn insert_adjacent_html(&mut self, id: NodeId, pos: u8, html: &str) -> Option<(NodeId, Vec<NodeId>)> {
+        let (parent, reference) = match pos {
+            0 => (self.nodes[id].parent?, Some(id)),
+            1 => (id, self.nodes[id].children.first().copied()),
+            2 => (id, None),
+            3 => {
+                let p = self.nodes[id].parent?;
+                let next = self.index_in_parent(id).and_then(|i| self.nodes[p].children.get(i + 1).copied());
+                (p, next)
+            }
+            _ => return None,
+        };
+        if self.element(parent).is_none_or(|e| e.is_html("html") || e.is_html("template")) {
+            return None;
+        }
+        let context = self.fragment_context(parent)?;
+        let options = crate::ParseOptions {
+            scripting: self.scripting && !self.in_template_contents(parent),
+            ..Default::default()
+        };
+        let fragment = crate::parse_fragment_with(html, &context, &options);
+        if fragment.nodes[Self::ROOT].children.is_empty() {
+            return Some((parent, Vec::new()));
+        }
+        if let Some(ref_node) = reference {
+            let tmp_frag = self.create(NodeData::DocumentFragment);
+            self.move_children_from(tmp_frag, fragment, Self::ROOT);
+            let inserted = self.nodes[tmp_frag].children.clone();
+            if !inserted.is_empty() {
+                self.insert_before(parent, tmp_frag, Some(ref_node));
+            }
+            Some((parent, inserted))
+        } else {
+            let old_len = self.nodes[parent].children.len();
+            self.move_children_from(parent, fragment, Self::ROOT);
+            let inserted = self.nodes[parent].children[old_len..].to_vec();
+            Some((parent, inserted))
+        }
+    }
+
     // ----- Reading the tree --------------------------------------------------------------
 
     /// All nodes below `id` in tree order, not including `id` itself.
