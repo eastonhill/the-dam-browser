@@ -17276,11 +17276,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             });
         }
         st.ensure_geometry_of(id);
-        // A geometry observer can ask about hundreds of nodes. Scan the
-        // four area lists once per layout instead of looking for an
-        // absent transform from the beginning of each list on every read.
-        let mut cached = st.transformed_bounds.borrow_mut();
-        let bounds = cached.get_or_insert_with(|| {
+        let build_transformed = |st: &State| {
             let mut out = std::collections::HashMap::new();
             let mut index = |boxes: &[slop_layout::LinkArea], links: &[slop_layout::LinkArea], fixed: bool, sx: f32| {
                 for b in boxes.iter().chain(links) {
@@ -17302,8 +17298,47 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 index(&layout.fixed_boxes, &layout.fixed_links, true, layout.scroll_x);
             }
             out
-        });
-        let found = bounds.get(&id).map(|&([x, y, w, h], fixed)| {
+        };
+        // A geometry observer can ask about hundreds of nodes. Scan the
+        // four area lists once per layout instead of looking for an
+        // absent transform from the beginning of each list on every read.
+        let mut entry = {
+            let mut cached = st.transformed_bounds.borrow_mut();
+            let bounds = cached.get_or_insert_with(|| build_transformed(&st));
+            bounds.get(&id).copied()
+        };
+        // If this transformed node lies inside an inner scroll container whose
+        // scroll offset changed since the last layout, re-run geometry layout so
+        // the scroll delta is projected through every ancestor transform.
+        if entry.is_some() {
+            let needs_relayout = {
+                let (now, laid) = (st.element_scroll.borrow(), st.geometry_element_scroll.borrow());
+                if *now != *laid {
+                    let dom = st.dom.borrow();
+                    let mut n = id;
+                    let mut scrolled = false;
+                    while let Some(p) = dom.flat_parent(n).filter(|&p| p != Document::ROOT) {
+                        if now.get(&p).copied().unwrap_or_default() != laid.get(&p).copied().unwrap_or_default() {
+                            scrolled = true;
+                            break;
+                        }
+                        n = p;
+                    }
+                    scrolled
+                } else {
+                    false
+                }
+            };
+            if needs_relayout {
+                st.geometry_fresh.set(false);
+                st.layout_struct_dirty.set(true);
+                st.ensure_geometry_inner(false, true);
+                let mut cached = st.transformed_bounds.borrow_mut();
+                let bounds = cached.get_or_insert_with(|| build_transformed(&st));
+                entry = bounds.get(&id).copied();
+            }
+        }
+        let found = entry.map(|([x, y, w, h], fixed)| {
             if fixed {
                 [x, y + st.scroll.get(), w, h]
             } else {
@@ -17320,7 +17355,6 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 [x + sdx, y + sdy, w, h]
             }
         });
-        drop(cached);
         Ok(match found {
             Some([x, y, w, h]) => rt.new_array(vec![Value::Number(x as f64), Value::Number(y as f64), Value::Number(w as f64), Value::Number(h as f64)]),
             None => Value::Null,

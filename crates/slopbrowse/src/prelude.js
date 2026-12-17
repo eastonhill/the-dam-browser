@@ -5443,6 +5443,15 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (this.collapsed) return;
       const sc = this._sc, so = this._so, ec = this._ec, eo = this._eo;
       if (sc === ec && isCharData(sc)) { sc.replaceData(so, eo - so, ''); return; }
+      if (sc === ec && sc._id !== undefined) {
+        const ids = dom.children(sc._id);
+        const end = Math.min(eo, ids.length);
+        const remove = [];
+        for (let i = so; i < end; i++) remove.push(wrap(ids[i]));
+        for (const n of remove) if (n.parentNode) n.parentNode.removeChild(n);
+        this._eo = so;
+        return;
+      }
       const remove = [];
       const walk = n => { for (let c = n.firstChild; c; c = c.nextSibling) { if (this._contains(c)) remove.push(c); else walk(c); } };
       walk(this.commonAncestorContainer);
@@ -5464,6 +5473,19 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           const c = sc.cloneNode(false); c.data = sc.substringData(so, eo - so); fragment.appendChild(c);
         }
         if (extract) sc.replaceData(so, eo - so, '');
+        return fragment;
+      }
+      if (sc === ec && sc._id !== undefined) {
+        const ids = dom.children(sc._id);
+        const end = Math.min(eo, ids.length);
+        const contained = [];
+        for (let i = so; i < end; i++) {
+          const k = wrap(ids[i]);
+          if (k.nodeType === 10) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
+          contained.push(k);
+        }
+        for (const k of contained) fragment.appendChild(extract ? k : k.cloneNode(true));
+        if (extract) this._eo = so;
         return fragment;
       }
       const common = this.commonAncestorContainer;
