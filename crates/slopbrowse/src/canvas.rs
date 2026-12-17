@@ -4187,29 +4187,50 @@ impl Canvas2D {
         }
         let (gx0, gy0) = (rx0 - ox - reach, ry0 - oy - reach);
         let (gw, gh) = ((rx1 - rx0 + 2 * reach) as usize, (ry1 - ry0 + 2 * reach) as usize);
-        let mut alpha = vec![0.0f32; gw * gh];
+        // A 2D separable box blur of an axis-aligned rectangle `R_x(x) * R_y(y)`
+        // equals the outer product `blur1d(R_x)(x) * blur1d(R_y)(y)`, reducing
+        // O(gw * gh) blur work and 2D heap allocation to O(gw + gh).
+        let mut ax = vec![0.0f32; gw];
+        let mut ay = vec![0.0f32; gh];
         let sx0 = ((x0.floor() as i64) - gx0).clamp(0, gw as i64) as usize;
         let sy0 = ((y0.floor() as i64) - gy0).clamp(0, gh as i64) as usize;
         let sx1 = ((x1.ceil() as i64) - gx0).clamp(0, gw as i64) as usize;
         let sy1 = ((y1.ceil() as i64) - gy0).clamp(0, gh as i64) as usize;
+        for gx in sx0..sx1 {
+            let xf = (gx0 + gx as i64) as f32;
+            ax[gx] = (x1.min(xf + 1.0) - x0.max(xf)).clamp(0.0, 1.0);
+        }
         for gy in sy0..sy1 {
             let yf = (gy0 + gy as i64) as f32;
-            let cov_y = (y1.min(yf + 1.0) - y0.max(yf)).clamp(0.0, 1.0);
-            if cov_y <= 0.0 {
-                continue;
-            }
-            let row = gy * gw;
-            let ay = cov_y * shape_alpha;
-            for gx in sx0..sx1 {
-                let xf = (gx0 + gx as i64) as f32;
-                let cov_x = (x1.min(xf + 1.0) - x0.max(xf)).clamp(0.0, 1.0);
-                alpha[row + gx] = cov_x * ay;
-            }
+            ay[gy] = (y1.min(yf + 1.0) - y0.max(yf)).clamp(0.0, 1.0);
         }
         if sigma > 0.0 {
             let box_w = ((12.0 * sigma * sigma / 3.0 + 1.0).sqrt().round() as usize).max(1);
-            for _ in 0..3 {
-                box_blur(&mut alpha, gw, gh, box_w);
+            if box_w > 1 {
+                let mut tmp = vec![0.0f32; gw.max(gh)];
+                let blur_1d = |data: &mut [f32], tmp: &mut [f32], size: usize| {
+                    let len = data.len();
+                    if len == 0 {
+                        return;
+                    }
+                    let (before, after) = ((size - 1) / 2, size / 2);
+                    let inv = 1.0 / size as f32;
+                    tmp[..len].copy_from_slice(data);
+                    let mut sum: f32 = tmp[..after.min(len)].iter().sum();
+                    for i in 0..len {
+                        if i + after < len {
+                            sum += tmp[i + after];
+                        }
+                        if i > before {
+                            sum -= tmp[i - before - 1];
+                        }
+                        data[i] = sum * inv;
+                    }
+                };
+                for _ in 0..3 {
+                    blur_1d(&mut ax, &mut tmp, box_w);
+                    blur_1d(&mut ay, &mut tmp, box_w);
+                }
             }
         }
         let sh_col = [shadow.color[0], shadow.color[1], shadow.color[2], 1.0];
@@ -4218,20 +4239,26 @@ impl Canvas2D {
             (shadow.color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             (shadow.color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
         ];
-        let sh_a = shadow.color[3];
+        let sh_scale = shape_alpha * shadow.color[3];
         let rgba = &mut self.image.rgba;
         let stride = w as usize;
+        let gx_base = (rx0 - ox - gx0) as usize;
+        let x_start = rx0 as usize;
+        let x_len = (rx1 - rx0) as usize;
         for y in ry0..ry1 {
             let gy = (y - oy - gy0) as usize;
-            let a_row = &alpha[gy * gw..];
-            let d_row = (y as usize) * stride;
-            let gx_base = (rx0 - ox - gx0) as usize;
-            for (i, x) in (rx0..rx1).enumerate() {
-                let a = a_row[gx_base + i] * sh_a;
+            let row_scale = ay[gy] * sh_scale;
+            if row_scale <= 0.0 {
+                continue;
+            }
+            let d_row = (y as usize) * stride + x_start;
+            let ax_slice = &ax[gx_base..gx_base + x_len];
+            for (i, &axv) in ax_slice.iter().enumerate() {
+                let a = axv * row_scale;
                 if a <= 0.0 {
                     continue;
                 }
-                let di = (d_row + x as usize) * 4;
+                let di = (d_row + i) * 4;
                 source_over_pixel_fast(&mut rgba[di..di + 4], sh_col, sh_u8, a.min(1.0));
             }
         }
