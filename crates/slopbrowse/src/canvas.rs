@@ -5531,7 +5531,6 @@ impl Canvas2D {
         if !self.filters.is_empty() {
             let filters = self.filters.clone();
             let shadow = self.shadow;
-            let mut layer = vec![0u8; w * h * 4];
             let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             for p in polygons.iter().flatten() {
                 x0 = x0.min(p.x);
@@ -5539,6 +5538,73 @@ impl Canvas2D {
                 x1 = x1.max(p.x);
                 y1 = y1.max(p.y);
             }
+            // Bounded-ROI fast path: when the filter chain preserves alpha==0 outside
+            // a finite blur margin and there is no canvas shadow / unbounded op, run
+            // the filter only on the polygon's padded bounding box instead of the
+            // entire canvas.
+            let roi_pad = if !unbounded && shadow.is_none() {
+                let mut px = 0usize;
+                let mut py = 0usize;
+                let mut bounded = true;
+                for f in &filters {
+                    match f {
+                        CanvasFilterOp::Blur(s) => {
+                            let m = (s.max(0.0) * 3.0).ceil() as usize + 2;
+                            px = px.saturating_add(m);
+                            py = py.saturating_add(m);
+                        }
+                        CanvasFilterOp::BlurXY(sx, sy) => {
+                            px = px.saturating_add((sx.max(0.0) * 3.0).ceil() as usize + 2);
+                            py = py.saturating_add((sy.max(0.0) * 3.0).ceil() as usize + 2);
+                        }
+                        CanvasFilterOp::DropShadow { dx, dy, blur_x, blur_y, .. } => {
+                            px = px.saturating_add(dx.abs().ceil() as usize + (blur_x.max(0.0) * 3.0).ceil() as usize + 2);
+                            py = py.saturating_add(dy.abs().ceil() as usize + (blur_y.max(0.0) * 3.0).ceil() as usize + 2);
+                        }
+                        CanvasFilterOp::Brightness(_)
+                        | CanvasFilterOp::Contrast(_)
+                        | CanvasFilterOp::Grayscale(_)
+                        | CanvasFilterOp::HueRotate(_)
+                        | CanvasFilterOp::Invert(_)
+                        | CanvasFilterOp::Opacity(_)
+                        | CanvasFilterOp::Saturate(_)
+                        | CanvasFilterOp::Sepia(_) => {}
+                        CanvasFilterOp::ColorMatrix(m) if m[19] == 0.0 => {}
+                        CanvasFilterOp::ComponentTransfer { a: TransferFunc::Identity, .. } => {}
+                        _ => {
+                            bounded = false;
+                            break;
+                        }
+                    }
+                }
+                bounded.then_some((px, py))
+            } else {
+                None
+            };
+            let (rx0, ry0, rx1, ry1) = if let Some((pad_x, pad_y)) = roi_pad {
+                if !(x0 < x1 && y0 < y1 && brush.alpha > 0.0) {
+                    self.mark_dirty();
+                    return;
+                }
+                let bx0 = x0.floor().max(0.0) as usize;
+                let by0 = y0.floor().max(0.0) as usize;
+                let bx1 = (x1.ceil().max(0.0) as usize).min(w);
+                let by1 = (y1.ceil().max(0.0) as usize).min(h);
+                if bx1 <= bx0 || by1 <= by0 {
+                    self.mark_dirty();
+                    return;
+                }
+                (
+                    bx0.saturating_sub(pad_x),
+                    by0.saturating_sub(pad_y),
+                    bx1.saturating_add(pad_x).min(w),
+                    by1.saturating_add(pad_y).min(h),
+                )
+            } else {
+                (0, 0, w, h)
+            };
+            let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+            let mut layer = vec![0u8; rw * rh * 4];
             if x0 < x1 && y0 < y1 && brush.alpha > 0.0 {
                 let bx0 = x0.floor().max(0.0) as usize;
                 let by0 = y0.floor().max(0.0) as usize;
@@ -5556,6 +5622,7 @@ impl Canvas2D {
                     let sampler = Sampler::new(&brush.paint, inverse);
                     for my in 0..mh {
                         let y = by0 + my;
+                        let ly = y - ry0;
                         for mx in 0..mw {
                             let x = bx0 + mx;
                             let cov = coverage[my * mw + mx];
@@ -5563,24 +5630,26 @@ impl Canvas2D {
                                 continue;
                             }
                             let color = sampler.at(x as f32 + 0.5, y as f32 + 0.5);
-                            let i = (y * w + x) * 4;
+                            let i = (ly * rw + (x - rx0)) * 4;
                             // Apply globalAlpha before ctx.filter & shadow per Canvas 2D drawing model.
                             composite(&mut layer[i..i + 4], color, cov * brush.alpha, 1.0, Composite::SourceOver);
                         }
                     }
                 }
             }
-            apply_canvas_filters(&mut layer, w, h, &filters);
+            apply_canvas_filters(&mut layer, rw, rh, &filters);
             let clip = self.effective_cpu_clip();
             // Per Canvas 2D drawing model: composite shadow onto canvas with `brush.op`
             // FIRST, then composite the filtered shape onto canvas with `brush.op`.
             if let Some(shadow) = shadow {
                 composite_shadow_of_layer(&mut self.image.rgba, &layer, w, h, shadow, brush.op, clip.as_deref().map(|v| v.as_slice()));
             }
-            for y in 0..h {
-                for x in 0..w {
-                    let i = (y * w + x) * 4;
-                    let la = layer[i + 3] as f32 / 255.0;
+            for ly in 0..rh {
+                let y = ry0 + ly;
+                for lx in 0..rw {
+                    let x = rx0 + lx;
+                    let li = (ly * rw + lx) * 4;
+                    let la = layer[li + 3] as f32 / 255.0;
                     if la <= 0.0 && !unbounded {
                         continue;
                     }
@@ -5588,8 +5657,9 @@ impl Canvas2D {
                     if clip_cov <= 0.0 {
                         continue;
                     }
-                    let color = [layer[i] as f32 / 255.0, layer[i + 1] as f32 / 255.0, layer[i + 2] as f32 / 255.0, la];
-                    composite(&mut self.image.rgba[i..i + 4], color, 1.0, clip_cov, brush.op);
+                    let ci = (y * w + x) * 4;
+                    let color = [layer[li] as f32 / 255.0, layer[li + 1] as f32 / 255.0, layer[li + 2] as f32 / 255.0, la];
+                    composite(&mut self.image.rgba[ci..ci + 4], color, 1.0, clip_cov, brush.op);
                 }
             }
             self.mark_dirty();
