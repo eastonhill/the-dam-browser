@@ -12215,7 +12215,7 @@ where
         if el != target {
             if let Some(s) = cached(el) {
                 ancestors.push(doc, el, &index.doc);
-                scratch.hidden[el] = parent_hidden || s.display == Display::None;
+                scratch.hidden[el] = parent_hidden || (s.display == Display::None && s.table_column == 0);
                 if is_root {
                     let rz = s.effective_zoom.max(1e-6);
                     root_font_size = s.font_size / rz;
@@ -12385,7 +12385,7 @@ where
             style.zh_lang = is_zh_lang(lang);
             style.lang_case = lang_case_from_tag(lang);
         }
-        scratch.hidden[el] = parent_hidden || style.display == Display::None;
+        scratch.hidden[el] = parent_hidden || (style.display == Display::None && style.table_column == 0);
         if parent_style.legacy_box && parent_style.display != Display::None {
             style.align_self = None;
             style.align_self_safe = false;
@@ -12685,7 +12685,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                         && doc.element(*prev).is_some_and(|pe| siblings_equivalent(el_data, pe, meta))
                 }) {
                     ancestors.push(doc, el, &index.doc);
-                    hidden[el] = parent_hidden || shared.display == Display::None;
+                    hidden[el] = parent_hidden || (shared.display == Display::None && shared.table_column == 0);
                     if let Some(tl) = timeline.as_deref_mut()
                         && !parent_hidden
                         && shared.display != Display::None
@@ -13016,7 +13016,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                         && e.matched.as_slice() == matched.as_slice()
                         && (!has_tl || (!e.style.animated && (parent_hidden || e.style.display == Display::None || e.static_before.is_some())))
                 }) {
-                    hidden[el] = parent_hidden || entry.style.display == Display::None;
+                    hidden[el] = parent_hidden || (entry.style.display == Display::None && entry.style.table_column == 0);
                     if let Some(tl) = timeline.as_deref_mut()
                         && !parent_hidden
                         && entry.style.display != Display::None
@@ -13136,7 +13136,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             style.zh_lang = is_zh_lang(lang);
             style.lang_case = lang_case_from_tag(lang);
         }
-        hidden[el] = parent_hidden || style.display == Display::None;
+        hidden[el] = parent_hidden || (style.display == Display::None && style.table_column == 0);
         // The 2009 box: `-webkit-box-orient` sets the direction
         // (Tailwind's line-clamp: display:-webkit-box; -webkit-box-orient:vertical).
         // Children of the 2009 box follow its `-webkit-box-align` only.

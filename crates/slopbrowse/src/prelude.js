@@ -43244,7 +43244,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         return v;
       };
       const blockOf = n => { let e = n.parentElement; while (e && e.parentElement) { const d = getDisp(e); if (d && !d.startsWith('inline') && d !== 'contents') break; e = e.parentElement; } return e; };
-      let out = '', block = null, lastPreserved = false, skippedUnselectable = false;
+      let out = '', block = null, lastPreserved = false, lastEndedMid = false, skippedUnselectable = false;
       const sc = r._sc, ec = r._ec;
       const root = r.commonAncestorContainer;
       const visit = n => {
@@ -43256,10 +43256,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             if (n.data.trim().length > 0) skippedUnselectable = true;
             return;
           }
-          let d = n.data;
-          if (n === sc && n === ec) d = d.slice(r._so, r._eo);
-          else if (n === sc) d = d.slice(r._so);
-          else if (n === ec) d = d.slice(0, r._eo);
+          const raw = n.data;
+          let d = raw;
+          let startedMid = false, endedMid = false;
+          if (n === sc && n === ec) {
+            d = raw.slice(r._so, r._eo);
+            startedMid = r._so > 0 && /\S/.test(raw.slice(0, r._so));
+            endedMid = r._eo < raw.length && /\S/.test(raw.slice(r._eo));
+          } else if (n === sc) {
+            d = raw.slice(r._so);
+            startedMid = r._so > 0 && /\S/.test(raw.slice(0, r._so));
+          } else if (n === ec) {
+            d = raw.slice(0, r._eo);
+            endedMid = r._eo < raw.length && /\S/.test(raw.slice(r._eo));
+          }
           if (!d) return;
           const ws = parent && parent._id !== undefined ? (host.computedStyle(parent._id, 'white-space') || '') : '';
           const wsc = parent && parent._id !== undefined ? (host.computedStyle(parent._id, 'white-space-collapse') || '') : '';
@@ -43270,18 +43280,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             if (preserveNewlines) d = d.replace(/[ \t\f\r]+/g, ' ').replace(/ *\n */g, '\n');
             else d = d.replace(/[ \t\n\f\r]+/g, ' ');
             // White space alone: one space within a block, nothing between blocks.
-            if (d === ' ' && (b !== block || out === '' || out.endsWith('\n') || (out.endsWith(' ') && !skippedUnselectable))) return;
+            if (d === ' ' && !startedMid && !endedMid && (b !== block || out === '' || out.endsWith('\n') || (out.endsWith(' ') && !skippedUnselectable))) return;
           }
           if (block && b !== block && out && !out.endsWith('\n')) {
             out = (lastPreserved ? out : out.replace(/ +$/, '')) + '\n';
             lastPreserved = false;
+            lastEndedMid = false;
             skippedUnselectable = false;
           }
           block = b;
-          if (preserveSpaces) { out += d; lastPreserved = true; skippedUnselectable = false; return; }
-          if (out === '' || out.endsWith('\n') || (out.endsWith(' ') && !skippedUnselectable)) d = d.replace(/^ /, '');
+          if (preserveSpaces) { out += d; lastPreserved = true; lastEndedMid = false; skippedUnselectable = false; return; }
+          if ((out === '' && !startedMid) || out.endsWith('\n') || (out.endsWith(' ') && !skippedUnselectable)) d = d.replace(/^ /, '');
           out += d;
           lastPreserved = false;
+          lastEndedMid = endedMid;
           skippedUnselectable = false;
           return;
         }
@@ -43290,6 +43302,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           out = (lastPreserved ? out : out.replace(/ +$/, '')) + '\n';
           block = blockOf(n);
           lastPreserved = false;
+          lastEndedMid = false;
           skippedUnselectable = false;
           return;
         }
@@ -43299,7 +43312,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       };
       if (isCharData(root)) { if (root.nodeType === 3) visit(root); }
       else visit(root);
-      return lastPreserved ? out : out.replace(/ +$/, '');
+      return (lastPreserved || lastEndedMid) ? out : out.replace(/ +$/, '');
     };
     class Selection {
       constructor() { if (arguments[0] !== SELECTION_KEY) throw new TypeError('Illegal constructor'); }
