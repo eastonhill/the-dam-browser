@@ -12166,6 +12166,56 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         Ok(Value::Bool(has_named))
     });
+    native!("isEqualNode", 2, |rt, st, args| {
+        let a = node(rt, &st, args, 0)?;
+        let b = node(rt, &st, args, 1)?;
+        if a == b {
+            return Ok(Value::Bool(true));
+        }
+        let dom = st.dom.borrow();
+        fn nodes_equal(dom: &Document, a: NodeId, b: NodeId) -> bool {
+            if a == b {
+                return true;
+            }
+            let (na, nb) = (&dom.nodes[a], &dom.nodes[b]);
+            let same_data = match (&na.data, &nb.data) {
+                (NodeData::Document, NodeData::Document)
+                | (NodeData::DocumentFragment, NodeData::DocumentFragment) => true,
+                (NodeData::Text(ta), NodeData::Text(tb))
+                | (NodeData::Comment(ta), NodeData::Comment(tb)) => ta == tb,
+                (
+                    NodeData::Doctype { name: n1, public_id: p1, system_id: s1 },
+                    NodeData::Doctype { name: n2, public_id: p2, system_id: s2 },
+                ) => n1 == n2 && p1 == p2 && s1 == s2,
+                (
+                    NodeData::ProcessingInstruction { target: t1, data: d1 },
+                    NodeData::ProcessingInstruction { target: t2, data: d2 },
+                ) => t1 == t2 && d1 == d2,
+                (NodeData::Element(ea), NodeData::Element(eb)) => {
+                    if ea.namespace != eb.namespace || ea.name != eb.name || ea.attrs.len() != eb.attrs.len() {
+                        return false;
+                    }
+                    fn attr_local<'a>(ns: &Option<String>, name: &'a str) -> &'a str {
+                        if ns.is_some() {
+                            name.split_once(':').map_or(name, |(_, l)| l)
+                        } else {
+                            name
+                        }
+                    }
+                    ea.attrs.iter().all(|aa| {
+                        let la = attr_local(&aa.ns, &aa.name);
+                        eb.attrs.iter().any(|ab| ab.ns == aa.ns && attr_local(&ab.ns, &ab.name) == la && ab.value == aa.value)
+                    })
+                }
+                _ => false,
+            };
+            if !same_data || na.children.len() != nb.children.len() {
+                return false;
+            }
+            na.children.iter().zip(&nb.children).all(|(&ca, &cb)| nodes_equal(dom, ca, cb))
+        }
+        Ok(Value::Bool(nodes_equal(&dom, a, b)))
+    });
     native!("tableRowIds", 1, |rt, st, args| {
         let id = node(rt, &st, args, 0)?;
         let dom = st.dom.borrow();

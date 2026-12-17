@@ -4388,6 +4388,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     isEqualNode(other) {
       if (!other || !(other instanceof Node)) return false;
       if (other === this) return true;
+      if (this._id !== undefined && other._id !== undefined && !cdataIds.size && !elementNames.size) {
+        return dom.isEqualNode(this._id, other._id);
+      }
       const t = this.nodeType;
       if (other.nodeType !== t) return false;
       if (t === 10) return this.name === other.name && this.publicId === other.publicId && this.systemId === other.systemId;
