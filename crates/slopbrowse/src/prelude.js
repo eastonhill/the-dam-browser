@@ -3275,7 +3275,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // read with `dom.weakTargets` so that looking does not keep them alive.
   const rangesAt = new Map();
   const liveRanges = rangesAt; // `liveRanges.size`: is there any at all?
-  let rangeIndexOps = 0;
+  let rangeIndexOps = 0, nextRangePrune = 256;
   let selectionBeforeRemove = null, selectionReplaceAll = null, selectionReplaceData = null;
   let hasActiveSelection = 0;
   function pruneRangesAt() {
@@ -3305,7 +3305,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         if (!s.includes(r._ref)) s.push(r._ref);
       }
     }
-    if ((++rangeIndexOps & 255) === 0 && rangesAt.size > 32) pruneRangesAt();
+    if (++rangeIndexOps >= nextRangePrune) {
+      if (rangesAt.size > 32) pruneRangesAt();
+      nextRangePrune = rangeIndexOps + Math.max(256, rangesAt.size * 4);
+    }
   }
   // The live ranges with a boundary point in `id`, as an array.
   function rangesIn(id) {
@@ -5408,7 +5411,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (this.collapsed) return fragment;
       const sc = this._sc, so = this._so, ec = this._ec, eo = this._eo;
       if (sc === ec && isCharData(sc)) {
-        const c = sc.cloneNode(false); c.data = sc.substringData(so, eo - so); fragment.appendChild(c);
+        if (sc._kind === 3 && sc._id !== undefined) {
+          const sliced = dom.data(sc._id).slice(so, eo);
+          dom.insertBefore(fragment._id, dom.createText(sliced), null);
+        } else {
+          const c = sc.cloneNode(false); c.data = sc.substringData(so, eo - so); fragment.appendChild(c);
+        }
         if (extract) sc.replaceData(so, eo - so, '');
         return fragment;
       }

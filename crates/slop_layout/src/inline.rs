@@ -1498,6 +1498,8 @@ impl<'b> Engine<'_, 'b> {
                         self.finish_line(&mut st, block, strut, cx, cw);
                     }
                     let spacing = effective_letter_spacing(&style);
+                    let word_spacing = effective_word_spacing(&style);
+                    let fast_ascii_rest = !is_vertical_typographic(style.writing_mode) && word_spacing == 0.0;
                     let size = style.font_size;
                     let text_owned: String = text.into_owned();
                     let mut rest: &str = &text_owned;
@@ -1536,7 +1538,11 @@ impl<'b> Engine<'_, 'b> {
                         st.x += cut_w;
                         st.wrapped = true;
                         self.finish_line(&mut st, block, strut, cx, cw);
-                        rest_w = self.measure_word(font, rest, &style);
+                        if fast_ascii_rest && rest.is_ascii() {
+                            rest_w = (rest_w - cut_w - spacing).max(0.0);
+                        } else {
+                            rest_w = self.measure_word(font, rest, &style);
+                        }
                     }
                     (Piece::Word { text: Cow::Owned(rest.to_string()), style, font, width: rest_w, link, background }, rest_w)
                 }
@@ -2414,7 +2420,15 @@ impl<'b> Engine<'_, 'b> {
                                                 cur_x += gap;
                                                 shift += extra;
                                             }
-                                            let cw_u = self.measure_word(font, cluster, &style);
+                                            let cw_u = if end == ci + c.len_utf8()
+                                                && !is_vertical_typographic(style.writing_mode)
+                                                && !is_zero_width_format(c)
+                                            {
+                                                self.advance(font, c, style.font_size)
+                                                    + if c == ' ' || c == '\u{a0}' { effective_word_spacing(&style) } else { 0.0 }
+                                            } else {
+                                                self.measure_word(font, cluster, &style)
+                                            };
                                             new_line.push(Fragment {
                                                 x: cur_x,
                                                 piece: Piece::Word {
@@ -4448,7 +4462,15 @@ impl<'b> Engine<'_, 'b> {
                                     }
                                 }
                                 let cluster = &text[start..end];
-                                let cw_u = self.measure_word(*font, cluster, style);
+                                let cw_u = if end == ci + c.len_utf8()
+                                    && !is_vertical_typographic(style.writing_mode)
+                                    && !is_zero_width_format(c)
+                                {
+                                    self.advance(*font, c, style.font_size)
+                                        + if c == ' ' || c == '\u{a0}' { effective_word_spacing(style) } else { 0.0 }
+                                } else {
+                                    self.measure_word(*font, cluster, style)
+                                };
                                 if first_u && was_first {
                                     min = min.max(run + cw_u);
                                 } else {
