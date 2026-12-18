@@ -2,13 +2,15 @@
 # Differential JIT fuzzing of slop_js with Fuzzilli.
 #
 #   fuzz/fuzzilli/run.sh build                 # build the instrumented target and Fuzzilli
+#   fuzz/fuzzilli/run.sh build-target          # rebuild only the target (after a pull)
 #   fuzz/fuzzilli/run.sh fuzz [jobs] [storage] # fuzz until stopped (Ctrl+C)
 #   fuzz/fuzzilli/run.sh repro file.js         # replay one program from crashes/
 #
 # Environment: FUZZILLI (Fuzzilli checkout, default ../fuzzilli next to this
 # repository), SWIFT_BIN (a Swift toolchain's usr/bin, default
 # ~/.local/swift-6.2/usr/bin), MEMORY_MAX (systemd memory cap for the whole
-# fuzzing run, default 12G).
+# fuzzing run, default 12G), FUZZ_SCOPE=0 (no scope of its own, when a systemd
+# service already sets the limits).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,20 +47,31 @@ build)
     build_target
     build_fuzzilli
     ;;
+build-target)
+    build_target
+    ;;
 fuzz)
     JOBS="${2:-4}"
     STORAGE="${3:-$REPO/target/fuzzilli-storage}"
-    mkdir -p "$STORAGE"
+    mkdir -p "$STORAGE/corpus"
+    # A run stopped during its corpus import leaves old_corpus/, and Fuzzilli then refuses
+    # to resume: put the programs back.
+    if [ -d "$STORAGE/old_corpus" ]; then
+        find "$STORAGE/old_corpus" -maxdepth 1 -type f -exec mv -n -t "$STORAGE/corpus" {} +
+        rmdir "$STORAGE/old_corpus" 2>/dev/null || true
+    fi
+    CMD=("$FUZZILLI/.build/release/FuzzilliCli" --profile=slopjs --jobs="$JOBS" --storagePath="$STORAGE" --resume "$TARGET")
+    if [ "${FUZZ_SCOPE:-1}" = 0 ]; then
+        exec "${CMD[@]}"
+    fi
     # A runaway test must not take the machine down (see SlopBrowse docs/problems.md).
-    exec systemd-run --user --scope --quiet -p MemoryMax="${MEMORY_MAX:-12G}" \
-        "$FUZZILLI/.build/release/FuzzilliCli" --profile=slopjs --jobs="$JOBS" \
-        --storagePath="$STORAGE" --resume "$TARGET"
+    exec systemd-run --user --scope --quiet -p MemoryMax="${MEMORY_MAX:-12G}" "${CMD[@]}"
     ;;
 repro)
     exec "$TARGET" "${2:?a .js file}"
     ;;
 *)
-    sed -n '2,12p' "$0"
+    sed -n '2,14p' "$0"
     exit 2
     ;;
 esac
