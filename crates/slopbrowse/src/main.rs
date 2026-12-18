@@ -15,6 +15,7 @@ mod adblock;
 #[cfg(windows)]
 mod alloc;
 mod audio;
+mod bangs;
 mod bfcache;
 mod bugreport;
 mod canvas;
@@ -1825,10 +1826,15 @@ fn parse_user_url(input: &str) -> Result<Url, String> {
     parse_user_input(input, settings::Search::DuckDuckGo)
 }
 
-/// The address typed, or a search for the words with `search`.
+/// The address typed, a `!bang` search shortcut, or a search for the words with `search`.
 fn parse_user_input(input: &str, search: settings::Search) -> Result<Url, String> {
     let s = input.trim();
-    let has_scheme = s.contains("://") || ["about:", "file:", "data:", "mailto:"].iter().any(|p| s.starts_with(p));
+    let has_scheme = bangs::has_explicit_scheme(s);
+    if !has_scheme
+        && let Some(m) = bangs::parse_bang(s)
+    {
+        return Url::parse(&m.expand_url()).map_err(|e| format!("{e}: {s}"));
+    }
     // `example.com`, `localhost:8000`, `192.168.0.1` are addresses; words are a search.
     let looks_like_host = !s.contains(char::is_whitespace) && (s.contains('.') || s.contains(':') || s.starts_with("localhost"));
     if !has_scheme && !looks_like_host && !s.is_empty() {
@@ -1849,15 +1855,7 @@ fn parse_user_input(input: &str, search: settings::Search) -> Result<Url, String
 
 /// Encode text for a query string value (application/x-www-form-urlencoded).
 fn query_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    bangs::query_encode(s)
 }
 
 /// The shadow root `node` sits in, if any.
@@ -11119,39 +11117,24 @@ impl App {
         self.request_redraw();
     }
 
-    /// Suggestions for what is typed now: open tabs, bookmarks, visited pages,
-    /// and a clear search row when typing search terms.
+    /// Suggestions for what is typed now: `@keyword` scopes (`@tabs`,
+    /// `@bookmarks`, `@history`), `!bang` search shortcuts, or open tabs,
+    /// bookmarks, visited pages and a default search row.
     fn update_suggestions(&mut self) {
-        let tabs: Vec<(usize, String, String)> = (0..self.tabs.len())
+        let mut tabs: Vec<(usize, String, String)> = (0..self.tabs.len())
             .filter(|&i| i != self.active)
             .filter_map(|i| Some((i, self.tabs[i].current.as_ref()?.to_string(), self.tab_title(i))))
             .collect();
+        let other_tab_count = tabs.len();
+        if let Some(cur) = self.current.as_ref() {
+            tabs.push((self.active, cur.to_string(), self.tab_title(self.active)));
+        }
         // What was typed, without an inline completion's selected rest.
         let typed = match self.edit.selection() {
             Some((a, b)) if b == self.edit.text().len() => &self.edit.text()[..a],
             _ => self.edit.text(),
         };
-        let marks = self.bookmarks.matching(typed);
-        self.suggestions = self.visits.suggest(typed, &tabs, 6);
-        // Bookmarks come right after open tabs.
-        let at = self.suggestions.iter().take_while(|s| s.tab.is_some()).count();
-        for m in marks.into_iter().rev() {
-            self.suggestions.retain(|s| s.url != m.url || s.tab.is_some());
-            if !self.suggestions.iter().any(|s| s.url == m.url) {
-                self.suggestions.insert(at.min(self.suggestions.len()), m);
-            }
-        }
-        self.suggestions.truncate(6);
-        let q = typed.trim();
-        if !q.is_empty() && !q.contains("://") && !q.starts_with("about:") {
-            let search_url = format!("{}{}", self.settings.search.url(), query_encode(q));
-            self.suggestions.push(profile::Suggestion {
-                url: search_url,
-                title: format!("Sök på {} efter ”{q}”", self.settings.search.name()),
-                tab: None,
-                kind: profile::SuggestionKind::Search,
-            });
-        }
+        self.suggestions = bangs::suggest_for_input(typed, &tabs, other_tab_count, &self.visits, &self.bookmarks, self.settings.search);
         self.suggestion = None;
     }
 
@@ -11159,9 +11142,16 @@ impl App {
         chrome::suggestion_at(self.cursor.0, self.cursor.1, self.suggestions.len(), self.chrome_geo.address.field, self.toolbar_height(), self.scale())
     }
 
-    /// Go where suggestion `i` points: its tab, or its page.
+    /// Go where suggestion `i` points: fill a keyword/bang prefix, switch to
+    /// its tab, or navigate to its page.
     fn take_suggestion(&mut self, i: usize) {
         let Some(s) = self.suggestions.get(i).cloned() else { return };
+        if let Some(fill) = s.fill {
+            self.edit.set(&fill);
+            self.update_suggestions();
+            self.request_redraw();
+            return;
+        }
         self.stop_editing();
         match (s.tab, Url::parse(&s.url)) {
             (Some(tab), _) if tab < self.tabs.len() => self.switch_to(tab),
@@ -11183,10 +11173,16 @@ impl App {
         let clipboard = || arboard::Clipboard::new();
         let mut typed = false;
         match &event.logical_key {
-            Key::Named(NamedKey::Enter) if self.suggestion.is_some_and(|i| self.suggestions.get(i).is_some_and(|s| s.tab.is_some())) => {
+            Key::Named(NamedKey::Enter) if self.suggestion.is_some() => {
                 return self.take_suggestion(self.suggestion.unwrap_or(0));
             }
-            // ↑ and ↓ walk the suggestions, putting each one's address in the field.
+            Key::Named(NamedKey::Tab) if !ctrl => {
+                let idx = self.suggestion.unwrap_or(0);
+                if self.suggestions.get(idx).is_some_and(|s| s.fill.is_some()) {
+                    return self.take_suggestion(idx);
+                }
+            }
+            // ↑ and ↓ walk the suggestions, putting each one's address (or keyword fill) in the field.
             Key::Named(key @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) if !self.suggestions.is_empty() => {
                 let n = self.suggestions.len();
                 self.suggestion = match (self.suggestion, key) {
@@ -11196,13 +11192,28 @@ impl App {
                     (Some(i), _) => i.checked_sub(1),
                 };
                 if let Some(i) = self.suggestion {
-                    let url = self.suggestions[i].url.clone();
-                    self.edit.set(&url);
+                    let text = self.suggestions[i].fill.clone().unwrap_or_else(|| self.suggestions[i].url.clone());
+                    if !text.is_empty() {
+                        self.edit.set(&text);
+                    }
                 }
                 return self.request_redraw();
             }
             Key::Named(NamedKey::Enter) => {
                 let mut input = self.edit.text().to_string();
+                if let Some(kw) = bangs::parse_keyword(&input) {
+                    if !self.suggestions.is_empty() {
+                        return self.take_suggestion(0);
+                    }
+                    if kw.query.is_empty() {
+                        match kw.scope {
+                            bangs::KeywordScope::Bookmarks => self.navigate_to_input(pages::BOOKMARKS),
+                            bangs::KeywordScope::History => self.navigate_to_input(pages::HISTORY),
+                            bangs::KeywordScope::Tabs => {}
+                        }
+                    }
+                    return;
+                }
                 // Ctrl+Enter: "example" → www.example.com.
                 if ctrl && !input.contains(['.', ':', '/', ' ']) && !input.trim().is_empty() {
                     input = format!("www.{}.com", input.trim());
@@ -11819,8 +11830,8 @@ impl App {
                         (q.clone(), if matches.is_empty() { 0 } else { i % matches.len() + 1 }, matches.len())
                     }
                 });
-                let sug_rows: Vec<(String, String, profile::SuggestionKind)> = if self.editing {
-                    self.suggestions.iter().map(|s| (s.title.clone(), s.url.clone(), s.kind)).collect()
+                let sug_rows: Vec<(String, String, Option<String>, profile::SuggestionKind)> = if self.editing {
+                    self.suggestions.iter().map(|s| (s.title.clone(), s.url.clone(), s.badge.clone(), s.kind)).collect()
                 } else {
                     Vec::new()
                 };
@@ -11899,7 +11910,7 @@ impl App {
                         chrome::paint_menu(c, fonts, cache, m, menu_hover, cursor, &theme, scale);
                     }
                     if editing {
-                        let rows: Vec<chrome::SuggestionView> = sug_rows.iter().map(|(t, u, k)| chrome::SuggestionView { title: t, url: u, kind: *k }).collect();
+                        let rows: Vec<chrome::SuggestionView> = sug_rows.iter().map(|(t, u, b, k)| chrome::SuggestionView { title: t, url: u, badge: b.as_deref(), kind: *k }).collect();
                         chrome::paint_suggestions(c, fonts, cache, &rows, suggestion, suggestion_hover, addr_field, top_css, &theme, scale);
                     }
                     if zapper_mode {
@@ -12313,7 +12324,7 @@ impl App {
 
         // Address bar suggestions dropdown
         if self.editing {
-            let rows: Vec<chrome::SuggestionView> = self.suggestions.iter().map(|s| chrome::SuggestionView { title: &s.title, url: &s.url, kind: s.kind }).collect();
+            let rows: Vec<chrome::SuggestionView> = self.suggestions.iter().map(|s| chrome::SuggestionView { title: &s.title, url: &s.url, badge: s.badge.as_deref(), kind: s.kind }).collect();
             chrome::paint_suggestions(&mut self.canvas, &mut self.fonts, &mut self.chrome_cache, &rows, self.suggestion, self.suggestion_hover, self.chrome_geo.address.field, top_css, &theme, scale);
         }
 
@@ -14236,6 +14247,18 @@ mod tests {
         assert_eq!(u("http://a.b/"), "http://a.b/");
         assert_eq!(u("bananflugor"), "https://html.duckduckgo.com/html/?q=bananflugor");
         assert_eq!(u("få bort flugor"), "https://html.duckduckgo.com/html/?q=f%C3%A5+bort+flugor");
+        // Search !bangs (prefix, suffix, bare, case-insensitive) and explicit URL immunity.
+        assert_eq!(u("!w rust"), "https://en.wikipedia.org/w/index.php?search=rust");
+        assert_eq!(u("!yt lo-fi"), "https://www.youtube.com/results?search_query=lo-fi");
+        assert_eq!(u("!gh slopbrowse"), "https://github.com/search?q=slopbrowse");
+        assert_eq!(u("!r rustlang"), "https://www.reddit.com/search/?q=rustlang");
+        assert_eq!(u("!ddg privacy"), "https://html.duckduckgo.com/html/?q=privacy");
+        assert_eq!(u("!mdn flexbox"), "https://developer.mozilla.org/en-US/search?q=flexbox");
+        assert_eq!(u("rust borrow checker !w"), "https://en.wikipedia.org/w/index.php?search=rust+borrow+checker");
+        assert_eq!(u("!gh"), "https://github.com/");
+        assert_eq!(u("!unknown foo"), "https://html.duckduckgo.com/html/?q=%21unknown+foo");
+        assert_eq!(u("data:text/plain,hello !w"), "data:text/plain,hello !w");
+        assert_eq!(u("https://example.com/#!w"), "https://example.com/#!w");
     }
 
     #[test]

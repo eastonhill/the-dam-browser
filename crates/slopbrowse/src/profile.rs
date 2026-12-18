@@ -101,6 +101,11 @@ pub struct Suggestion {
     pub title: String,
     /// Already open in a tab (switch to it instead of loading it again).
     pub tab: Option<usize>,
+    /// If set, activating this suggestion fills the address bar with this text
+    /// and stays in editing mode (for `@tabs` / `!bang` keyword completions).
+    pub fill: Option<String>,
+    /// Optional pill badge label shown before the title (e.g. `!w`, `@tabs`).
+    pub badge: Option<String>,
     pub kind: SuggestionKind,
 }
 
@@ -231,14 +236,27 @@ impl History {
             .iter()
             .filter(|(_, url, title)| matches(url, title))
             .take(2)
-            .map(|(i, url, title)| Suggestion { url: url.clone(), title: title.clone(), tab: Some(*i), kind: SuggestionKind::Tab })
+            .map(|(i, url, title)| Suggestion { url: url.clone(), title: title.clone(), tab: Some(*i), fill: None, badge: None, kind: SuggestionKind::Tab })
             .collect();
         let mut found: Vec<&Visit> = self.visits.values().filter(|v| matches(&v.url, &v.title) && !out.iter().any(|s| s.url == v.url)).collect();
         let prefix = |v: &Visit| typed_form(&v.url).to_lowercase().starts_with(&query);
         found.sort_by(|a, b| prefix(b).cmp(&prefix(a)).then(b.score(now).total_cmp(&a.score(now))).then_with(|| a.url.len().cmp(&b.url.len())));
-        out.extend(found.into_iter().map(|v| Suggestion { url: v.url.clone(), title: v.title.clone(), tab: None, kind: SuggestionKind::History }));
+        out.extend(found.into_iter().map(|v| Suggestion { url: v.url.clone(), title: v.title.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::History }));
         out.truncate(n);
         out
+    }
+
+    /// Scoped history suggestions for `@history` (returns recent visits when
+    /// `query` is empty, otherwise matching visits ranked by prefix/frecency).
+    pub fn suggest_history(&self, query: &str, n: usize) -> Vec<Suggestion> {
+        if query.trim().is_empty() {
+            return self
+                .recent(n)
+                .into_iter()
+                .map(|v| Suggestion { url: v.url.clone(), title: v.title.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::History })
+                .collect();
+        }
+        self.suggest(query, &[], n)
     }
 
     /// What typing `input` completes to inline: the host (and `/`) of the
@@ -250,7 +268,7 @@ impl History {
 
     fn complete_at(&self, input: &str, now: u64) -> Option<String> {
         let lower = input.to_lowercase();
-        if lower.is_empty() || lower.contains(|c: char| c.is_whitespace() || c == '/' || c == ':') {
+        if lower.is_empty() || lower.starts_with(['!', '@']) || lower.contains(|c: char| c.is_whitespace() || c == '/' || c == ':') {
             return None;
         }
         let mut best: Option<(f64, &str)> = None;
@@ -504,8 +522,24 @@ impl Bookmarks {
         self.list
             .iter()
             .filter(|(u, t)| query.split_whitespace().all(|w| u.to_lowercase().contains(w) || t.to_lowercase().contains(w)))
-            .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, kind: SuggestionKind::Bookmark })
+            .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::Bookmark })
             .collect()
+    }
+
+    /// Scoped bookmark suggestions for `@bookmarks` (lists up to `n` bookmarks
+    /// when `query` is empty, otherwise filters by every word of `query`).
+    pub fn matching_scoped(&self, query: &str, n: usize) -> Vec<Suggestion> {
+        if query.trim().is_empty() {
+            return self
+                .list
+                .iter()
+                .take(n)
+                .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::Bookmark })
+                .collect();
+        }
+        let mut out = self.matching(query);
+        out.truncate(n);
+        out
     }
 }
 

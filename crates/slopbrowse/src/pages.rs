@@ -445,7 +445,7 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
         let sel = if e == s.search { " selected" } else { "" };
         html.push_str(&format!("<option value={}{sel}>{}</option>", e.key(), e.name()));
     }
-    html.push_str("</select></div>");
+    html.push_str("</select><p>Snabbkommandon: <code>!w</code>, <code>!yt</code>, <code>!gh</code>, <code>!r</code>, <code>!ddg</code>, <code>!mdn</code>, <code>@tabs</code>, <code>@bookmarks</code>, <code>@history</code>.</p></div>");
     html.push_str("<div class=field><div class=field-title>Standardzoom</div><select name=zoom>");
     for z in settings::ZOOMS {
         let sel = if z == s.zoom { " selected" } else { "" };

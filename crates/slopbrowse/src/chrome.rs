@@ -1145,6 +1145,7 @@ pub fn paint_menu(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut Chro
 pub struct SuggestionView<'a> {
     pub title: &'a str,
     pub url: &'a str,
+    pub badge: Option<&'a str>,
     pub kind: SuggestionKind,
 }
 
@@ -1205,8 +1206,11 @@ pub fn paint_suggestions(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &m
         let max_x = x + w - 14.0 * s;
         let mut tx = x + 38.0 * s;
 
-        if row.kind == SuggestionKind::Tab {
-            let pill_label = "Byt till flik";
+        let pill_label = row.badge.or(match row.kind {
+            SuggestionKind::Tab => Some("Byt till flik"),
+            _ => None,
+        });
+        if let Some(pill_label) = pill_label {
             let pw = fonts.get(ui_bold).measure(pill_label, small) + 12.0 * s;
             let pr = Rect::new(tx, y + (row_h - 20.0 * s) / 2.0, pw, 20.0 * s);
             fill_rrect(canvas, cache, pr, [(10.0 * s) as i32; 4], theme.accent_soft, 255);
@@ -1217,7 +1221,7 @@ pub fn paint_suggestions(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &m
         let font = fonts.get(ui);
         let title = if row.title.is_empty() { row.url } else { row.title };
         font.draw_clipped(canvas, title, tx, baseline, size, theme.text, max_x);
-        if row.kind != SuggestionKind::Search && !row.title.is_empty() {
+        if row.kind != SuggestionKind::Search && !row.title.is_empty() && !row.url.is_empty() {
             let url_x = tx + (font.measure(title, size) + 10.0 * s).min((max_x - tx) * 0.58);
             if url_x + 30.0 * s < max_x {
                 font.draw_clipped(canvas, crate::profile::typed_form(row.url), url_x, baseline, 12.0 * s, theme.accent_text, max_x);
