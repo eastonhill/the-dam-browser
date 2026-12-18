@@ -2113,6 +2113,7 @@ struct State {
     /// where no window render loop drives `Page.timeline`).
     headless_animations: RefCell<Option<slop_style::Animations>>,
     headless_anim_version: Cell<u64>,
+    headless_anim_now: Cell<u64>,
     /// Full style map from the last `ensure_geometry`, kept across text-only
     /// and subtree-scoped DOM edits so forced reflows avoid restyling the whole document.
     last_styles: RefCell<Option<slop_style::StyleMap>>,
@@ -3152,7 +3153,11 @@ impl State {
         if e.name == "style" || e.is_html("link") {
             self.touch_sheets();
             if !self.can_restyle_subtrees() {
-                self.touch();
+                if !matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
+                    self.full_reason.set(std::panic::Location::caller());
+                }
+                self.last_styles.borrow_mut().take();
+                *self.style_dirty.borrow_mut() = StyleDirty::Full;
                 return;
             }
         }
@@ -3164,7 +3169,14 @@ impl State {
         if is_svg || is_layout_direct_attr(name) {
             self.layout_struct_dirty.set(true);
         }
-        let prepared = self.prepared.borrow().clone();
+        let existing_prepared = self.prepared.borrow().clone();
+        let prepared = existing_prepared.or_else(|| {
+            self.live.get().then(|| {
+                let (width, height) = self.viewport.get();
+                let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+                self.prepared_sheets(dom, &env)
+            })
+        });
         let Some(p) = prepared else {
             self.touch();
             return;
@@ -3203,14 +3215,6 @@ impl State {
                 // cached styles or forcing a reflow.
                 self.version.set(self.version.get() + 1);
             }
-            return;
-        }
-        if self.last_styles.borrow().is_none() {
-            self.touch();
-            return;
-        }
-        if matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
-            self.touch_style_full();
             return;
         }
         let doc_el = dom.document_element();
@@ -3347,19 +3351,23 @@ impl State {
         if has_media {
             self.media_scan.set(true);
         }
-        let prepared = self.prepared.borrow().clone();
+        let existing_prepared = self.prepared.borrow().clone();
+        let prepared = existing_prepared.or_else(|| {
+            self.live.get().then(|| {
+                let (width, height) = self.viewport.get();
+                let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+                self.prepared_sheets(dom, &env)
+            })
+        });
         let Some(p) = prepared else {
             self.touch();
             return;
         };
-        if self.last_styles.borrow().is_none() || matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
-            self.touch();
-            return;
-        }
         // Inserting/removing a non-sheet node inside an already-hidden subtree
         // (e.g. `<script>` appended to `<head>`) cannot change visible styles
         // or layout unless a `:has(...)` ancestor matches.
         if old_parent.is_none()
+            && !has_sheet
             && matches!(*self.style_dirty.borrow(), StyleDirty::Clean)
             && self.last_styles.borrow().as_ref().is_some_and(|m| parent < m.len() && m[parent].as_ref().is_none_or(|s| s.display == slop_style::Display::None))
         {
@@ -3415,7 +3423,8 @@ impl State {
                 roots.extend(moved.iter().filter(|&&c| dom.parent(c) == Some(level)));
             }
             if structural {
-                let level_already_dirty = matches!(&*self.style_dirty.borrow(), StyleDirty::Subtrees(v) if v.contains(&level));
+                let level_already_dirty = matches!(&*self.style_dirty.borrow(), StyleDirty::Subtrees(v) if v.contains(&level))
+                    && matches!(&*self.ui_style_dirty.borrow(), StyleDirty::Subtrees(v) if v.contains(&level));
                 if level_already_dirty {
                     continue;
                 }
@@ -4223,8 +4232,9 @@ impl State {
                         prepared.restyle_subtrees_timed(&dom, &mut cached, &roots, &containers, anims_guard.as_mut())
                     }) {
                         Some(changed) => {
-                            if anims_guard.is_some() {
+                            if let Some(anims) = anims_guard.as_ref() {
                                 self.headless_anim_version.set(self.main_version.get());
+                                self.headless_anim_now.set(anims.now.to_bits());
                             }
                             (cached, changed || !can_skip_layout || (cq && containers.is_empty()))
                         }
@@ -4233,8 +4243,9 @@ impl State {
                                 eprintln!("[restyle] geometry subtrees fallback to full");
                             }
                             let fresh = with_page_style_env(fonts, || prepared.style(&dom, &containers, anims_guard.as_mut()));
-                            if anims_guard.is_some() {
+                            if let Some(anims) = anims_guard.as_ref() {
                                 self.headless_anim_version.set(self.main_version.get());
+                                self.headless_anim_now.set(anims.now.to_bits());
                             }
                             (fresh, true)
                         }
@@ -4246,8 +4257,9 @@ impl State {
                 let fresh = slop_css::selector::with_match_context(target, is_xml, || {
                     with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
                 });
-                if anims_guard.is_some() {
+                if let Some(anims) = anims_guard.as_ref() {
                     self.headless_anim_version.set(self.main_version.get());
+                    self.headless_anim_now.set(anims.now.to_bits());
                 }
                 let changed = !can_skip_layout || (cq && containers.is_empty()) || !prev.layout_eq(&fresh);
                 (fresh, changed)
@@ -4257,8 +4269,9 @@ impl State {
                 let fresh = slop_css::selector::with_match_context(target, is_xml, || {
                     with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
                 });
-                if anims_guard.is_some() {
+                if let Some(anims) = anims_guard.as_ref() {
                     self.headless_anim_version.set(self.main_version.get());
+                    self.headless_anim_now.set(anims.now.to_bits());
                 }
                 (fresh, true)
             }
@@ -4556,7 +4569,11 @@ impl State {
     fn touch_sheet_text(&self) {
         self.touch_sheets();
         if !self.can_restyle_subtrees() {
-            self.touch();
+            if !matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
+                self.full_reason.set(std::panic::Location::caller());
+            }
+            self.last_styles.borrow_mut().take();
+            *self.style_dirty.borrow_mut() = StyleDirty::Full;
         }
     }
 
@@ -4564,12 +4581,13 @@ impl State {
     /// or `<link>` inserted, removed, given other text or attributes): the
     /// next styling collects the sheets again first, and
     /// [`refresh_sheets`](Self::refresh_sheets) works out what that changes.
-    /// The window styles the page again.
+    /// The window/renderer receives the new sheets via `ui_resources_dirty`
+    /// and diffs them incrementally (`sheet_change_roots`) against its styles,
+    /// falling back to full relayout only when needed.
     fn touch_sheets(&self) {
         self.bump_main();
         self.dirty.set(true);
         self.styles_dirty.set(true);
-        *self.ui_style_dirty.borrow_mut() = StyleDirty::Full;
         self.ui_resources_dirty.set(true);
         self.sheets_dirty.set(true);
         self.styles.borrow_mut().clear();
@@ -5759,23 +5777,25 @@ impl State {
             }
         }
         let anims_active = self.headless_animations.borrow().as_ref().is_some_and(|a| a.is_active());
-        let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|_| {
+        let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|a| {
             self.headless_anim_version.get() != self.main_version.get()
+                || self.headless_anim_now.get() != a.now.to_bits()
         });
+        let dirty_kind = {
+            let d = self.style_dirty.borrow();
+            match &*d {
+                StyleDirty::Clean => 0u8,
+                StyleDirty::Subtrees(_) => 1u8,
+                StyleDirty::Full => 2u8,
+            }
+        };
+        if dirty_kind == 0 && !anims_stale {
+            if let Some(s) = self.last_styles.borrow().as_ref().and_then(|m| m.get(id)).and_then(|s| s.as_ref()) {
+                return Some(s.clone());
+            }
+        }
         if !anims_active {
-            let dirty_kind = {
-                let d = self.style_dirty.borrow();
-                match &*d {
-                    StyleDirty::Clean => 0u8,
-                    StyleDirty::Subtrees(_) => 1u8,
-                    StyleDirty::Full => 2u8,
-                }
-            };
-            if dirty_kind == 0 && !anims_stale {
-                if let Some(s) = self.last_styles.borrow().as_ref().and_then(|m| m.get(id)).and_then(|s| s.as_ref()) {
-                    return Some(s.clone());
-                }
-            } else if dirty_kind == 1 && self.last_styles.borrow().is_some() {
+            if dirty_kind == 1 && self.last_styles.borrow().is_some() {
                 // Incremental restyle: if `id` is outside the dirty subtrees,
                 // its cached style in `last_styles` is still valid; otherwise
                 // restyle the dirty subtrees once in place (0.2 ms) instead of
@@ -5838,8 +5858,9 @@ impl State {
                         };
                         match ok {
                             Some(changed) => {
-                                if anims_guard.is_some() {
+                                if let Some(anims) = anims_guard.as_ref() {
                                     self.headless_anim_version.set(self.main_version.get());
+                                    self.headless_anim_now.set(anims.now.to_bits());
                                 }
                                 if changed {
                                     self.layout_struct_dirty.set(true);
@@ -5948,6 +5969,7 @@ impl State {
                 let containers = self.container_sizes.borrow();
                 let map = with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)));
                 self.headless_anim_version.set(self.main_version.get());
+                self.headless_anim_now.set(anims.now.to_bits());
                 full_styled = true;
                 map
             } else {
@@ -6625,6 +6647,7 @@ impl ScriptHost {
             styles: RefCell::default(),
             headless_animations: RefCell::new(if std::env::var_os("SLOP_AUTOMATION").is_some() { Some(slop_style::Animations::new()) } else { None }),
             headless_anim_version: Cell::new(u64::MAX),
+            headless_anim_now: Cell::new(f64::NAN.to_bits()),
             last_styles: RefCell::new(None),
             last_text_zoom: Cell::new(text_zoom().to_bits()),
             style_dirty: RefCell::new(StyleDirty::Full),
@@ -8869,10 +8892,12 @@ impl ScriptHost {
                 });
                 has_mandatory = map.iter().any(|s| s.as_ref().is_some_and(|st| st.snap.mandatory || st.snap.initial_target));
                 *self.state.last_styles.borrow_mut() = Some(map);
+                *self.state.style_dirty.borrow_mut() = StyleDirty::Clean;
                 self.state.styles.borrow_mut().clear();
                 self.state.geometry_fresh.set(false);
                 self.state.layout_struct_dirty.set(true);
                 self.state.headless_anim_version.set(ver);
+                self.state.headless_anim_now.set(anims.now.to_bits());
             }
             let events = anims.take_events();
             (anims.is_active(), events, has_mandatory)
@@ -25994,6 +26019,58 @@ mod tests {
         // Inline background url(...) DOES mark resources dirty so the image gets fetched.
         h.eval_string("document.getElementById('bar').style.backgroundImage = 'url(thumb.jpg)'");
         assert!(h.take_ui_resources_dirty());
+    }
+
+    #[test]
+    fn active_headless_transitions_reuse_cached_styles_and_style_injection_stays_incremental() {
+        let mut h = host(
+            "<!doctype html><head><style>\
+             .card { opacity: 1; transition: opacity 200ms; }\
+             @starting-style { .card { opacity: 0; } }\
+             .card.hot { color: red; }\
+             </style></head><body><div id='a' class='card'>A</div><div id='b' class='card'>B</div></body>",
+        );
+        let sheet = slop_css::parse_stylesheet(
+            ".card { opacity: 1; transition: opacity 200ms; } \
+             @starting-style { .card { opacity: 0; } } \
+             .card.hot { color: red; }",
+        );
+        h.set_sheets(vec![slop_style::AuthorSheet::new(sheet, None, None)]);
+        *h.state.headless_animations.borrow_mut() = Some(slop_style::Animations::new());
+        h.tick_headless_animations();
+        assert!(h.state.headless_animations.borrow().as_ref().is_some_and(|a| a.is_active()));
+        // Repeated getComputedStyle calls at the same animation timestamp and DOM
+        // version must hit `last_styles` instead of re-styling the whole document.
+        let misses_before = h.state.style_misses.get().0;
+        for _ in 0..20 {
+            let op = h.eval_string("getComputedStyle(document.getElementById('a')).opacity");
+            assert!(op.is_some());
+        }
+        assert_eq!(
+            h.state.style_misses.get().0,
+            misses_before,
+            "repeated getComputedStyle during active transitions must reuse cached styles"
+        );
+
+        // Appending a scoped <style> tag marks resources dirty so the renderer
+        // diffs sheets via `sheet_change_roots`, without poisoning `ui_style_dirty` to Full.
+        let _ = h.take_ui_style_dirty();
+        h.take_ui_resources_dirty();
+        h.eval_string(
+            "const st = document.createElement('style');\
+             st.textContent = '.card.hot { font-weight: 700; }';\
+             document.head.appendChild(st);",
+        );
+        assert!(h.take_ui_resources_dirty());
+        assert!(!matches!(h.take_ui_style_dirty(), StyleDirty::Full));
+
+        // Even if the script thread has not computed `last_styles` yet, mutating
+        // an element's class reports `StyleDirty::Subtrees` to the renderer.
+        h.state.last_styles.borrow_mut().take();
+        *h.state.style_dirty.borrow_mut() = StyleDirty::Full;
+        let _ = h.take_ui_style_dirty();
+        h.eval_string("document.getElementById('b').classList.add('hot')");
+        assert!(matches!(h.take_ui_style_dirty(), StyleDirty::Subtrees(ref r) if !r.is_empty()));
     }
 
     #[test]

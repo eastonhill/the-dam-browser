@@ -2952,15 +2952,14 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
             Some(c) => [c[0].max(x), c[1].max(y), c[2].min(x + w), c[3].min(y + h)],
         })
     }
-    // Per position in the list: the clip of in-flow content there, and the
-    // clip of an absolutely positioned box starting there, plus the open
-    // accumulated 3D transform (for hit testing & getBoundingClientRect) and
-    // any non-rectangular shape clips (`clip-path` / rounded `PushClip`).
+    // Sparse change-point segments: state `(cur.0, cur_x, cached_shapes)` only
+    // changes at bracket items (`Push*`/`Pop*`), so large tables/feeds with
+    // tens of thousands of items allocate only O(#brackets) segments instead of
+    // three `items.len() + 1` vectors with per-item `Arc` clones.
     type XformState = Option<Arc<HitTransform>>;
     type ShapeClips = Option<Arc<Vec<HitClip>>>;
-    let mut at: Vec<(Clip, Clip)> = Vec::with_capacity(items.len() + 1);
-    let mut xform_at: Vec<XformState> = Vec::with_capacity(items.len() + 1);
-    let mut shapes_at: Vec<ShapeClips> = Vec::with_capacity(items.len() + 1);
+    let mut segs: Vec<(usize, Clip, XformState, ShapeClips)> = Vec::with_capacity(64);
+    segs.push((0, None, None, None));
     let mut stack: Vec<(Clip, Clip)> = Vec::new();
     let mut xstack: Vec<XformState> = Vec::new();
     let mut shape_stack: Vec<(Vec<HitClip>, Vec<HitClip>)> = Vec::new();
@@ -2969,15 +2968,8 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
     let mut cur_shapes: (Vec<HitClip>, Vec<HitClip>) = (Vec::new(), Vec::new());
     let mut cached_shapes: ShapeClips = None;
     let mut shapes_dirty = false;
-    for item in items {
-        at.push(cur);
-        xform_at.push(cur_x.clone());
-        if shapes_dirty {
-            cached_shapes = if cur_shapes.0.is_empty() { None } else { Some(Arc::new(cur_shapes.0.clone())) };
-            shapes_dirty = false;
-        }
-        shapes_at.push(cached_shapes.clone());
-        match item {
+    for (i, item) in items.iter().enumerate() {
+        let changed = match item {
             DisplayItem::PushClip { x, y, w, h, radii, corner_shape, positioned } => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
@@ -2999,6 +2991,7 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
                     }
                     shapes_dirty = true;
                 }
+                true
             }
             DisplayItem::PushLayer { transform, escapes, .. } => {
                 stack.push(cur);
@@ -3024,12 +3017,14 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
                 }
                 cur_shapes = (base_shapes.clone(), base_shapes);
                 shapes_dirty = true;
+                true
             }
             DisplayItem::PushSticky { .. } => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
                 shape_stack.push(cur_shapes.clone());
                 cur = (None, None);
+                true
             }
             DisplayItem::PushTransform(t) => {
                 stack.push(cur);
@@ -3049,27 +3044,43 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
                     cur_shapes.1.push(hc);
                     shapes_dirty = true;
                 }
+                true
             }
             DisplayItem::PopClip | DisplayItem::PopLayer | DisplayItem::PopSticky | DisplayItem::PopTransform => {
                 cur = stack.pop().unwrap_or((None, None));
                 cur_x = xstack.pop().unwrap_or(None);
                 cur_shapes = shape_stack.pop().unwrap_or_default();
                 shapes_dirty = true;
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if changed {
+            if shapes_dirty {
+                cached_shapes = if cur_shapes.0.is_empty() { None } else { Some(Arc::new(cur_shapes.0.clone())) };
+                shapes_dirty = false;
+            }
+            segs.push((i + 1, cur.0, cur_x.clone(), cached_shapes.clone()));
         }
     }
-    at.push(cur);
-    xform_at.push(cur_x.clone());
-    if shapes_dirty {
-        cached_shapes = if cur_shapes.0.is_empty() { None } else { Some(Arc::new(cur_shapes.0.clone())) };
-    }
-    shapes_at.push(cached_shapes);
+    let max_idx = items.len();
+    let mut cur_seg = 0usize;
     for a in areas {
         a.unclipped = [a.x, a.y, a.w, a.h];
-        let idx = a.at.min(at.len() - 1);
-        a.transform = xform_at[idx].clone();
-        a.clips = match (shapes_at[idx].as_ref(), a.own_radii) {
+        let idx = a.at.min(max_idx);
+        if !(segs[cur_seg].0 <= idx && (cur_seg + 1 == segs.len() || idx < segs[cur_seg + 1].0)) {
+            if cur_seg + 1 < segs.len()
+                && segs[cur_seg + 1].0 <= idx
+                && (cur_seg + 2 == segs.len() || idx < segs[cur_seg + 2].0)
+            {
+                cur_seg += 1;
+            } else {
+                cur_seg = segs.partition_point(|s| s.0 <= idx).saturating_sub(1);
+            }
+        }
+        let (_, clip_rect, ref xform, ref shapes) = segs[cur_seg];
+        a.transform = xform.clone();
+        a.clips = match (shapes.as_ref(), a.own_radii) {
             (None, None) => None,
             (Some(s), None) => Some(Arc::clone(s)),
             (base, Some((radii, corner_shape))) => {
@@ -3086,7 +3097,7 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
                 Some(Arc::new(v))
             }
         };
-        let Some(c) = at.get(idx).and_then(|c| c.0) else { continue };
+        let Some(c) = clip_rect else { continue };
         let (x0, y0) = (a.x.max(c[0]), a.y.max(c[1]));
         let (x1, y1) = ((a.x + a.w).min(c[2]), (a.y + a.h).min(c[3]));
         a.x = x0;
@@ -3134,8 +3145,9 @@ fn resolve_layers(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     if !items.iter().any(|i| matches!(i, DisplayItem::PushLayer { .. })) {
         return items.into_iter().filter(|i| !matches!(i, DisplayItem::LayerContent | DisplayItem::PopLayer | DisplayItem::FixedSlot(_))).collect();
     }
+    let hint = items.len();
     let mut it = items.into_iter();
-    resolve_context(&mut it, false, true).0
+    resolve_context(&mut it, false, true, hint).0
 }
 
 fn has_blended_descendant(items: &[DisplayItem]) -> bool {
@@ -3172,9 +3184,9 @@ pub(crate) fn isolating_transform(bounds: [f32; 4], blend_mode: slop_style::Blen
 /// context: its own content only, and the layers in it apart, for the
 /// context around it to sort with its own.
 #[allow(clippy::type_complexity)]
-fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_context: bool) -> (Vec<DisplayItem>, Vec<((i32, u32), Vec<DisplayItem>)>) {
+fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_context: bool, hint_cap: usize) -> (Vec<DisplayItem>, Vec<((i32, u32), Vec<DisplayItem>)>) {
     let mut own = Vec::new();
-    let mut content = Vec::new();
+    let mut content = Vec::with_capacity(hint_cap);
     let mut layers: Vec<((i32, u32), Vec<DisplayItem>)> = Vec::new();
     let mut seen_marker = !nested;
     // Clips and sticky brackets open at this point of the content: layers
@@ -3186,46 +3198,70 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
             DisplayItem::PopLayer if nested => break,
             DisplayItem::PopLayer => {}
             DisplayItem::PushLayer { z, order, transform, escapes, context, fixed } => {
-                let (mut inner, lifted) = resolve_context(it, true, context);
-                if fixed {
-                    inner.insert(0, DisplayItem::PushFixed);
-                    inner.push(DisplayItem::PopFixed);
-                }
-                if let Some(t) = transform {
-                    inner.insert(0, DisplayItem::PushTransform(t));
-                    inner.push(DisplayItem::PopTransform);
-                } else if context
-                    && !matches!(inner.first(), Some(DisplayItem::PushTransform(t)) if t.blend_mode != slop_style::BlendMode::Normal)
-                    && has_blended_descendant(&inner)
-                {
-                    inner.insert(0, DisplayItem::PushTransform(isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
-                    inner.push(DisplayItem::PopTransform);
-                }
-                // The clips and sticky brackets open here go around the
-                // layer, and around the layers lifted out of it.
-                let wrap = |mut items: Vec<DisplayItem>| {
-                    for clip in open.iter().rev().filter(|_| !fixed) {
-                        // A sticky or inner-scroll box's positioned descendants move with it.
+                let (mut inner, lifted) = resolve_context(it, true, context, 0);
+                // Fast path when no open clips/scroll/sticky brackets wrap this layer
+                // (the common case on pages with hundreds of positioned/filtered cards):
+                // avoid allocating temporary wrapper `Vec`s.
+                let need_isolate = transform.is_none()
+                    && context
+                    && (fixed || !matches!(inner.first(), Some(DisplayItem::PushTransform(t)) if t.blend_mode != slop_style::BlendMode::Normal))
+                    && has_blended_descendant(&inner);
+                if open.is_empty() || fixed {
+                    if fixed {
+                        inner.insert(0, DisplayItem::PushFixed);
+                        inner.push(DisplayItem::PopFixed);
+                    }
+                    if let Some(t) = transform {
+                        inner.insert(0, DisplayItem::PushTransform(t));
+                        inner.push(DisplayItem::PopTransform);
+                    } else if need_isolate {
+                        inner.insert(0, DisplayItem::PushTransform(isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
+                        inner.push(DisplayItem::PopTransform);
+                    }
+                    layers.push(((if context { z } else { 0 }, order), inner));
+                    layers.extend(lifted);
+                } else {
+                    let mut open_prefix: Vec<DisplayItem> = Vec::with_capacity(open.len());
+                    let mut open_suffix: Vec<DisplayItem> = Vec::with_capacity(open.len());
+                    for clip in &open {
                         if let DisplayItem::PushSticky { .. } = clip {
-                            items.insert(0, clip.clone());
-                            items.push(DisplayItem::PopSticky);
+                            open_prefix.push(clip.clone());
+                            open_suffix.push(DisplayItem::PopSticky);
                         } else if let DisplayItem::PushScroll { positioned, .. } = clip {
-                            // An absolutely positioned layer leaves a scroller
-                            // unless the scroller is its containing block.
                             if !escapes || *positioned {
-                                items.insert(0, clip.clone());
-                                items.push(DisplayItem::PopScroll);
+                                open_prefix.push(clip.clone());
+                                open_suffix.push(DisplayItem::PopScroll);
                             }
                         } else if !escapes || matches!(clip, DisplayItem::PushClip { positioned: true, .. }) {
-                            items.insert(0, clip.clone());
-                            items.push(DisplayItem::PopClip);
+                            open_prefix.push(clip.clone());
+                            open_suffix.push(DisplayItem::PopClip);
                         }
                     }
-                    items
-                };
-                layers.push(((if context { z } else { 0 }, order), wrap(inner)));
-                for (key, items) in lifted {
-                    layers.push((key, wrap(items)));
+                    open_suffix.reverse();
+                    let mut inner_prefix = open_prefix.clone();
+                    let mut inner_suffix = Vec::with_capacity(open_suffix.len() + 1);
+                    if let Some(t) = transform {
+                        inner_prefix.push(DisplayItem::PushTransform(t));
+                        inner_suffix.push(DisplayItem::PopTransform);
+                    } else if need_isolate {
+                        inner_prefix.push(DisplayItem::PushTransform(isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
+                        inner_suffix.push(DisplayItem::PopTransform);
+                    }
+                    inner_suffix.extend(open_suffix.iter().cloned());
+                    if !inner_prefix.is_empty() {
+                        inner.splice(0..0, inner_prefix);
+                    }
+                    if !inner_suffix.is_empty() {
+                        inner.extend(inner_suffix);
+                    }
+                    layers.push(((if context { z } else { 0 }, order), inner));
+                    for (key, mut items) in lifted {
+                        if !open_prefix.is_empty() {
+                            items.splice(0..0, open_prefix.iter().cloned());
+                            items.extend(open_suffix.iter().cloned());
+                        }
+                        layers.push((key, items));
+                    }
                 }
             }
             DisplayItem::LayerContent => {
@@ -3249,17 +3285,28 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
     if !is_context {
         // Not a stacking context: this layer's own content, and its layers
         // for the context around it.
+        if own.is_empty() {
+            return (content, layers);
+        }
         own.extend(content);
         return (own, layers);
     }
     layers.sort_by_key(|l| l.0);
-    let mut out = own;
     let split = layers.iter().position(|l| l.0 .0 >= 0).unwrap_or(layers.len());
     let positive = layers.split_off(split);
-    for (_, l) in layers {
-        out.extend(l);
-    }
-    out.extend(content);
+    let pos_len: usize = positive.iter().map(|(_, l)| l.len()).sum();
+    let mut out = if own.is_empty() && layers.is_empty() {
+        content
+    } else {
+        let neg_len: usize = layers.iter().map(|(_, l)| l.len()).sum();
+        own.reserve(neg_len + content.len() + pos_len);
+        for (_, l) in layers {
+            own.extend(l);
+        }
+        own.extend(content);
+        own
+    };
+    out.reserve(pos_len);
     for (_, l) in positive {
         out.extend(l);
     }

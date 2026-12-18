@@ -524,6 +524,15 @@ const MAX_SCALED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROUNDED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct FilterScratch {
+    a: Vec<u16>,
+    b: Vec<u16>,
+    small: Vec<u16>,
+    sums: Vec<u32>,
+    xs: Vec<(usize, usize, u32)>,
+}
+
 /// Images scaled (and gradients rendered) at the sizes they are drawn at, so
 /// repaints (scrolling) are cheap. Bounded by actual RGBA/coverage byte
 /// budgets with LRU eviction instead of unbounded entry counts.
@@ -560,6 +569,8 @@ pub struct ScaledImages {
     /// Reusable scratch pixel buffers for `paint_transformed` layers so frames
     /// with many filtered/opacity/clipped cards avoid per-card heap allocations.
     scratch_layers: Vec<Vec<u32>>,
+    /// Reusable scratch buffers for `apply_canvas_filter_chain` drop-shadow blur.
+    filter_scratch: FilterScratch,
 }
 
 #[inline(always)]
@@ -686,17 +697,19 @@ fn blur(data: &mut [f32], w: usize, h: usize, sigma: f32) {
     }
     let r = ((sigma * sigma * 4.0 + 1.0).sqrt() * 0.5).round().max(1.0) as usize;
     let mut tmp = vec![0.0f32; data.len()];
+    let mut sums = vec![0.0f32; w];
     for _ in 0..3 {
-        // Horizontal, then vertical, each a running sum over 2r + 1 pixels.
+        // Horizontal, then row-major vertical running sum over 2r + 1 pixels.
         let norm = 1.0 / (2 * r + 1) as f32;
         for y in 0..h {
             let row = &data[y * w..(y + 1) * w];
+            let drow = &mut tmp[y * w..(y + 1) * w];
             let mut sum = 0.0;
-            for x in 0..=r.min(w - 1) {
-                sum += row[x];
+            for &v in &row[..=r.min(w - 1)] {
+                sum += v;
             }
             for x in 0..w {
-                tmp[y * w + x] = sum * norm;
+                drow[x] = sum * norm;
                 if x + r + 1 < w {
                     sum += row[x + r + 1];
                 }
@@ -705,18 +718,28 @@ fn blur(data: &mut [f32], w: usize, h: usize, sigma: f32) {
                 }
             }
         }
-        for x in 0..w {
-            let mut sum = 0.0;
-            for y in 0..=r.min(h - 1) {
-                sum += tmp[y * w + x];
+        sums.fill(0.0);
+        for k in 0..=r.min(h - 1) {
+            let rk = &tmp[k * w..(k + 1) * w];
+            for (s, &v) in sums.iter_mut().zip(rk.iter()) {
+                *s += v;
             }
-            for y in 0..h {
-                data[y * w + x] = sum * norm;
-                if y + r + 1 < h {
-                    sum += tmp[(y + r + 1) * w + x];
+        }
+        for y in 0..h {
+            let drow = &mut data[y * w..(y + 1) * w];
+            for (d, &s) in drow.iter_mut().zip(sums.iter()) {
+                *d = s * norm;
+            }
+            if y + r + 1 < h {
+                let arow = &tmp[(y + r + 1) * w..(y + r + 2) * w];
+                for (s, &v) in sums.iter_mut().zip(arow.iter()) {
+                    *s += v;
                 }
-                if y >= r {
-                    sum -= tmp[(y - r) * w + x];
+            }
+            if y >= r {
+                let srow = &tmp[(y - r) * w..(y - r + 1) * w];
+                for (s, &v) in sums.iter_mut().zip(srow.iter()) {
+                    *s -= v;
                 }
             }
         }
@@ -851,7 +874,19 @@ impl MaskKey {
                     }
                 }
                 let _ = &mut cutout;
-                Mask { dx: 0, dy: 0, w: uw, h: uh, coverage: coverage_to_u8(cov), skip: None }
+                // Pixels strictly inside the unblurred cutout interior are guaranteed 0.
+                let skip = if cw > 0.0 && ch > 0.0 {
+                    let sr = slop_svg::fit_radii(cw, ch, r.map(shrink));
+                    let m = margin + 1;
+                    let sx0 = (dx + spread + m + sr[0].max(sr[3]).ceil() as i32).max(0) as usize;
+                    let sx1 = (w + dx - spread - m - sr[1].max(sr[2]).ceil() as i32).max(0) as usize;
+                    let sy0 = (dy + spread + m + sr[0].max(sr[1]).ceil() as i32).max(0) as usize;
+                    let sy1 = (h + dy - spread - m - sr[3].max(sr[2]).ceil() as i32).max(0) as usize;
+                    (sx0 < sx1 && sy0 < sy1 && sx1 <= uw && sy1 <= uh).then_some((sx0, sy0, sx1, sy1))
+                } else {
+                    None
+                };
+                Mask { dx: 0, dy: 0, w: uw, h: uh, coverage: coverage_to_u8(cov), skip }
             }
         }
     }
@@ -3741,7 +3776,8 @@ fn effective_transform_bounds(items: &[DisplayItem], base: [f32; 4]) -> [f32; 4]
                 if *inset {
                     add(*x, *y, *w, *h, &clip_stack);
                 } else {
-                    let reach = spread.max(0.0) + blur.clamp(0.0, 64.0) * 3.0;
+                    // Matches `MaskKey::Shadow`: `sigma = blur / 2.0`, `margin = ceil(3 * sigma) + 1`.
+                    let reach = spread.max(0.0) + (blur.clamp(0.0, 64.0) * 1.5).ceil() + 1.0;
                     add(*x + *dx - reach, *y + *dy - reach, *w + 2.0 * reach, *h + 2.0 * reach, &clip_stack);
                 }
             }
@@ -4126,7 +4162,7 @@ fn prepare_plane_3d(
     }
     let has_blur = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|op| matches!(op, slop_style::FilterOp::Blur(b) if *b > 0.0)));
     if let Some(ops) = t.filter.as_deref().filter(|o| !o.is_empty()) {
-        apply_canvas_filter_chain(&mut layer, ops, scale, [pad * scale, pad * scale, bw * scale, bh * scale]);
+        apply_canvas_filter_chain_with_scratch(&mut layer, ops, scale, [pad * scale, pad * scale, bw * scale, bh * scale], &mut scaled.filter_scratch);
     }
     for item in items {
         if let DisplayItem::Image { node, .. } = item {
@@ -4557,40 +4593,58 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         return;
     }
 
-    let shifted: Vec<DisplayItem> = items
-        .iter()
-        .map(|i| {
-            let mut i = i.clone();
-            i.translate(snap_x - (bx - pad), snap_y);
-            i
-        })
-        .collect();
-    // A single scratch canvas initialized to `VIDEO_HOLE` (`0xFF00_0000`: alpha=0,
-    // premul RGB=0) tracks exact premultiplied RGB and `inv_alpha` in one pass.
-    // The box's own `backdrop-filter` reads what is painted behind the layer
-    // (the layer is a backdrop root only for its descendants, Filter
-    // Effects 2, 3.1): that part of the target is copied into the scratch
-    // canvas first, and the backdrop is filtered there, under the box's
-    // content, then masked and faded with the rest of the layer.
-    let own_backdrop = own_backdrop_index(items, own_bounds).and_then(|i| match &shifted[i] {
-        DisplayItem::Backdrop { x, y, w, h, .. } => Some([*x, *y, *w, *h]),
-        _ => None,
-    }).map(|[x, y, bw_, bh_]| {
-        let (u0, v0) = ((x * scale).round().max(0.0) as usize, ((y - (by - pad)) * scale).round().max(0.0) as usize);
-        let (u1, v1) = ((((x + bw_) * scale).round().max(0.0) as usize).min(w), ((((y + bh_) - (by - pad)) * scale).round().max(0.0) as usize).min(h));
-        let mut seed = Vec::with_capacity(u1.saturating_sub(u0) * v1.saturating_sub(v0));
-        let canvas_h = (canvas.pixels.len() / canvas.width.max(1)) as i32;
-        for v in v0..v1 {
-            for u in u0..u1 {
-                let (dx, dy) = map(sx0 + u as f32 + 0.5, sy0 + v as f32 + 0.5);
-                let (dx, dy) = (dx.floor() as i32, dy.floor() as i32);
-                if dx >= 0 && dy >= 0 && dx < canvas.width as i32 && dy < canvas_h {
-                    seed.push((v * w + u, canvas.pixels[dy as usize * canvas.width + dx as usize]));
+    let own_backdrop_idx = own_backdrop_index(items, own_bounds);
+    let can_paint_in_place = own_backdrop_idx.is_none()
+        && !items.iter().any(|i| matches!(i, DisplayItem::PushSticky { .. } | DisplayItem::PushFixed));
+    let shifted: Vec<DisplayItem>;
+    let paint_items: &[DisplayItem];
+    let (layer_sx, layer_sy): (f32, f32);
+    let own_backdrop;
+    if can_paint_in_place {
+        shifted = Vec::new();
+        paint_items = items;
+        layer_sx = bx - pad - snap_x;
+        layer_sy = by - pad - snap_y;
+        own_backdrop = None;
+    } else {
+        shifted = items
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i.translate(snap_x - (bx - pad), snap_y);
+                i
+            })
+            .collect();
+        paint_items = &shifted;
+        layer_sx = 0.0;
+        layer_sy = by - pad;
+        // A single scratch canvas initialized to `VIDEO_HOLE` (`0xFF00_0000`: alpha=0,
+        // premul RGB=0) tracks exact premultiplied RGB and `inv_alpha` in one pass.
+        // The box's own `backdrop-filter` reads what is painted behind the layer
+        // (the layer is a backdrop root only for its descendants, Filter
+        // Effects 2, 3.1): that part of the target is copied into the scratch
+        // canvas first, and the backdrop is filtered there, under the box's
+        // content, then masked and faded with the rest of the layer.
+        own_backdrop = own_backdrop_idx.and_then(|i| match &shifted[i] {
+            DisplayItem::Backdrop { x, y, w, h, .. } => Some([*x, *y, *w, *h]),
+            _ => None,
+        }).map(|[x, y, bw_, bh_]| {
+            let (u0, v0) = ((x * scale).round().max(0.0) as usize, ((y - (by - pad)) * scale).round().max(0.0) as usize);
+            let (u1, v1) = ((((x + bw_) * scale).round().max(0.0) as usize).min(w), ((((y + bh_) - (by - pad)) * scale).round().max(0.0) as usize).min(h));
+            let mut seed = Vec::with_capacity(u1.saturating_sub(u0) * v1.saturating_sub(v0));
+            let canvas_h = (canvas.pixels.len() / canvas.width.max(1)) as i32;
+            for v in v0..v1 {
+                for u in u0..u1 {
+                    let (dx, dy) = map(sx0 + u as f32 + 0.5, sy0 + v as f32 + 0.5);
+                    let (dx, dy) = (dx.floor() as i32, dy.floor() as i32);
+                    if dx >= 0 && dy >= 0 && dx < canvas.width as i32 && dy < canvas_h {
+                        seed.push((v * w + u, canvas.pixels[dy as usize * canvas.width + dx as usize]));
+                    }
                 }
             }
-        }
-        seed
-    });
+            seed
+        });
+    }
     scaled.in_layer += 1;
     let whole = (0, 0, w as i32, h as i32);
     let mut scratch = scaled.scratch_layers.pop().unwrap_or_default();
@@ -4600,7 +4654,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     for &(i, p) in own_backdrop.iter().flatten() {
         layer.pixels[i] = p;
     }
-    paint_list(&mut layer, fonts, &shifted, images, scaled, 0.0, by - pad, scale, whole, &mut vec![whole]);
+    paint_list(&mut layer, fonts, paint_items, images, scaled, layer_sx, layer_sy, scale, whole, &mut vec![whole]);
     scaled.in_layer -= 1;
     // If nothing actually painted into the scratch layer, skip filter and resampling.
     if layer.pixels.iter().all(|&p| p == VIDEO_HOLE) {
@@ -4613,7 +4667,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         return;
     }
     if let Some(ops) = t.filter.as_deref().filter(|o| !o.is_empty()) {
-        apply_canvas_filter_chain(&mut layer, ops, scale, [pad * scale, pad * scale, bw * scale, bh * scale]);
+        apply_canvas_filter_chain_with_scratch(&mut layer, ops, scale, [pad * scale, pad * scale, bw * scale, bh * scale], &mut scaled.filter_scratch);
     }
     // Pictures inside show somewhere in the transformed box.
     for item in items {
@@ -4654,9 +4708,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         && m_b.abs() < 1e-6
         && m_c.abs() < 1e-6
         && (m_d - 1.0).abs() < 1e-6
-        && t.blend_mode == slop_style::BlendMode::Normal
-        && clip_cov.is_none()
-        && mask_cov.is_none();
+        && t.blend_mode == slop_style::BlendMode::Normal;
     if identity_blit {
         // For identity 2D matrix, `floor(px + 0.5 - (sx0 + tx_dev)) == px + du`
         // for every integer `px`: direct integer premultiplied SrcOver blit.
@@ -4668,7 +4720,8 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         let by1 = y1.min(h as i32 - dv);
         if bx0 < bx1 && by0 < by1 {
             let cw_px = canvas.width;
-            if group_opacity >= 0.999 {
+            let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            if clip_cov.is_none() && mask_cov.is_none() && group_opacity >= 0.999 {
                 for py in by0..by1 {
                     let v = (py + dv) as usize;
                     let src_row = &layer.pixels[v * w + (bx0 + du) as usize..v * w + (bx1 + du) as usize];
@@ -4691,8 +4744,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                         *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
                     }
                 }
-            } else {
-                let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            } else if clip_cov.is_none() && mask_cov.is_none() {
                 if op_u8 > 0 {
                     for py in by0..by1 {
                         let v = (py + dv) as usize;
@@ -4718,6 +4770,69 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                             let b = (sb + div255_u32((d & 0xff) * s_inv)).min(255);
                             *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
                         }
+                    }
+                }
+            } else if op_u8 > 0 {
+                let u_start = (bx0 + du) as usize;
+                let u_end = (bx1 + du) as usize;
+                for py in by0..by1 {
+                    let v = (py + dv) as usize;
+                    let row_off = v * w;
+                    let src_row = &layer.pixels[row_off + u_start..row_off + u_end];
+                    let dst_row = &mut canvas.pixels[py as usize * cw_px + bx0 as usize..py as usize * cw_px + bx1 as usize];
+                    let clip_row = clip_cov.as_deref().map(|c| &c[row_off + u_start..row_off + u_end]);
+                    let mask_row = mask_cov.as_deref().map(|m| &m[row_off + u_start..row_off + u_end]);
+                    for (i, (&p, dst)) in src_row.iter().zip(dst_row.iter_mut()).enumerate() {
+                        if p == VIDEO_HOLE {
+                            continue;
+                        }
+                        let mut cov_u8 = op_u8;
+                        if let Some(cr) = clip_row {
+                            let c = (cr[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                            if c == 0 {
+                                continue;
+                            }
+                            if c < 255 {
+                                cov_u8 = div255_u32(cov_u8 * c);
+                            }
+                        }
+                        if let Some(mr) = mask_row {
+                            let m = mr[i] as u32;
+                            if m == 0 {
+                                continue;
+                            }
+                            if m < 255 {
+                                cov_u8 = div255_u32(cov_u8 * m);
+                            }
+                        }
+                        if cov_u8 == 0 {
+                            continue;
+                        }
+                        let sa = if cov_u8 == 255 { 255 - (p >> 24) } else { div255_u32((255 - (p >> 24)) * cov_u8) };
+                        if sa == 0 {
+                            continue;
+                        }
+                        let s_inv = 255 - sa;
+                        if s_inv == 0 {
+                            *dst = p;
+                            continue;
+                        }
+                        let (sr, sg, sb) = if cov_u8 == 255 {
+                            ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff)
+                        } else {
+                            (
+                                div255_u32(((p >> 16) & 0xff) * cov_u8),
+                                div255_u32(((p >> 8) & 0xff) * cov_u8),
+                                div255_u32((p & 0xff) * cov_u8),
+                            )
+                        };
+                        let d = *dst;
+                        let d_inv = d >> 24;
+                        let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
+                        let r = (sr + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
+                        let g = (sg + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
+                        let b = (sb + div255_u32((d & 0xff) * s_inv)).min(255);
+                        *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
                     }
                 }
             }
@@ -4839,51 +4954,312 @@ pub(crate) fn filter_pad_css(ops: &[slop_style::FilterOp], bw: f32, bh: f32) -> 
 
 /// Apply an ordered CSS filter chain in place on a `VIDEO_HOLE`-encoded `Canvas`
 /// (top byte = `255 - alpha`, RGB = premultiplied 8-bit).
+#[cfg(test)]
 fn apply_canvas_filter_chain(layer: &mut Canvas, ops: &[slop_style::FilterOp], scale: f32, elem_box_px: [f32; 4]) {
+    let mut scratch = FilterScratch::default();
+    apply_canvas_filter_chain_with_scratch(layer, ops, scale, elem_box_px, &mut scratch);
+}
+
+fn blur_alpha_u16_box(buf: &mut [u16], tmp: &mut Vec<u16>, sums: &mut Vec<u32>, w: usize, h: usize, sigma: f32) {
+    if w == 0 || h == 0 || sigma <= 0.01 {
+        return;
+    }
+    let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+    let r = (((ideal - 1.0) / 2.0).round() as usize).clamp(1, 96);
+    let n = (2 * r + 1) as u64;
+    let recip = ((1u64 << 24) + (n >> 1)) / n;
+    tmp.clear();
+    tmp.resize(w * h, 0);
+    sums.clear();
+    sums.resize(w, 0);
+    for _ in 0..3 {
+        for y in 0..h {
+            let srow = &buf[y * w..(y + 1) * w];
+            let drow = &mut tmp[y * w..(y + 1) * w];
+            let mut sum = 0u32;
+            let init_end = (r + 1).min(w);
+            for &v in &srow[..init_end] {
+                sum += v as u32;
+            }
+            for x in 0..w {
+                drow[x] = (((sum as u64) * recip + (1 << 23)) >> 24) as u16;
+                let add_x = x + r + 1;
+                if add_x < w {
+                    sum += srow[add_x] as u32;
+                }
+                if x >= r {
+                    sum -= srow[x - r] as u32;
+                }
+            }
+        }
+        sums.fill(0);
+        let init_end = (r + 1).min(h);
+        for k in 0..init_end {
+            let rk = &tmp[k * w..(k + 1) * w];
+            for (s, &v) in sums.iter_mut().zip(rk.iter()) {
+                *s += v as u32;
+            }
+        }
+        for y in 0..h {
+            let drow = &mut buf[y * w..(y + 1) * w];
+            for (d, &s) in drow.iter_mut().zip(sums.iter()) {
+                *d = (((s as u64) * recip + (1 << 23)) >> 24) as u16;
+            }
+            let add_y = y + r + 1;
+            if add_y < h {
+                let arow = &tmp[add_y * w..(add_y + 1) * w];
+                for (s, &v) in sums.iter_mut().zip(arow.iter()) {
+                    *s += v as u32;
+                }
+            }
+            if y >= r {
+                let srow = &tmp[(y - r) * w..(y - r + 1) * w];
+                for (s, &v) in sums.iter_mut().zip(srow.iter()) {
+                    *s -= v as u32;
+                }
+            }
+        }
+    }
+}
+
+fn blur_alpha_u16(scratch: &mut FilterScratch, w: usize, h: usize, sigma: f32) {
+    if w == 0 || h == 0 || sigma <= 0.01 {
+        return;
+    }
+    if sigma >= 1.5 {
+        let step: usize = if sigma >= 10.0 && w >= 64 && h >= 64 {
+            4
+        } else if sigma >= 4.0 && w >= 32 && h >= 32 {
+            2
+        } else {
+            1
+        };
+        if step == 1 {
+            blur_alpha_u16_box(&mut scratch.a, &mut scratch.b, &mut scratch.sums, w, h, sigma);
+            return;
+        }
+        let sw = w.div_ceil(step);
+        let sh = h.div_ceil(step);
+        scratch.small.clear();
+        scratch.small.resize(sw * sh, 0);
+        if step == 2 {
+            for sy in 0..sh {
+                let py0 = sy * 2;
+                let py1 = (py0 + 2).min(h);
+                let r0 = &scratch.a[py0 * w..(py0 + 1) * w];
+                let drow = &mut scratch.small[sy * sw..(sy + 1) * sw];
+                if py1 == py0 + 2 {
+                    let r1 = &scratch.a[(py0 + 1) * w..(py0 + 2) * w];
+                    let full_sx = w / 2;
+                    for sx in 0..full_sx {
+                        let px = sx * 2;
+                        drow[sx] = ((r0[px] as u32 + r0[px + 1] as u32 + r1[px] as u32 + r1[px + 1] as u32 + 2) >> 2) as u16;
+                    }
+                    if full_sx < sw {
+                        let px = full_sx * 2;
+                        drow[full_sx] = ((r0[px] as u32 + r1[px] as u32 + 1) >> 1) as u16;
+                    }
+                } else {
+                    let full_sx = w / 2;
+                    for sx in 0..full_sx {
+                        let px = sx * 2;
+                        drow[sx] = ((r0[px] as u32 + r0[px + 1] as u32 + 1) >> 1) as u16;
+                    }
+                    if full_sx < sw {
+                        drow[full_sx] = r0[full_sx * 2];
+                    }
+                }
+            }
+        } else {
+            for sy in 0..sh {
+                let py0 = sy * step;
+                let py1 = (py0 + step).min(h);
+                let bh = py1 - py0;
+                for sx in 0..sw {
+                    let px0 = sx * step;
+                    let px1 = (px0 + step).min(w);
+                    let mut sum = 0u32;
+                    for py in py0..py1 {
+                        for &v in &scratch.a[py * w + px0..py * w + px1] {
+                            sum += v as u32;
+                        }
+                    }
+                    let cnt = (bh * (px1 - px0)) as u32;
+                    scratch.small[sy * sw + sx] = ((sum + (cnt >> 1)) / cnt) as u16;
+                }
+            }
+        }
+        blur_alpha_u16_box(&mut scratch.small, &mut scratch.b, &mut scratch.sums, sw, sh, sigma / step as f32);
+        let inv_step = 1.0 / step as f32;
+        let max_u = (sw - 1) as f32;
+        let max_v = (sh - 1) as f32;
+        scratch.xs.clear();
+        scratch.xs.extend((0..w).map(|px| {
+            let u = ((px as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_u);
+            let u0 = u.floor() as usize;
+            let u1 = (u0 + 1).min(sw - 1);
+            (u0, u1, ((u - u0 as f32) * 256.0 + 0.5) as u32)
+        }));
+        for py in 0..h {
+            let v = ((py as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_v);
+            let v0 = v.floor() as usize;
+            let v1 = (v0 + 1).min(sh - 1);
+            let wv = ((v - v0 as f32) * 256.0 + 0.5) as u32;
+            let iv = 256 - wv;
+            let r0 = &scratch.small[v0 * sw..(v0 + 1) * sw];
+            let r1 = &scratch.small[v1 * sw..(v1 + 1) * sw];
+            let dst = &mut scratch.a[py * w..(py + 1) * w];
+            for (&(u0, u1, wu), out) in scratch.xs.iter().zip(dst.iter_mut()) {
+                let iu = 256 - wu;
+                let top = r0[u0] as u32 * iu + r0[u1] as u32 * wu;
+                let bot = r1[u0] as u32 * iu + r1[u1] as u32 * wu;
+                *out = ((top * iv + bot * wv + 32768) >> 16) as u16;
+            }
+        }
+        return;
+    }
+    let k = gaussian_kernel_1d(sigma);
+    let r = (k.len() / 2) as i32;
+    let kw: Vec<u32> = k.iter().map(|&wt| (wt * 65536.0 + 0.5) as u32).collect();
+    scratch.b.clear();
+    scratch.b.resize(w * h, 0);
+    for y in 0..h {
+        let srow = &scratch.a[y * w..(y + 1) * w];
+        let drow = &mut scratch.b[y * w..(y + 1) * w];
+        for x in 0..w {
+            let mut acc = 0u32;
+            for (ki, &wt) in kw.iter().enumerate() {
+                let sx = x as i32 + ki as i32 - r;
+                if sx >= 0 && sx < w as i32 {
+                    acc += srow[sx as usize] as u32 * wt;
+                }
+            }
+            drow[x] = ((acc + 32768) >> 16) as u16;
+        }
+    }
+    for y in 0..h {
+        let drow = &mut scratch.a[y * w..(y + 1) * w];
+        scratch.sums.clear();
+        scratch.sums.resize(w, 0);
+        for (ki, &wt) in kw.iter().enumerate() {
+            let sy = y as i32 + ki as i32 - r;
+            if sy >= 0 && sy < h as i32 {
+                let srow = &scratch.b[sy as usize * w..(sy as usize + 1) * w];
+                for (acc, &v) in scratch.sums.iter_mut().zip(srow.iter()) {
+                    *acc += v as u32 * wt;
+                }
+            }
+        }
+        for (d, &acc) in drow.iter_mut().zip(scratch.sums.iter()) {
+            *d = ((acc + 32768) >> 16) as u16;
+        }
+    }
+}
+
+fn apply_canvas_filter_chain_with_scratch(
+    layer: &mut Canvas,
+    ops: &[slop_style::FilterOp],
+    scale: f32,
+    elem_box_px: [f32; 4],
+    scratch: &mut FilterScratch,
+) {
     let w = layer.width;
     let h = layer.pixels.len() / w.max(1);
     if w == 0 || h == 0 || ops.is_empty() {
         return;
     }
     // Fast path for pure `drop-shadow(...)` filter chains: work directly on
-    // `layer.pixels` alpha + integer dst-over compositing without converting
-    // the entire scratch layer to and from `Vec<[f32; 4]>`.
+    // tight non-VIDEO_HOLE ROI using reusable 15-bit fixed-point `u16` alpha
+    // buffers, integer box blur, and LUT-accelerated dst-over compositing.
     if ops.iter().all(|op| matches!(op, slop_style::FilterOp::DropShadow { .. })) {
-        let mut sa = vec![0.0f32; w * h];
         for op in ops {
             let slop_style::FilterOp::DropShadow { x, y, blur, color } = *op else { continue };
             if color.a == 0 {
                 continue;
             }
-            for (dst, &p) in sa.iter_mut().zip(layer.pixels.iter()) {
-                *dst = if p == VIDEO_HOLE { 0.0 } else { (255 - (p >> 24)) as f32 * (1.0 / 255.0) };
+            // Locate tight non-VIDEO_HOLE bounding box in `layer.pixels`.
+            let mut ax0 = w;
+            let mut ay0 = h;
+            let mut ax1 = 0usize;
+            let mut ay1 = 0usize;
+            for py in 0..h {
+                let row = &layer.pixels[py * w..(py + 1) * w];
+                if let Some(first) = row.iter().position(|&p| p != VIDEO_HOLE) {
+                    let last = row.iter().rposition(|&p| p != VIDEO_HOLE).unwrap_or(first) + 1;
+                    ay0 = ay0.min(py);
+                    ay1 = py + 1;
+                    ax0 = ax0.min(first);
+                    ax1 = ax1.max(last);
+                }
+            }
+            if ax0 >= ax1 || ay0 >= ay1 {
+                continue;
             }
             let sigma = blur.clamp(0.0, 64.0) * 0.5 * scale;
+            let blur_pad = if sigma > 0.01 { (sigma * 3.0).ceil() as usize + 2 } else { 0 };
+            let rx0 = ax0.saturating_sub(blur_pad);
+            let ry0 = ay0.saturating_sub(blur_pad);
+            let rx1 = (ax1 + blur_pad).min(w);
+            let ry1 = (ay1 + blur_pad).min(h);
+            let rw = rx1 - rx0;
+            let rh = ry1 - ry0;
+            scratch.a.clear();
+            scratch.a.resize(rw * rh, 0);
+            for py in ay0..ay1 {
+                let srow = &layer.pixels[py * w + ax0..py * w + ax1];
+                let drow = &mut scratch.a[(py - ry0) * rw + (ax0 - rx0)..(py - ry0) * rw + (ax1 - rx0)];
+                for (&p, dst) in srow.iter().zip(drow.iter_mut()) {
+                    if p != VIDEO_HOLE {
+                        *dst = ((255 - (p >> 24)) as u16) << 7;
+                    }
+                }
+            }
             if sigma > 0.01 {
-                blur_alpha_f32(&mut sa, w, h, sigma);
+                blur_alpha_u16(scratch, rw, rh, sigma);
             }
             let dx = (x * scale).round() as i32;
             let dy = (y * scale).round() as i32;
-            let scol_a = color.a as f32 * (1.0 / 255.0);
+            let scol_a = color.a as u32;
             let (sr_u, sg_u, sb_u) = (color.r as u32, color.g as u32, color.b as u32);
-            let py0 = dy.max(0) as usize;
-            let py1 = (h as i32 + dy).clamp(0, h as i32) as usize;
-            let px0 = dx.max(0) as usize;
-            let px1 = (w as i32 + dx).clamp(0, w as i32) as usize;
-            if py0 >= py1 || px0 >= px1 {
+            // Precompute exact destination pixels for `VIDEO_HOLE` (empty background).
+            let mut hole_lut = [VIDEO_HOLE; 256];
+            for a_u8 in 1..256u32 {
+                let eff_u8 = div255_u32(a_u8 * scol_a);
+                if eff_u8 > 0 {
+                    let out_r = div255_u32(sr_u * eff_u8).min(eff_u8);
+                    let out_g = div255_u32(sg_u * eff_u8).min(eff_u8);
+                    let out_b = div255_u32(sb_u * eff_u8).min(eff_u8);
+                    hole_lut[a_u8 as usize] = ((255 - eff_u8) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                }
+            }
+            let dst_y0 = (ry0 as i32 + dy).clamp(0, h as i32) as usize;
+            let dst_y1 = (ry1 as i32 + dy).clamp(0, h as i32) as usize;
+            let dst_x0 = (rx0 as i32 + dx).clamp(0, w as i32) as usize;
+            let dst_x1 = (rx1 as i32 + dx).clamp(0, w as i32) as usize;
+            if dst_y0 >= dst_y1 || dst_x0 >= dst_x1 {
                 continue;
             }
-            for py in py0..py1 {
-                let sy = (py as i32 - dy) as usize;
-                let srow = &sa[sy * w + (px0 as i32 - dx) as usize..sy * w + (px1 as i32 - dx) as usize];
-                let drow = &mut layer.pixels[py * w + px0..py * w + px1];
-                for (&a_src, dst) in srow.iter().zip(drow.iter_mut()) {
-                    let p = *dst;
-                    let da_inv = p >> 24;
-                    if da_inv == 0 || a_src <= 1e-4 {
+            let sx_start = (dst_x0 as i32 - dx - rx0 as i32) as usize;
+            let span = dst_x1 - dst_x0;
+            for py in dst_y0..dst_y1 {
+                let sy = (py as i32 - dy - ry0 as i32) as usize;
+                let srow = &scratch.a[sy * rw + sx_start..sy * rw + sx_start + span];
+                let drow = &mut layer.pixels[py * w + dst_x0..py * w + dst_x1];
+                for (&v_src, dst) in srow.iter().zip(drow.iter_mut()) {
+                    if v_src < 64 {
                         continue;
                     }
-                    let eff_u8 = (a_src * scol_a * da_inv as f32 + 0.5) as u32;
+                    let p = *dst;
+                    let da_inv = p >> 24;
+                    if da_inv == 0 {
+                        continue;
+                    }
+                    let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
+                    if p == VIDEO_HOLE {
+                        *dst = hole_lut[a_u8 as usize];
+                        continue;
+                    }
+                    let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
                     if eff_u8 == 0 {
                         continue;
                     }
@@ -6567,6 +6943,23 @@ mod scrollbar_tests {
         paint_items(&mut canvas, &mut fonts, &items, &PageImages::default(), &mut scaled, 0.0, 1.0, (0, 0, 100, 100));
         assert_eq!(canvas.pixels[20 * 100 + 20] & 0xffffff, 0x00ff00, "inside the triangle");
         assert_eq!(canvas.pixels[80 * 100 + 80] & 0xffffff, 0xffffff, "outside it");
+    }
+
+    #[test]
+    fn inset_shadow_skip_rect_is_strictly_zero_coverage() {
+        for (blur_px, spread, dx, dy) in [(0, 0, 0, 1), (8, 2, 2, 4), (16, 0, -3, 2)] {
+            let m = MaskKey::InsetShadow(240, 110, [14, 14, 14, 14], dx, dy, blur_px, spread).build();
+            let (sx0, sy0, sx1, sy1) = m.skip.expect("expected non-empty interior skip rect");
+            for py in sy0..sy1 {
+                for px in sx0..sx1 {
+                    assert_eq!(
+                        m.coverage[py * m.w + px],
+                        0,
+                        "non-zero inset coverage inside skip rect at ({px},{py}) for blur={blur_px}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

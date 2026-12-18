@@ -195,6 +195,10 @@ impl Canvas {
             } else if is_black {
                 // Common case: black drop/box shadows (`rgba(0, 0, 0, a)`),
                 // where `sr == sg == sb == 0` so blending only scales dst by `255 - a`.
+                let mut inv_lut = [255u32; 256];
+                for c in 1..256 {
+                    inv_lut[c] = 255 - div255(c as u32 * alpha_u);
+                }
                 while i + 8 <= n {
                     let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
                     if word == 0 {
@@ -206,12 +210,15 @@ impl Canvas {
                         if c == 0 {
                             continue;
                         }
-                        let a = div255(c as u32 * alpha_u);
-                        if a == 0 {
+                        let inv = inv_lut[c as usize];
+                        if inv == 255 {
                             continue;
                         }
-                        let inv = 255 - a;
                         let dst = dst_slice[i + k];
+                        if dst == 0xff00_0000 {
+                            dst_slice[i + k] = inv << 24;
+                            continue;
+                        }
                         let da = dst >> 24;
                         let out_a = if da == 0 { 0 } else { div255(da * inv) };
                         dst_slice[i + k] = (out_a << 24)
@@ -224,16 +231,19 @@ impl Canvas {
                 while i < n {
                     let c = cov_slice[i];
                     if c != 0 {
-                        let a = div255(c as u32 * alpha_u);
-                        if a != 0 {
-                            let inv = 255 - a;
+                        let inv = inv_lut[c as usize];
+                        if inv != 255 {
                             let dst = dst_slice[i];
-                            let da = dst >> 24;
-                            let out_a = if da == 0 { 0 } else { div255(da * inv) };
-                            dst_slice[i] = (out_a << 24)
-                                | (div255(((dst >> 16) & 0xff) * inv) << 16)
-                                | (div255(((dst >> 8) & 0xff) * inv) << 8)
-                                | div255((dst & 0xff) * inv);
+                            if dst == 0xff00_0000 {
+                                dst_slice[i] = inv << 24;
+                            } else {
+                                let da = dst >> 24;
+                                let out_a = if da == 0 { 0 } else { div255(da * inv) };
+                                dst_slice[i] = (out_a << 24)
+                                    | (div255(((dst >> 16) & 0xff) * inv) << 16)
+                                    | (div255(((dst >> 8) & 0xff) * inv) << 8)
+                                    | div255((dst & 0xff) * inv);
+                            }
                         }
                     }
                     i += 1;
