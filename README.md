@@ -41,6 +41,10 @@ An open web needs independent browser engines, not just more skins on top of Bli
 - **SlopBrowse** is the independent Rust browser engine underneath (`22` crates in `crates/` covering HTTP/1.1–HTTP/3 + QUIC, HTML5, CSS, layout, JS + two-tier JIT, WebAssembly, GPU compositing, media codecs, and OS sandboxing) — think Chrome vs. Chromium.
 - **Says what it is:** TDB identifies honestly and never spoofs Chrome's User-Agent to sneak past bot checks.
 
+<p align="center">
+  <img src="assets/architecture-layers.svg" alt="What The Dam Browser contains. The browser (TDB) holds the window and UI, the content dam for ad and tracker blocking, and your profile, around the SlopBrowse engine. The engine holds the network stack, web pages (HTML, CSS, layout), JavaScript and WebAssembly, drawing (GPU, fonts, SVG), images, video and audio, and the process and sandbox layer, each with its crates." width="720">
+</p>
+
 ## Download & Build from Source
 
 Pre-built binaries for **Linux (x86_64)** and **Windows (x86_64)** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases).
@@ -122,6 +126,10 @@ Everything is home-made across **22 Rust crates** (`crates/`):
 - **JavaScript & WebAssembly:** ES2025/ES2026 engine with bytecode VM, two-tier x86-64 Baseline + Optimizing JIT, GC, ES modules, `Worker`/`SharedWorker`, `SharedArrayBuffer`/`Atomics`, WebCrypto (incl. Argon2, X448, Ed448), and WebAssembly (1.0, SIMD, exceptions, tail calls, memory64, threads, GC, JSPI).
 - **Graphics, Fonts & Media:** API-independent 2D GPU compositor (OpenGL 3.3 / GLES 3.0) + software fallback, WebGL 1, TrueType/CFF/WOFF2/Variable Fonts/COLR v1 emoji, full SVG renderer (incl. `<foreignObject>`), image decoders (PNG/APNG, JPEG, GIF, WebP, TIFF, AVIF, HEIC, JPEG XL), Web Audio 1.1 (`AudioWorklet`), and own WebM/MP4/Ogg demuxers + VP8, VP9, Opus, and Vorbis decoders wired to MSE.
 - **Multi-process & Sandboxing:** Per-site renderer processes, IPC + shared memory (`slop_ipc`, `slop_shmem`), OOPIFs, OS sandbox (`slop_sandbox`: `Landlock`/`seccomp-bpf` on Linux; restricted lockdown token + Job Object on Windows), isolated `--media-process`, and ChaCha20-Poly1305 encrypted storage.
+
+<p align="center">
+  <img src="assets/architecture-processes.svg" alt="The processes of The Dam Browser. A privileged browser process holds the window, the network stack, the content dam, the profile, the GPU compositor and a broker. Through the broker it talks over IPC and shared memory with one sandboxed renderer per site, where scripts, DOM, style, layout and paint run, and with a sandboxed media process that decodes H.264 and AAC." width="720">
+</p>
 
 ### What is *not* written from scratch
 

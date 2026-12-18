@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="nm-14rgfzz" class="nicemaid nm-14rgfzz" viewBox="0 0 1197.8 620.4" width="1197.8" height="620.4" role="img" aria-labelledby="nm-14rgfzz-title nm-14rgfzz-desc">
+<title id="nm-14rgfzz-title">What The Dam Browser contains: the browser around the SlopBrowse engine</title>
+<desc id="nm-14rgfzz-desc">A diagram without arrows.</desc>
+<defs><filter id="nm-14rgfzz-noise" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2" stitchTiles="stitch" /><feColorMatrix type="saturate" values="0" /><feComponentTransfer><feFuncA type="table" tableValues="0 0.035" /></feComponentTransfer></filter></defs>
+<style>@media (prefers-color-scheme: dark){.nm-14rgfzz .nm-paper{fill:#1b1e2b}.nm-14rgfzz .nm-label{stroke:#1b1e2b}.nm-14rgfzz .nm-paper-fill{fill:#1b1e2b}.nm-14rgfzz .nm-flow-dot{stroke:#1b1e2b}.nm-14rgfzz .nm-pen{stroke:#9fb0ff}.nm-14rgfzz .nm-pen-fill{fill:#9fb0ff}.nm-14rgfzz .nm-text{fill:#dde3ff}.nm-14rgfzz .nm-text.nm-accent-text{fill:#e8590c}.nm-14rgfzz .nm-label{fill:#dde3ff}.nm-14rgfzz .nm-note{fill:#4a4322}.nm-14rgfzz .nm-c-blue{stroke:#74c0fc}.nm-14rgfzz .nm-c-blue-fill{fill:#74c0fc}.nm-14rgfzz .nm-label.nm-c-blue-text{fill:#74c0fc}.nm-14rgfzz .nm-text.nm-c-blue-text{fill:#74c0fc}.nm-14rgfzz .nm-c-green{stroke:#69db7c}.nm-14rgfzz .nm-c-green-fill{fill:#69db7c}.nm-14rgfzz .nm-label.nm-c-green-text{fill:#69db7c}.nm-14rgfzz .nm-text.nm-c-green-text{fill:#69db7c}}</style>
+<rect class="nm-paper" width="100%" height="100%" fill="#f8f7f2" />
+<g data-group="tdb">
+<path class="nm-c-blue-fill" d="M 28 57 C 404.8 57 781.6 57 1169.8 57 C 1169.8 233.7 1169.8 410.4 1169.8 592.4 C 793 592.4 416.2 592.4 28 592.4 C 28 415.7 28 239 28 57" fill="#1971c2" fill-opacity="0.07" stroke="none" />
+<g opacity="0.75">
+<path class="nm-c-blue" d="M 26 55 C 404.1 55 782.3 55 1171.8 55 C 1171.8 233 1171.8 411 1171.8 594.4 C 793.7 594.4 415.6 594.4 26 594.4 C 26 416.4 26 238.4 26 55" fill="none" stroke="#1971c2" stroke-width="1.8" />
+</g>
+<text class="nm-text nm-c-blue-text" x="36" y="43.6" fill="#1971c2" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500"><tspan x="36">The Dam Browser (TDB): the browser you run</tspan></text>
+</g>
+<g data-group="engine">
+<path class="nm-c-green-fill" d="M 52 243.2 C 413 243.2 773.9 243.2 1145.8 243.2 C 1145.8 350.5 1145.8 457.8 1145.8 568.4 C 784.9 568.4 423.9 568.4 52 568.4 C 52 461.1 52 353.8 52 243.2" fill="#2f9e44" fill-opacity="0.07" stroke="none" />
+<g opacity="0.75">
+<path class="nm-c-green" d="M 50 241.2 C 412.3 241.2 774.6 241.2 1147.8 241.2 C 1147.8 349.8 1147.8 458.5 1147.8 570.4 C 785.6 570.4 423.3 570.4 50 570.4 C 50 461.8 50 353.1 50 241.2" fill="none" stroke="#2f9e44" stroke-width="1.8" />
+</g>
+<text class="nm-text nm-c-green-text" x="60" y="229.8" fill="#2f9e44" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500"><tspan x="60">SlopBrowse engine: written from scratch</tspan></text>
+</g>
+<g data-node="ui">
+<path class="nm-pen" d="M 76.6 90 C 175.5 90 274.5 90 376.4 90 C 376.4 109.8 376.4 129.6 376.4 150 C 277.5 150 178.5 150 76.6 150 C 76.6 130.2 76.6 110.4 76.6 90" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="226.5" y="114.4" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="226.5">Window &amp; UI</tspan><tspan x="226.5" dy="22">tabs · themes · DevTools</tspan></text>
+</g>
+<g data-node="dam">
+<path class="nm-pen" d="M 493.6 79 C 581.5 79 669.4 79 760 79 C 760 106.1 760 133.1 760 161 C 672.1 161 584.2 161 493.6 161 C 493.6 133.9 493.6 106.9 493.6 79" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="626.8" y="103.4" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="626.8">Content dam</tspan><tspan x="626.8" dy="22">ad &amp; tracker blocking</tspan><tspan x="626.8" dy="22">slop_adblock</tspan></text>
+</g>
+<g data-node="prof">
+<path class="nm-pen" d="M 877.2 79 C 957.7 79 1038.3 79 1121.2 79 C 1121.2 106.1 1121.2 133.1 1121.2 161 C 1040.7 161 960.2 161 877.2 161 C 877.2 133.9 877.2 106.9 877.2 79" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="999.2" y="103.4" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="999.2">Your profile</tspan><tspan x="999.2" dy="22">history · passwords</tspan><tspan x="999.2" dy="22">settings</tspan></text>
+</g>
+<g data-node="net">
+<path class="nm-pen" d="M 74 265.2 C 180.3 265.2 286.6 265.2 396.2 265.2 C 396.2 306.8 396.2 348.4 396.2 391.2 C 289.8 391.2 183.5 391.2 74 391.2 C 74 349.6 74 308 74 265.2" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="235.1" y="289.6" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="235.1">Network</tspan><tspan x="235.1" dy="22">HTTP/1.1 · HTTP/2 · HTTP/3</tspan><tspan x="235.1" dy="22">slop_net · slop_quic</tspan><tspan x="235.1" dy="22">slop_url · slop_deflate</tspan><tspan x="235.1" dy="22">slop_brotli</tspan></text>
+</g>
+<g data-node="render">
+<path class="nm-pen" d="M 460.2 276.2 C 559.1 276.2 658.1 276.2 760 276.2 C 760 310.5 760 344.8 760 380.2 C 661.1 380.2 562.1 380.2 460.2 380.2 C 460.2 345.9 460.2 311.6 460.2 276.2" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="610.1" y="300.6" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="610.1">Web pages</tspan><tspan x="610.1" dy="22">HTML · CSS · layout</tspan><tspan x="610.1" dy="22">slop_html · slop_css</tspan><tspan x="610.1" dy="22">slop_style · slop_layout</tspan></text>
+</g>
+<g data-node="js">
+<path class="nm-pen" d="M 824 276.2 C 922.9 276.2 1021.9 276.2 1123.8 276.2 C 1123.8 310.5 1123.8 344.8 1123.8 380.2 C 1024.9 380.2 925.9 380.2 824 380.2 C 824 345.9 824 311.6 824 276.2" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="973.9" y="300.6" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="973.9">JavaScript &amp; WebAssembly</tspan><tspan x="973.9" dy="22">VM · JIT · GC</tspan><tspan x="973.9" dy="22">slop_js · slop_wasm</tspan><tspan x="973.9" dy="22">slop_shmem</tspan></text>
+</g>
+<g data-node="gfx">
+<path class="nm-pen" d="M 107.5 442.4 C 191.7 442.4 275.9 442.4 362.7 442.4 C 362.7 476.7 362.7 511 362.7 546.4 C 278.5 546.4 194.2 546.4 107.5 546.4 C 107.5 512.1 107.5 477.8 107.5 442.4" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="235.1" y="466.8" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="235.1">Drawing</tspan><tspan x="235.1" dy="22">GPU · fonts · SVG</tspan><tspan x="235.1" dy="22">slop_gpu · slop_gfx</tspan><tspan x="235.1" dy="22">slop_font · slop_svg</tspan></text>
+</g>
+<g data-node="media">
+<path class="nm-pen" d="M 465.7 464.4 C 561 464.4 656.3 464.4 754.4 464.4 C 754.4 484.2 754.4 504 754.4 524.4 C 659.2 524.4 563.9 524.4 465.7 524.4 C 465.7 504.6 465.7 484.8 465.7 464.4" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="610.1" y="488.8" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="610.1">Images, video &amp; audio</tspan><tspan x="610.1" dy="22">slop_image · slop_media</tspan></text>
+</g>
+<g data-node="proc">
+<path class="nm-pen" d="M 829.6 464.4 C 924.8 464.4 1020.1 464.4 1118.3 464.4 C 1118.3 484.2 1118.3 504 1118.3 524.4 C 1023 524.4 927.7 524.4 829.6 524.4 C 829.6 504.6 829.6 484.8 829.6 464.4" fill="none" stroke="#1f3491" stroke-width="1.8" />
+<text class="nm-text" x="973.9" y="488.8" fill="#17246d" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="500" text-anchor="middle"><tspan x="973.9">Processes &amp; sandbox</tspan><tspan x="973.9" dy="22">slop_ipc · slop_sandbox</tspan></text>
+</g>
+</svg>
