@@ -5674,7 +5674,11 @@ impl Canvas2D {
             };
             let x_max_idx = (x_hi.ceil() as usize).min(iw - 1);
             let y_max_idx = (y_hi.ceil() as usize).min(ih - 1);
-            // Precompute 1D x_lut for axis-aligned bilinear rounded-clip drawImage.
+            // Precompute 1D x_lut for axis-aligned bilinear/nearest rounded-clip drawImage.
+            let (cx0_f, cy0_f, cx1_f, cy1_f) = clamp.map_or(
+                (0.0f32, 0.0f32, iw as f32, ih as f32),
+                |c| (c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()),
+            );
             let bilinear_lut: Vec<(usize, usize, u32)> = if axis_aligned_img && *smooth && x1 > x0 {
                 let mut v = Vec::with_capacity(x1 - x0);
                 let mut px_f = (x0 as f32 + 0.5) * cm[0] + cm[4];
@@ -5684,6 +5688,24 @@ impl Canvas2D {
                     let sx1 = (sx0 + 1).min(x_max_idx);
                     let fx = ((sx - sx0 as f32) * 256.0 + 0.5) as u32;
                     v.push((sx0 * 4, sx1 * 4, fx));
+                    px_f += cm[0];
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let nearest_lut: Vec<usize> = if axis_aligned_img && !*smooth && x1 > x0 {
+                let mut v = Vec::with_capacity(x1 - x0);
+                let lo_i = (cx0_f as i64).max(0);
+                let hi_i = (cx1_f as i64 - 1).min(iw as i64 - 1);
+                let mut px_f = (x0 as f32 + 0.5) * cm[0] + cm[4];
+                for _ in x0..x1 {
+                    if !px_f.is_finite() || px_f < cx0_f || px_f >= cx1_f {
+                        v.push(usize::MAX);
+                    } else {
+                        let sx = (px_f.floor() as i64).clamp(lo_i, hi_i) as usize;
+                        v.push(sx * 4);
+                    }
                     px_f += cm[0];
                 }
                 v
@@ -5794,6 +5816,49 @@ impl Canvas2D {
                     }
                 }
             };
+            let blend_img_flat_nearest = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, r_off: usize| {
+                for px in rx0..rx1 {
+                    let sx_off = nearest_lut[px - x0];
+                    if sx_off == usize::MAX {
+                        continue;
+                    }
+                    let p = r_off + sx_off;
+                    let a = src[p + 3] as u32;
+                    let di = row + px * 4;
+                    if full_alpha && a == 255 {
+                        rgba[di..di + 4].copy_from_slice(&src[p..p + 4]);
+                    } else {
+                        let sa8 = if full_alpha { a } else { (a * alpha_u32 + 127) / 255 };
+                        if sa8 > 0 {
+                            let sr = src[p] as u32;
+                            let sg = src[p + 1] as u32;
+                            let sb = src[p + 2] as u32;
+                            let da8 = rgba[di + 3] as u32;
+                            if da8 == 0 {
+                                rgba[di] = sr as u8;
+                                rgba[di + 1] = sg as u8;
+                                rgba[di + 2] = sb as u8;
+                                rgba[di + 3] = sa8 as u8;
+                            } else if da8 == 255 {
+                                let inv = 255 - sa8;
+                                rgba[di] = ((sr * sa8 + rgba[di] as u32 * inv + 127) / 255) as u8;
+                                rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * inv + 127) / 255) as u8;
+                                rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * inv + 127) / 255) as u8;
+                            } else {
+                                let inv = 255 - sa8;
+                                let da_inv = (da8 * inv + 127) / 255;
+                                let out_a = sa8 + da_inv;
+                                rgba[di] = ((sr * sa8 + rgba[di] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[di + 3] = out_a.min(255) as u8;
+                            }
+                        }
+                    }
+                }
+            };
+            let y_lo_i = (cy0_f as i64).max(0);
+            let y_hi_i = (cy1_f as i64 - 1).min(ih as i64 - 1);
             for py in y0..y1 {
                 let pf_y = py as f32;
                 let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
@@ -5826,6 +5891,28 @@ impl Canvas2D {
                         blend_img_sdf(rgba, row, x0, corner_x0, y, cy_cov, ix_y, iy_y);
                     }
                     blend_img_flat_bilinear(rgba, row, corner_x0, corner_x1, sy0 * stride, sy1 * stride, fy, 256 - fy);
+                    if x1 > corner_x1 {
+                        blend_img_sdf(rgba, row, corner_x1, x1, y, cy_cov, ix_y, iy_y);
+                    }
+                } else if !nearest_lut.is_empty() && full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                    if full_x0 > x0 {
+                        blend_img_sdf(rgba, row, x0, full_x0, y, cy_cov, ix_y, iy_y);
+                    }
+                    if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
+                        let sy = (iy_y.floor() as i64).clamp(y_lo_i, y_hi_i) as usize;
+                        blend_img_flat_nearest(rgba, row, full_x0, full_x1, sy * stride);
+                    }
+                    if x1 > full_x1 {
+                        blend_img_sdf(rgba, row, full_x1, x1, y, cy_cov, ix_y, iy_y);
+                    }
+                } else if !nearest_lut.is_empty() && full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                    if corner_x0 > x0 {
+                        blend_img_sdf(rgba, row, x0, corner_x0, y, cy_cov, ix_y, iy_y);
+                    }
+                    if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
+                        let sy = (iy_y.floor() as i64).clamp(y_lo_i, y_hi_i) as usize;
+                        blend_img_flat_nearest(rgba, row, corner_x0, corner_x1, sy * stride);
+                    }
                     if x1 > corner_x1 {
                         blend_img_sdf(rgba, row, corner_x1, x1, y, cy_cov, ix_y, iy_y);
                     }
