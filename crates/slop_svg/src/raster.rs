@@ -264,18 +264,61 @@ impl Mask {
     pub fn finish(mut self, rule: FillRule) -> Coverage {
         let row = self.row();
         let mut out = vec![0.0f32; self.width * self.height];
-        for y in 0..self.height {
-            let mut sum = 0.0f32;
-            for x in 0..self.width {
-                sum += self.acc[y * row + x];
-                let w = sum.abs();
-                out[y * self.width + x] = match rule {
-                    FillRule::NonZero => w.min(1.0),
-                    FillRule::EvenOdd => {
-                        let m = w % 2.0;
-                        if m > 1.0 { 2.0 - m } else { m }
+        if self.dirty_rows == 0 {
+            self.acc.clear();
+            return Coverage { data: out };
+        }
+        #[inline(always)]
+        fn even_odd_cov(w: f32) -> f32 {
+            if w <= 1.0 {
+                w
+            } else if w <= 2.0 {
+                2.0 - w
+            } else {
+                let r = w - 2.0 * (w * 0.5).floor();
+                if r > 1.0 { 2.0 - r } else { r }
+            }
+        }
+        match rule {
+            FillRule::NonZero => {
+                for y in 0..self.height {
+                    let x0 = self.row_x0[y];
+                    let x1 = self.row_x1[y].min(self.width);
+                    if x0 >= x1 {
+                        continue;
                     }
-                };
+                    let acc_row = &self.acc[y * row..y * row + self.width];
+                    let out_row = &mut out[y * self.width..y * self.width + self.width];
+                    let mut sum = 0.0f32;
+                    for x in x0..x1 {
+                        sum += acc_row[x];
+                        out_row[x] = sum.abs().min(1.0);
+                    }
+                    let tail = sum.abs().min(1.0);
+                    if tail > 0.0 && x1 < self.width {
+                        out_row[x1..self.width].fill(tail);
+                    }
+                }
+            }
+            FillRule::EvenOdd => {
+                for y in 0..self.height {
+                    let x0 = self.row_x0[y];
+                    let x1 = self.row_x1[y].min(self.width);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let acc_row = &self.acc[y * row..y * row + self.width];
+                    let out_row = &mut out[y * self.width..y * self.width + self.width];
+                    let mut sum = 0.0f32;
+                    for x in x0..x1 {
+                        sum += acc_row[x];
+                        out_row[x] = even_odd_cov(sum.abs());
+                    }
+                    let tail = even_odd_cov(sum.abs());
+                    if tail > 0.0 && x1 < self.width {
+                        out_row[x1..self.width].fill(tail);
+                    }
+                }
             }
         }
         self.acc.clear();

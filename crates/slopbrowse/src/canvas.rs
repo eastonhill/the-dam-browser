@@ -7659,8 +7659,14 @@ impl Canvas2D {
             match rule {
                 FillRule::NonZero => w_abs.min(1.0),
                 FillRule::EvenOdd => {
-                    let m = w_abs % 2.0;
-                    if m > 1.0 { 2.0 - m } else { m }
+                    if w_abs <= 1.0 {
+                        w_abs
+                    } else if w_abs <= 2.0 {
+                        2.0 - w_abs
+                    } else {
+                        let r = w_abs - 2.0 * (w_abs * 0.5).floor();
+                        if r > 1.0 { 2.0 - r } else { r }
+                    }
                 }
             }
         };

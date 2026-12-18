@@ -3726,8 +3726,14 @@ impl<'a> Renderer<'a> {
                             let cov = match rule {
                                 FillRule::NonZero => w.min(1.0),
                                 FillRule::EvenOdd => {
-                                    let m = w % 2.0;
-                                    if m > 1.0 { 2.0 - m } else { m }
+                                    if w <= 1.0 {
+                                        w
+                                    } else if w <= 2.0 {
+                                        2.0 - w
+                                    } else {
+                                        let r = w - 2.0 * (w * 0.5).floor();
+                                        if r > 1.0 { 2.0 - r } else { r }
+                                    }
                                 }
                             };
                             if cov <= 0.0 {
