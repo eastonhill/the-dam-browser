@@ -5304,8 +5304,8 @@ struct App {
     /// button is down in it (dragging selects).
     address_geometry: view::AddressGeometry,
     address_drag: bool,
-    /// The left button went down on the shown tab: moving drags it.
-    tab_drag: bool,
+    /// Tab strip press/drag state (tracks reordering and click-active-tab scroll-to-top).
+    tab_click: smooth_scroll::TabBarClick,
     /// The context menu, while it is open, and the row under the mouse.
     menu: Option<menu::Menu>,
     menu_hover: Option<usize>,
@@ -5427,8 +5427,6 @@ struct App {
     container: containers::ContainerId,
     /// Pool of isolated HTTP clients / cookie jars, one per container.
     containers: containers::ContainerPool,
-    /// Mouse-down was on the already-active tab (triggers scroll-to-top on release if not dragged).
-    active_tab_click: bool,
     /// Interactive DOM Element Zapper mode.
     zapper_mode: bool,
     /// Keyboard Link Hints overlay (`Alt+F`).
@@ -5805,7 +5803,7 @@ impl App {
             scrollbar_grab: None,
             address_geometry: view::AddressGeometry::default(),
             address_drag: false,
-            tab_drag: false,
+            tab_click: smooth_scroll::TabBarClick::default(),
             menu: None,
             menu_hover: None,
             visits: profile::History::load(),
@@ -5875,7 +5873,6 @@ impl App {
             last_hibernation_check: Instant::now(),
             container: containers::ContainerId::Default,
             containers,
-            active_tab_click: false,
             zapper_mode: false,
             hints: None,
             peek: None,
@@ -6350,6 +6347,8 @@ impl App {
             next.last_active = Some(Instant::now());
         }
         self.swap_tab(i);
+        self.smooth_scroll.cancel();
+        self.tab_click.cancel();
         // Opportunistically hibernate long-idle background tabs.
         let _ = self.hibernate_inactive_tabs(hibernation::DEFAULT_IDLE_TIMEOUT, false);
         self.selection = None;
@@ -7059,21 +7058,17 @@ impl App {
     }
 
     fn toggle_active_tab_scroll(&mut self) {
-        let scrolling_up = self.smooth_scroll.is_scrolling_document_up();
-        if self.scroll_y > 1.0 && !(scrolling_up && self.prev_scroll_y.is_some()) {
-            let prev = self.scroll_y;
-            self.prev_scroll_y = Some(prev);
-            let max = self.max_scroll();
-            if let Some(y) = self.smooth_scroll.scroll_document_to(self.scroll_y, 0.0, max, Instant::now()) {
+        let max = self.max_scroll();
+        match self.smooth_scroll.toggle_active_tab_scroll(self.scroll_y, max, &mut self.prev_scroll_y, Instant::now()) {
+            smooth_scroll::ActiveTabScrollOutcome::ScrolledToTop(y) => {
                 self.scroll_document_to_y(y);
+                self.show_toast("Scrollade till toppen (klicka igen för att återgå)");
             }
-            self.show_toast("Scrollade till toppen (klicka igen för att återgå)");
-        } else if let Some(prev) = self.prev_scroll_y.take() {
-            let max = self.max_scroll();
-            if let Some(y) = self.smooth_scroll.scroll_document_to(self.scroll_y, prev, max, Instant::now()) {
+            smooth_scroll::ActiveTabScrollOutcome::Restored(y) => {
                 self.scroll_document_to_y(y);
+                self.show_toast("Återgick till scrollposition");
             }
-            self.show_toast("Återgick till scrollposition");
+            smooth_scroll::ActiveTabScrollOutcome::NoOp => {}
         }
     }
 
@@ -8169,10 +8164,14 @@ impl App {
             return f(self);
         }
         self.swap_tab(i);
+        self.smooth_scroll.cancel();
+        self.tab_click.cancel();
         self.background = true;
         f(self);
         self.background = false;
         self.swap_tab(i);
+        self.smooth_scroll.cancel();
+        self.tab_click.cancel();
     }
 
     fn set_title(&self, title: &str) {
@@ -11147,6 +11146,7 @@ impl App {
             return false;
         }
         let Some(bar) = self.scrollbar() else { return false };
+        self.smooth_scroll.cancel();
         if y >= bar.thumb_y && y <= bar.thumb_y + bar.thumb_h {
             self.scrollbar_grab = Some(y - bar.thumb_y);
             self.request_redraw();
@@ -11220,6 +11220,7 @@ impl App {
     }
 
     fn scroll_keys(&mut self, dy: f32) {
+        self.smooth_scroll.cancel();
         if !self.scroll_element(0.0, dy) {
             self.scroll_by(dy);
         }
@@ -11952,8 +11953,14 @@ impl App {
             Key::Named(NamedKey::PageUp) => self.scroll_keys(-page_step),
             Key::Named(NamedKey::Space) if self.modifiers.shift_key() => self.scroll_keys(-page_step),
             Key::Named(NamedKey::Space) => self.scroll_keys(page_step),
-            Key::Named(NamedKey::Home) => self.scroll_by(f32::NEG_INFINITY),
-            Key::Named(NamedKey::End) => self.scroll_by(f32::INFINITY),
+            Key::Named(NamedKey::Home) => {
+                self.smooth_scroll.cancel();
+                self.scroll_by(f32::NEG_INFINITY);
+            }
+            Key::Named(NamedKey::End) => {
+                self.smooth_scroll.cancel();
+                self.scroll_by(f32::INFINITY);
+            }
             Key::Character(c) if !ctrl && !alt && self.focus.is_none() && c == "j" => {
                 let step = self.settings.scroll_step as f32;
                 let kick = self.smooth_scroll.push_delta(step, Instant::now());
@@ -12152,7 +12159,7 @@ impl App {
             let chrome_state = chrome::ChromeState {
                 tabs: &tab_views,
                 active: self.active,
-                dragging_tab: self.tab_drag.then_some(self.active),
+                dragging_tab: self.tab_click.is_dragging().then_some(self.active),
                 spinner_frame,
                 can_back: !self.history.is_empty(),
                 can_forward: !self.forward.is_empty(),
@@ -12197,7 +12204,7 @@ impl App {
 
             let hovered_url = self.status_text();
             let has_download = self.download_bar.and_then(|id| self.downloads.get(id)).is_some();
-            let tooltip_text = if self.menu.is_none() && !self.site_popover && self.palette.is_none() && !self.zapper_mode && self.bug.is_none() && !self.tab_drag {
+            let tooltip_text = if self.menu.is_none() && !self.site_popover && self.palette.is_none() && !self.zapper_mode && self.bug.is_none() && !self.tab_click.is_dragging() {
                 self.hover_since
                     .filter(|s| s.elapsed() >= Duration::from_millis(450))
                     .and_then(|_| chrome::tooltip_for(self.chrome_hover, &chrome_state))
@@ -12655,7 +12662,7 @@ impl App {
         let chrome_state = chrome::ChromeState {
             tabs: &tab_views,
             active: self.active,
-            dragging_tab: self.tab_drag.then_some(self.active),
+            dragging_tab: self.tab_click.is_dragging().then_some(self.active),
             spinner_frame,
             can_back: !self.history.is_empty(),
             can_forward: !self.forward.is_empty(),
@@ -12789,7 +12796,7 @@ impl App {
         }
 
         // Delayed hover tooltip (after 450 ms, hidden while menus or dialogs are open)
-        if self.menu.is_none() && !self.site_popover && self.palette.is_none() && !self.zapper_mode && self.bug.is_none() && !self.tab_drag {
+        if self.menu.is_none() && !self.site_popover && self.palette.is_none() && !self.zapper_mode && self.bug.is_none() && !self.tab_click.is_dragging() {
             if let Some(since) = self.hover_since {
                 if since.elapsed() >= Duration::from_millis(450) {
                     if let Some(tip) = chrome::tooltip_for(self.chrome_hover, &chrome_state) {
@@ -13699,6 +13706,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::Focused(false)) {
             self.tab_mru.commit_cycle(self.active, self.tabs.len());
+            self.tab_click.cancel();
         }
         #[cfg(target_os = "linux")]
         match &event {
@@ -13786,11 +13794,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 // Dragging a tab along the strip moves it.
-                if self.tab_drag {
+                if self.tab_click.is_dragging() {
                     self.clear_remote_hover();
                     if let Some(&(target, _, _)) = self.chrome_geo.tabs.iter().find(|(_, r, _)| self.cursor.0 >= r.x && self.cursor.0 < r.x + r.w) {
                         if target != self.active && self.tab_pinned(target) == self.pinned {
-                            self.active_tab_click = false;
+                            self.tab_click.on_tab_reordered();
                             self.move_tab(self.active, target);
                         }
                     }
@@ -14042,10 +14050,9 @@ impl ApplicationHandler<UserEvent> for App {
                         return self.request_redraw();
                     }
                     chrome::ChromeHover::Tab(i) => {
-                        let was_active = i == self.active;
+                        let active_before = self.active;
                         self.switch_to(i);
-                        self.tab_drag = true;
-                        self.active_tab_click = was_active;
+                        self.tab_click.on_tab_press(i, active_before);
                         return;
                     }
                     chrome::ChromeHover::TabClose(i) => return self.close_tab(i),
@@ -14156,12 +14163,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if was_dt_resizing {
                     self.sync_devtools_viewport();
                 }
-                let clicked_active_tab = std::mem::take(&mut self.active_tab_click);
-                if self.chrome_pressed.take().is_some() || self.tab_drag {
-                    self.tab_drag = false;
-                    if clicked_active_tab
-                        && matches!(self.chrome_geo.hit(self.cursor.0, self.cursor.1), chrome::ChromeHover::Tab(i) if i == self.active)
-                    {
+                let was_dragging = self.tab_click.is_dragging();
+                let released_tab = match self.chrome_geo.hit(self.cursor.0, self.cursor.1) {
+                    chrome::ChromeHover::Tab(i) => Some(i),
+                    _ => None,
+                };
+                let clicked_active_tab = self.tab_click.on_release(released_tab, self.active);
+                if self.chrome_pressed.take().is_some() || was_dragging {
+                    if clicked_active_tab {
                         self.toggle_active_tab_scroll();
                     }
                     self.request_redraw();

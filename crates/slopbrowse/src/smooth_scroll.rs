@@ -26,6 +26,57 @@ pub enum ScrollStep {
     DocumentY(f32),
 }
 
+/// Result of clicking the already-active tab to toggle scroll-to-top / restore.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActiveTabScrollOutcome {
+    /// Started gliding (or jumped) the main document to top; apply this immediate Y offset.
+    ScrolledToTop(f32),
+    /// Started gliding (or jumped) back to the previously saved offset; apply this immediate Y offset.
+    Restored(f32),
+    /// Nothing to scroll (already at top with no saved position, or document cannot scroll).
+    NoOp,
+}
+
+/// Tracks pointer press/drag/release state on the tab strip so only a clean
+/// click-and-release on the already-active tab triggers scroll-to-top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabBarClick {
+    dragging: bool,
+    active_tab_click: bool,
+}
+
+impl TabBarClick {
+    /// Record a left-button press on `pressed_tab` while `active_before` was active.
+    pub fn on_tab_press(&mut self, pressed_tab: usize, active_before: usize) {
+        self.dragging = true;
+        self.active_tab_click = pressed_tab == active_before;
+    }
+
+    /// The pressed tab was dragged into a new slot; releasing must not toggle scroll.
+    pub fn on_tab_reordered(&mut self) {
+        self.active_tab_click = false;
+    }
+
+    /// Clear press/drag state (e.g. tab switch or window focus loss).
+    pub fn cancel(&mut self) {
+        self.dragging = false;
+        self.active_tab_click = false;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Finish the gesture on left-button release. Returns `true` iff the press
+    /// began on the active tab, was not reordered, and was released over the
+    /// same active tab (`released_tab == Some(active_tab)`).
+    pub fn on_release(&mut self, released_tab: Option<usize>, active_tab: usize) -> bool {
+        let clicked = std::mem::take(&mut self.active_tab_click);
+        let was_dragging = std::mem::take(&mut self.dragging);
+        was_dragging && clicked && released_tab == Some(active_tab)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SmoothScroll {
     /// Remaining signed pixel delta to glide through.
@@ -70,9 +121,44 @@ impl SmoothScroll {
         self.remaining.abs() >= 0.5
     }
 
+    /// Current interpolated document Y while an absolute document glide is active.
+    pub fn document_pos(&self) -> Option<f32> {
+        self.doc_pos
+    }
+
     /// True while smoothly gliding the main document upward (e.g. click-active-tab scroll to top).
     pub fn is_scrolling_document_up(&self) -> bool {
         self.doc_pos.is_some() && self.remaining < -0.5
+    }
+
+    /// Classic Opera active-tab click toggle: smoothly glides the main document
+    /// to top (`0.0`) while saving the current position in `prev_scroll_y`, or
+    /// smoothly restores `prev_scroll_y` on a second click (including mid-glide).
+    pub fn toggle_active_tab_scroll(
+        &mut self,
+        scroll_y: f32,
+        max_scroll: f32,
+        prev_scroll_y: &mut Option<f32>,
+        now: Instant,
+    ) -> ActiveTabScrollOutcome {
+        let current = self.document_pos().unwrap_or(scroll_y).max(0.0);
+        let scrolling_up = self.is_scrolling_document_up();
+        if current > 1.0 && !(scrolling_up && prev_scroll_y.is_some()) {
+            if let Some(y) = self.scroll_document_to(current, 0.0, max_scroll, now) {
+                *prev_scroll_y = Some(current);
+                ActiveTabScrollOutcome::ScrolledToTop(y)
+            } else {
+                ActiveTabScrollOutcome::NoOp
+            }
+        } else if let Some(prev) = prev_scroll_y.take() {
+            if let Some(y) = self.scroll_document_to(current, prev, max_scroll, now) {
+                ActiveTabScrollOutcome::Restored(y)
+            } else {
+                ActiveTabScrollOutcome::NoOp
+            }
+        } else {
+            ActiveTabScrollOutcome::NoOp
+        }
     }
 
     /// Queue a relative scroll `delta`. Returns the immediate pixel step to
@@ -299,6 +385,159 @@ mod tests {
         assert_eq!(reduced.scroll_document_to(500.0, 0.0, 1000.0, t0), Some(0.0));
         assert!(!reduced.is_active());
         assert_eq!(reduced.scroll_document_to(0.0, 0.0, 1000.0, t0), None);
+    }
+
+    #[test]
+    fn tab_bar_click_triggers_only_on_clean_active_tab_release() {
+        let mut tc = TabBarClick::default();
+        // Release without prior press is a no-op.
+        assert!(!tc.on_release(Some(0), 0));
+        assert!(!tc.is_dragging());
+
+        // Clean press + release on already-active tab triggers scroll toggle.
+        tc.on_tab_press(1, 1);
+        assert!(tc.is_dragging());
+        assert!(tc.on_release(Some(1), 1));
+        assert!(!tc.is_dragging());
+
+        // Pressing an inactive tab (switching active from 0 -> 1) must NOT scroll the new tab.
+        tc.on_tab_press(1, 0);
+        assert!(tc.is_dragging());
+        assert!(!tc.on_release(Some(1), 1));
+        assert!(!tc.is_dragging());
+
+        // Drag-reordering the active tab cancels the active-tab scroll trigger.
+        tc.on_tab_press(1, 1);
+        tc.on_tab_reordered();
+        assert!(tc.is_dragging());
+        assert!(!tc.on_release(Some(2), 2));
+        assert!(!tc.is_dragging());
+
+        // Releasing outside the tab (e.g. over close button or page) cancels the trigger.
+        tc.on_tab_press(1, 1);
+        assert!(!tc.on_release(None, 1));
+        assert!(!tc.is_dragging());
+
+        // Releasing over a different tab cancels the trigger.
+        tc.on_tab_press(1, 1);
+        assert!(!tc.on_release(Some(0), 1));
+
+        // External cancellation (tab switch / window focus loss) clears press state.
+        tc.on_tab_press(1, 1);
+        tc.cancel();
+        assert!(!tc.is_dragging());
+        assert!(!tc.on_release(Some(1), 1));
+    }
+
+    #[test]
+    fn toggle_active_tab_scroll_to_top_and_restore_full_lifecycle() {
+        let mut sc = SmoothScroll::default();
+        let mut prev = None;
+        let mut t = Instant::now();
+
+        // Already at top with no saved offset -> no-op.
+        assert_eq!(sc.toggle_active_tab_scroll(0.0, 2000.0, &mut prev, t), ActiveTabScrollOutcome::NoOp);
+        assert_eq!(prev, None);
+        assert!(!sc.is_active());
+
+        // Scrolled down -> glides to exact top 0.0 and saves previous position.
+        let ActiveTabScrollOutcome::ScrolledToTop(mut y) = sc.toggle_active_tab_scroll(900.0, 2000.0, &mut prev, t) else {
+            panic!("expected ScrolledToTop");
+        };
+        assert_eq!(prev, Some(900.0));
+        assert!((y - 675.0).abs() < 0.01);
+        for _ in 0..40 {
+            if !sc.is_active() {
+                break;
+            }
+            t += FRAME_INTERVAL;
+            if let Some(ScrollStep::DocumentY(next)) = sc.tick_step(t) {
+                y = next;
+            }
+        }
+        assert!(!sc.is_active());
+        assert!((y - 0.0).abs() < 0.001);
+
+        // Second click at top -> glides smoothly back to saved position and clears prev.
+        let ActiveTabScrollOutcome::Restored(mut ry) = sc.toggle_active_tab_scroll(y, 2000.0, &mut prev, t) else {
+            panic!("expected Restored");
+        };
+        assert_eq!(prev, None);
+        assert!((ry - 225.0).abs() < 0.01);
+        for _ in 0..40 {
+            if !sc.is_active() {
+                break;
+            }
+            t += FRAME_INTERVAL;
+            if let Some(ScrollStep::DocumentY(next)) = sc.tick_step(t) {
+                ry = next;
+            }
+        }
+        assert!(!sc.is_active());
+        assert!((ry - 900.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn toggle_active_tab_scroll_reverses_mid_glide_using_live_position() {
+        let mut sc = SmoothScroll::default();
+        let mut prev = None;
+        let mut t = Instant::now();
+
+        let ActiveTabScrollOutcome::ScrolledToTop(_) = sc.toggle_active_tab_scroll(1000.0, 2000.0, &mut prev, t) else {
+            panic!("expected ScrolledToTop");
+        };
+        assert_eq!(prev, Some(1000.0));
+        // Advance 3 frames mid-glide.
+        let mut mid = sc.document_pos().unwrap();
+        for _ in 0..3 {
+            t += FRAME_INTERVAL;
+            if let Some(ScrollStep::DocumentY(next)) = sc.tick_step(t) {
+                mid = next;
+            }
+        }
+        assert!(sc.is_scrolling_document_up());
+        assert!(mid > 100.0 && mid < 750.0);
+
+        // Second click mid-glide (even with a stale remote scroll_y = 950.0)
+        // must reverse smoothly from live `mid` back to saved 1000.0.
+        let ActiveTabScrollOutcome::Restored(mut y) = sc.toggle_active_tab_scroll(950.0, 2000.0, &mut prev, t) else {
+            panic!("expected Restored on mid-glide second click");
+        };
+        assert_eq!(prev, None);
+        assert!(y > mid && y < 1000.0, "expected kick upward from mid={mid} toward 1000, got {y}");
+        for _ in 0..40 {
+            if !sc.is_active() {
+                break;
+            }
+            t += FRAME_INTERVAL;
+            if let Some(ScrollStep::DocumentY(next)) = sc.tick_step(t) {
+                y = next;
+            }
+        }
+        assert!(!sc.is_active());
+        assert!((y - 1000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn toggle_active_tab_scroll_noop_when_shrunk_page_cannot_restore_and_cancel_stops_glide() {
+        let mut sc = SmoothScroll::new(false);
+        let mut prev = None;
+        let t = Instant::now();
+        assert_eq!(sc.toggle_active_tab_scroll(500.0, 1000.0, &mut prev, t), ActiveTabScrollOutcome::ScrolledToTop(0.0));
+        assert_eq!(prev, Some(500.0));
+
+        // Page shrunk so max_scroll == 0.0: second click clears stale prev and returns NoOp.
+        assert_eq!(sc.toggle_active_tab_scroll(0.0, 0.0, &mut prev, t), ActiveTabScrollOutcome::NoOp);
+        assert_eq!(prev, None);
+
+        // Cancelling a glide (e.g. tab switch or manual scroll) stops all pending DocumentY ticks.
+        let mut smooth = SmoothScroll::default();
+        assert!(matches!(smooth.toggle_active_tab_scroll(600.0, 1200.0, &mut prev, t), ActiveTabScrollOutcome::ScrolledToTop(_)));
+        assert!(smooth.is_active());
+        smooth.cancel();
+        assert!(!smooth.is_active());
+        assert_eq!(smooth.document_pos(), None);
+        assert_eq!(smooth.tick_step(t + FRAME_INTERVAL), None);
     }
 }
 
