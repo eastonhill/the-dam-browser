@@ -5113,16 +5113,48 @@ impl Canvas2D {
             let (hx, hy) = (rw * 0.5, rh * 0.5);
             let (cx, cy) = (rx + hx, ry + hy);
             let rgba = &mut self.image.rgba;
-            for py in y0..y1 {
-                let pf_y = py as f32;
-                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
-                if !(cy_cov > 0.0) {
-                    continue;
+            let full_x0 = (ax0.max(rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+            let full_x1 = (ax1.min(rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
+            let corner_x0 = (ax0.max(rx + rr[0].max(rr[3]) + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+            let corner_x1 = (ax1.min(rx + rw - rr[1].max(rr[2]) - 1.0).floor().max(0.0) as usize).clamp(corner_x0, x1);
+            let mid_y_top = ry + rr[0].max(rr[1]) + 1.0;
+            let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
+            let inner_y_top = ry + 1.0;
+            let inner_y_bot = ry + rh - 1.0;
+            #[inline(always)]
+            fn blend_grad_px(rgba: &mut [u8], di: usize, s: [u8; 4], sa: u32) {
+                if sa >= 255 {
+                    rgba[di] = s[0];
+                    rgba[di + 1] = s[1];
+                    rgba[di + 2] = s[2];
+                    rgba[di + 3] = 255;
+                } else if sa > 0 {
+                    let da = rgba[di + 3] as u32;
+                    if da == 0 {
+                        rgba[di] = s[0];
+                        rgba[di + 1] = s[1];
+                        rgba[di + 2] = s[2];
+                        rgba[di + 3] = sa as u8;
+                    } else if da == 255 {
+                        let inv_sa = 255 - sa;
+                        rgba[di] = ((s[0] as u32 * sa + rgba[di] as u32 * inv_sa + 127) / 255) as u8;
+                        rgba[di + 1] = ((s[1] as u32 * sa + rgba[di + 1] as u32 * inv_sa + 127) / 255) as u8;
+                        rgba[di + 2] = ((s[2] as u32 * sa + rgba[di + 2] as u32 * inv_sa + 127) / 255) as u8;
+                    } else {
+                        let inv_sa = 255 - sa;
+                        let da_inv = (da * inv_sa + 127) / 255;
+                        let out_a = sa + da_inv;
+                        let half = out_a >> 1;
+                        rgba[di] = ((s[0] as u32 * sa + rgba[di] as u32 * da_inv + half) / out_a) as u8;
+                        rgba[di + 1] = ((s[1] as u32 * sa + rgba[di + 1] as u32 * da_inv + half) / out_a) as u8;
+                        rgba[di + 2] = ((s[2] as u32 * sa + rgba[di + 2] as u32 * da_inv + half) / out_a) as u8;
+                        rgba[di + 3] = out_a.min(255) as u8;
+                    }
                 }
-                let y = pf_y + 0.5 - cy;
-                let row = py * w * 4;
-                let mut t = t_origin + (x0 as f32 + 0.5) * dt_dx + (pf_y + 0.5) * dt_dy;
-                for px in x0..x1 {
+            }
+            let blend_lin_sdf = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y: f32, cy_cov: f32, t_start: f32| {
+                let mut t = t_start;
+                for px in rx0..rx1 {
                     let pf_x = px as f32;
                     let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
                     if cx_cov > 0.0 {
@@ -5136,44 +5168,61 @@ impl Canvas2D {
                         };
                         let qx = x.abs() - hx + rad;
                         let qy = y.abs() - hy + rad;
-                        let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                        let out_d = if qx > 0.0 && qy > 0.0 {
+                            (qx * qx + qy * qy).sqrt()
+                        } else {
+                            qx.max(0.0).max(qy.max(0.0))
+                        };
+                        let dist = out_d + qx.max(qy).min(0.0) - rad;
                         let clip_cov = (0.5 - dist).clamp(0.0, 1.0);
                         let cov = cx_cov * cy_cov * clip_cov;
                         if cov > 0.0 {
                             let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
                             let s = lut[idx];
                             let sa = if cov >= 1.0 - 1e-6 { s[3] as u32 } else { ((s[3] as f32 * cov) + 0.5) as u32 };
-                            let di = row + px * 4;
-                            if sa == 255 {
-                                rgba[di] = s[0];
-                                rgba[di + 1] = s[1];
-                                rgba[di + 2] = s[2];
-                                rgba[di + 3] = 255;
-                            } else if sa > 0 {
-                                let da = rgba[di + 3] as u32;
-                                if da == 0 {
-                                    rgba[di] = s[0];
-                                    rgba[di + 1] = s[1];
-                                    rgba[di + 2] = s[2];
-                                    rgba[di + 3] = sa as u8;
-                                } else {
-                                    let inv_sa = 255 - sa;
-                                    let out_a = sa * 255 + da * inv_sa;
-                                    let out_a_u8 = ((out_a + 127) / 255) as u8;
-                                    if out_a_u8 == 0 {
-                                        rgba[di..di + 4].fill(0);
-                                    } else {
-                                        let half = out_a / 2;
-                                        rgba[di] = ((s[0] as u32 * sa * 255 + rgba[di] as u32 * da * inv_sa + half) / out_a) as u8;
-                                        rgba[di + 1] = ((s[1] as u32 * sa * 255 + rgba[di + 1] as u32 * da * inv_sa + half) / out_a) as u8;
-                                        rgba[di + 2] = ((s[2] as u32 * sa * 255 + rgba[di + 2] as u32 * da * inv_sa + half) / out_a) as u8;
-                                        rgba[di + 3] = out_a_u8;
-                                    }
-                                }
-                            }
+                            blend_grad_px(rgba, row + px * 4, s, sa);
                         }
                     }
                     t += dt_dx;
+                }
+            };
+            let blend_lin_flat = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, t_start: f32| {
+                let mut t = t_start;
+                for px in rx0..rx1 {
+                    let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                    let s = lut[idx];
+                    blend_grad_px(rgba, row + px * 4, s, s[3] as u32);
+                    t += dt_dx;
+                }
+            };
+            for py in y0..y1 {
+                let pf_y = py as f32;
+                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let y = pf_y + 0.5 - cy;
+                let row = py * w * 4;
+                let t_row = t_origin + (pf_y + 0.5) * dt_dy;
+                let full_y = cy_cov >= 1.0 - 1e-6;
+                if full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                    if full_x0 > x0 {
+                        blend_lin_sdf(rgba, row, x0, full_x0, y, cy_cov, t_row + (x0 as f32 + 0.5) * dt_dx);
+                    }
+                    blend_lin_flat(rgba, row, full_x0, full_x1, t_row + (full_x0 as f32 + 0.5) * dt_dx);
+                    if x1 > full_x1 {
+                        blend_lin_sdf(rgba, row, full_x1, x1, y, cy_cov, t_row + (full_x1 as f32 + 0.5) * dt_dx);
+                    }
+                } else if full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                    if corner_x0 > x0 {
+                        blend_lin_sdf(rgba, row, x0, corner_x0, y, cy_cov, t_row + (x0 as f32 + 0.5) * dt_dx);
+                    }
+                    blend_lin_flat(rgba, row, corner_x0, corner_x1, t_row + (corner_x0 as f32 + 0.5) * dt_dx);
+                    if x1 > corner_x1 {
+                        blend_lin_sdf(rgba, row, corner_x1, x1, y, cy_cov, t_row + (corner_x1 as f32 + 0.5) * dt_dx);
+                    }
+                } else {
+                    blend_lin_sdf(rgba, row, x0, x1, y, cy_cov, t_row + (x0 as f32 + 0.5) * dt_dx);
                 }
             }
             self.mark_dirty();
