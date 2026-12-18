@@ -3635,7 +3635,9 @@ impl<'b> Engine<'_, 'b> {
                 self.parent_preserve_3d = false;
                 self.flatten_abs_in_3d = false;
             }
+            let saved_stickies = std::mem::take(&mut self.stickies);
             boxes.extend(self.layout_abs(&p, cb, fixed, cb_rtl));
+            self.stickies = saved_stickies;
             self.parent_perspective = saved_persp;
             self.parent_preserve_3d = saved_p3d;
             self.flatten_abs_in_3d = saved_flat;
