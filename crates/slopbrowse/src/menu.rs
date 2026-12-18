@@ -173,7 +173,7 @@ impl Command {
             Command::ToggleReaderMode | Command::ToggleAutoReader | Command::ToggleSplitView | Command::SplitWithTab(_) | Command::TogglePip => Some(Icon::Globe),
             Command::StartLinkHints => Some(Icon::Search),
             Command::SwitchTab(_, _) | Command::NewTab | Command::ReopenTab | Command::NewContainerTab(_) | Command::CycleTabContainer => Some(Icon::Tab),
-            Command::Bookmark(true) => Some(Icon::StarFilled),
+            Command::Bookmark(true) | Command::Page("about:bookmarks") => Some(Icon::StarFilled),
             Command::Bookmark(false) => Some(Icon::StarOutline),
             Command::ZoomIn => Some(Icon::ZoomIn),
             Command::ZoomOut => Some(Icon::ZoomOut),
@@ -273,6 +273,7 @@ impl Command {
             Command::Timings => "Laddtider\tF9".into(),
             Command::ReportBug => "Rapportera bugg\tCtrl+Skift+B".into(),
             Command::FillPassword => "Fyll i sparat lösenord\tCtrl+Skift+L".into(),
+            Command::Page("about:bookmarks") => "Bokmärken\tCtrl+Skift+O".into(),
             Command::Page("about:history") => "Historik\tCtrl+H".into(),
             Command::Page("about:downloads") => "Hämtningar\tCtrl+J".into(),
             Command::OpenUpdate(tag, _) => format!("Ny version: {tag}"),
@@ -405,6 +406,7 @@ pub fn app_commands(bookmarked: Option<bool>, zoom_pct: u32, theme: ThemeMode, d
         Command::ReopenTab,
         Command::OpenPalette,
         Command::Separator,
+        Command::Page("about:bookmarks"),
         Command::Page("about:history"),
         Command::Page("about:downloads"),
         Command::Page("about:passwords"),
@@ -575,9 +577,10 @@ mod tests {
         assert!(m.origin.0 + WIDTH <= 1000.0);
         assert!(m.origin.1 + Menu::total_height(&m.commands) <= 800.0);
         let app = app_commands(Some(true), 100, ThemeMode::Light, Density::Normal, None);
-        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Bookmark(true)));
+        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)));
         assert!(!app_commands(None, 100, ThemeMode::Light, Density::Normal, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");
+        assert_eq!(Command::Page("about:bookmarks").label(), "Bokmärken\tCtrl+Skift+O");
         let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, has_duplicates: true, same_domain: Some(("sv.wikipedia.org".into(), 2)) });
         assert!(mid.contains(&Command::CloseTabsLeft(1)) && mid.contains(&Command::CloseTabsRight(1)));
         assert!(mid.contains(&Command::CloseDuplicateTabs));

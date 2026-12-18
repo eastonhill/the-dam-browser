@@ -481,6 +481,84 @@ pub fn pick_files_dialog(multiple: bool) -> Vec<SelectedFile> {
     out
 }
 
+/// Open the operating system's native file chooser filtered for HTML bookmark
+/// files (`bookmarks.html`). Returns `Ok(Some(path))` when a file was chosen,
+/// `Ok(None)` when the user cancelled, or `Err(reason)` if no native dialog
+/// helper is available.
+pub fn pick_html_file_dialog() -> Result<Option<std::path::PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args([
+            "--file-selection",
+            "--title=Importera bokmärken (bookmarks.html)",
+            "--file-filter=Bokmärken (*.html *.htm) | *.html *.htm *.HTML *.HTM",
+            "--file-filter=Alla filer | *",
+        ]);
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+                }
+                return Ok(None);
+            }
+            Err(_) => {
+                let mut kd = std::process::Command::new("kdialog");
+                kd.args(["--getopenfilename", ".", "*.html *.htm|HTML-bokmärken"]);
+                match kd.output() {
+                    Ok(out) => {
+                        if out.status.success() {
+                            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        return Err("Kunde inte öppna filväljaren (kräver zenity eller kdialog på Linux).".into());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Importera bokmärken (bookmarks.html)'; \
+            $d.Filter = 'HTML-bokmärken (*.html;*.htm)|*.html;*.htm|Alla filer (*.*)|*.*'; \
+            if ($d.ShowDialog() -eq 'OK') { $d.FileName }";
+        match std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+                }
+                Ok(None)
+            }
+            Err(e) => Err(format!("Kunde inte öppna filväljaren: {e}")),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"POSIX path of (choose file of type {"public.html"} with prompt "Importera bokmärken (bookmarks.html)")"#;
+        match std::process::Command::new("osascript").args(["-e", script]).output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+                }
+                Ok(None)
+            }
+            Err(e) => Err(format!("Kunde inte öppna filväljaren: {e}")),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("Filväljaren stöds inte på denna plattform.".into())
+    }
+}
+
 /// What a click on a control asks for.
 #[derive(Debug, PartialEq)]
 pub enum Action {

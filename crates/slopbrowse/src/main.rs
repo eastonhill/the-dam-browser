@@ -749,6 +749,7 @@ fn download_bar_contents(d: &downloads::Download) -> (String, bool, Vec<view::Ba
     }
 }
 
+const BOOKMARKS: &str = pages::BOOKMARKS;
 const PASSWORDS: &str = pages::PASSWORDS;
 const SETTINGS: &str = pages::SETTINGS;
 
@@ -886,6 +887,8 @@ enum UserEvent {
     A11yAction { node_id: u64, action: a11y::A11yAction },
     /// Background release check found a newer version on GitHub Releases.
     UpdateAvailable(update::ReleaseInfo),
+    /// Native file chooser returned a `bookmarks.html` path to import.
+    BookmarksImportFile(Result<Option<PathBuf>, String>),
 }
 
 /// Reports how far a load has come: a stage's name and a fraction.
@@ -1638,6 +1641,7 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     // The browser's own pages, made from the profile as the window makes them.
     let builtin = match target.as_str() {
         NEW_TAB => Some(pages::new_tab_page(&profile::History::load(), &profile::Bookmarks::load(), &theme, &build_info(), fake_update.as_ref())),
+        BOOKMARKS => Some(pages::bookmarks_page(&profile::Bookmarks::load(), "", None, &theme)),
         "about:history" => Some(pages::history_page(&profile::History::load(), "", &theme)),
         DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), &theme)),
         PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), "", None, None, &theme)),
@@ -5381,6 +5385,9 @@ struct App {
     spinner_origin: Instant,
     /// Filter query for `about:history`.
     history_query: String,
+    /// Filter query and one-shot notice for `about:bookmarks`.
+    bookmarks_query: String,
+    bookmarks_notice: Option<String>,
     /// Saved scroll offset before clicking the active tab to jump to top (swapped with `Tab`).
     prev_scroll_y: Option<f32>,
     /// DOM nodes removed via Element Zapper on the current navigation (swapped with `Tab`).
@@ -5799,6 +5806,8 @@ impl App {
             passwords_notice: None,
             spinner_origin: Instant::now(),
             history_query: String::new(),
+            bookmarks_query: String::new(),
+            bookmarks_notice: None,
             prev_scroll_y: None,
             zapped_nodes: Vec::new(),
             reader_origin: None,
@@ -6402,6 +6411,72 @@ impl App {
             .unwrap_or_default();
         let added = self.bookmarks.toggle(&url, &title);
         self.show_toast(if added { "Bokmärke sparat" } else { "Bokmärke borttaget" });
+    }
+
+    /// Export all bookmarks as a Netscape HTML file (`bookmarks.html`) in the downloads folder.
+    fn export_bookmarks_html(&mut self) {
+        let html = self.bookmarks.export_netscape_html();
+        let bytes = html.as_bytes();
+        let dir = self.settings.downloads();
+        let name = "bookmarks.html".to_string();
+        let url = Url::parse(BOOKMARKS).unwrap();
+        let result = downloads::save_with_source(&dir, &name, bytes, Some(BOOKMARKS), None)
+            .map(|p| (p, bytes.len() as u64))
+            .map_err(|e| e.to_string());
+        match result {
+            Ok((saved_path, size)) => {
+                let count = self.bookmarks.all().len();
+                let saved_name = saved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("bookmarks.html")
+                    .to_string();
+                self.bookmarks_notice = Some(format!(
+                    "Exporterade {count} bokmärken till {}.",
+                    saved_path.display()
+                ));
+                self.downloaded(0, 0, url, saved_name.clone(), Ok((saved_path, size)));
+                self.show_toast(format!("Bokmärken exporterade: {saved_name}"));
+            }
+            Err(e) => {
+                self.bookmarks_notice = Some(format!("Kunde inte exportera bokmärken: {e}"));
+                self.show_toast("Export misslyckades");
+            }
+        }
+    }
+
+    /// Finish importing bookmarks from the file chosen in the native dialog.
+    fn handle_bookmarks_import_file(&mut self, picked: Result<Option<PathBuf>, String>) {
+        match picked {
+            Ok(Some(path)) => match self.bookmarks.import_netscape_file(&path) {
+                Ok(summary) => {
+                    let msg = match (summary.added, summary.skipped) {
+                        (a, 0) if a > 0 => format!("Importerade {a} bokmärken."),
+                        (a, s) if a > 0 => format!("Importerade {a} bokmärken ({s} fanns redan)."),
+                        (0, s) if s > 0 => format!("Inga nya bokmärken — alla {s} fanns redan."),
+                        _ => "Hittade inga webbokmärken (http/https) i filen.".into(),
+                    };
+                    self.bookmarks_notice = Some(msg.clone());
+                    self.show_toast(msg);
+                }
+                Err(e) => {
+                    self.bookmarks_notice = Some(format!("Kunde inte läsa filen: {e}"));
+                    self.show_toast("Import misslyckades");
+                }
+            },
+            Ok(None) => return,
+            Err(msg) => {
+                self.bookmarks_notice = Some(msg);
+            }
+        }
+        if let Some(cur) = self.current.clone().filter(|u| matches!(u.to_string().as_str(), BOOKMARKS | NEW_TAB)) {
+            let y = self.scroll_y;
+            if let Some(page) = self.internal_page(&cur) {
+                self.show(page);
+                self.scroll_y = y;
+            }
+        }
+        self.request_redraw();
     }
 
     /// Ctrl+P: export the current page as an A4 PDF in the downloads folder.
@@ -7278,6 +7353,7 @@ impl App {
             menu::Command::Console,
             menu::Command::Timings,
             menu::Command::ReportBug,
+            menu::Command::Page("about:bookmarks"),
             menu::Command::Page("about:history"),
             menu::Command::Page("about:downloads"),
             menu::Command::Page("about:passwords"),
@@ -8236,6 +8312,12 @@ impl App {
         let theme = self.theme();
         match url.to_string().as_str() {
             NEW_TAB => Some(pages::new_tab_page(&self.visits, &self.bookmarks, &theme, &build_info(), self.available_update.as_ref())),
+            BOOKMARKS => Some(pages::bookmarks_page(
+                &self.bookmarks,
+                &self.bookmarks_query,
+                self.bookmarks_notice.as_deref(),
+                &theme,
+            )),
             "about:history" => Some(pages::history_page(&self.visits, &self.history_query, &theme)),
             DOWNLOADS => Some(pages::downloads_page(&self.downloads, &theme)),
             PASSWORDS => Some(pages::passwords_page(
@@ -8276,11 +8358,48 @@ impl App {
         });
     }
 
-    /// A button or form on about:history, about:downloads or about:settings.
+    /// A button or form on about:bookmarks, about:history, about:downloads, about:passwords or about:settings.
     fn internal_action(&mut self, page: &str, query: &str) {
         let fields = settings::form_pairs(query);
         let field = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         match page {
+            "bookmarks" => {
+                self.bookmarks_notice = None;
+                if let Some(q) = field("q") {
+                    self.bookmarks_query = q.to_string();
+                } else if let Some(remove) = field("remove") {
+                    if self.bookmarks.remove(remove) {
+                        self.bookmarks_notice = Some("Bokmärket togs bort.".into());
+                        self.show_toast("Bokmärke borttaget");
+                    }
+                } else if let Some(raw_url) = field("add_url") {
+                    let trimmed = raw_url.trim();
+                    let title = field("add_title").unwrap_or("").trim();
+                    match parse_user_url(trimmed) {
+                        Ok(u) if matches!(u.scheme(), "http" | "https") => {
+                            let url_str = u.to_string();
+                            if self.bookmarks.add(&url_str, title) {
+                                self.bookmarks_notice = Some(format!("Lade till bokmärke: {url_str}"));
+                                self.show_toast("Bokmärke sparat");
+                            } else {
+                                self.bookmarks_notice = Some("Adressen finns redan bland dina bokmärken.".into());
+                            }
+                        }
+                        _ => {
+                            self.bookmarks_notice = Some("Ange en giltig webbadress (https://… eller http://…).".into());
+                        }
+                    }
+                } else if field("import").is_some() {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new().name("bookmarks-import".into()).spawn(move || {
+                        let picked = forms::pick_html_file_dialog();
+                        let _ = proxy.send_event(UserEvent::BookmarksImportFile(picked));
+                    });
+                    self.show_toast("Välj bookmarks.html …");
+                } else if field("export").is_some() {
+                    self.export_bookmarks_html();
+                }
+            }
             "history" => {
                 if let Some(q) = field("q") {
                     self.history_query = q.to_string();
@@ -11291,6 +11410,7 @@ impl App {
             Key::Named(NamedKey::BrowserBack) => return self.go_back(),
             Key::Named(NamedKey::ArrowRight) if alt => return self.go_forward(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => return self.open_tab(None, true),
+            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("o") => return self.open_tab(Url::parse(BOOKMARKS).ok(), true),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => return self.toggle_bookmark(),
             Key::Character(c) if ctrl && !shift && !alt && c.eq_ignore_ascii_case("p") => return self.save_page_as_pdf(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => return self.open_tab(Url::parse("about:history").ok(), true),
@@ -12368,6 +12488,10 @@ impl App {
                 self.request_redraw();
                 return;
             }
+            UserEvent::BookmarksImportFile(picked) => {
+                self.handle_bookmarks_import_file(picked);
+                return;
+            }
             UserEvent::Favicon { navigation, host, image } => {
                 self.favicon_cache.insert(host, image.clone());
                 if navigation == self.navigation {
@@ -13068,6 +13192,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.request_redraw();
+                return;
+            }
+            UserEvent::BookmarksImportFile(_) => {
+                if let UserEvent::BookmarksImportFile(picked) = event {
+                    self.handle_bookmarks_import_file(picked);
+                }
                 return;
             }
         };
@@ -14061,6 +14191,23 @@ mod tests {
         assert!(masked_links.contains(&"about:passwords?remove=0"), "{masked_links:?}");
         let revealed = pages::passwords_page(&store, "", Some(0), None, &theme);
         assert!(bugreport::dom_markup(&revealed.dom).contains("TopSecret#99"));
+
+        // The bookmarks page exposes one-click Netscape HTML import/export links,
+        // per-item delete links, query filtering, and one-shot notice banners.
+        let mut bm = profile::Bookmarks::default();
+        bm.add("https://rust-lang.org/", "Rust Language");
+        bm.add("https://docs.rs/", "Docs.rs");
+        let bm_page = pages::bookmarks_page(&bm, "", Some("Importerade 2 bokmärken."), &theme);
+        let bm_html = bugreport::dom_markup(&bm_page.dom);
+        assert!(bm_html.contains("Rust Language") && bm_html.contains("Docs.rs"));
+        assert!(bm_html.contains("Importerade 2 bokmärken."));
+        let bm_links: Vec<&str> = bm_page.dom.descendants(slop_html::Document::ROOT).filter_map(|n| bm_page.dom.attribute(n, "href")).collect();
+        assert!(bm_links.contains(&"about:bookmarks?import=1"), "{bm_links:?}");
+        assert!(bm_links.contains(&"about:bookmarks?export=1"), "{bm_links:?}");
+        assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?remove=")), "{bm_links:?}");
+        let bm_filtered = pages::bookmarks_page(&bm, "rust", None, &theme);
+        let bm_filtered_html = bugreport::dom_markup(&bm_filtered.dom);
+        assert!(bm_filtered_html.contains("Rust Language") && !bm_filtered_html.contains("Docs.rs"));
     }
 
     #[test]

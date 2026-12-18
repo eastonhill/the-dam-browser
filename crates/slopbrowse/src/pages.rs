@@ -6,6 +6,7 @@ use crate::{adblock, downloads, escape, passwords, profile, settings, Page};
 use slop_url::Url;
 
 pub const NEW_TAB: &str = "about:newtab";
+pub const BOOKMARKS: &str = "about:bookmarks";
 pub const HISTORY: &str = "about:history";
 pub const DOWNLOADS: &str = "about:downloads";
 pub const PASSWORDS: &str = "about:passwords";
@@ -129,6 +130,7 @@ pub fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks, t
     };
     html.push_str(&format!(
         "<div class=footer><span>{}{update_html}</span><div class=navlinks>\
+         <a href=\"{BOOKMARKS}\">Bokmärken</a>\
          <a href=\"{HISTORY}\">Historik</a>\
          <a href=\"{DOWNLOADS}\">Hämtningar</a>\
          <a href=\"{PASSWORDS}\">Lösenord</a>\
@@ -137,6 +139,119 @@ pub fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks, t
         escape(build)
     ));
     Page::from_html(Url::parse(NEW_TAB).unwrap(), &html)
+}
+
+/// The bookmarks manager (`about:bookmarks`, Ctrl+Shift+O): search, add/remove,
+/// and one-click Netscape HTML (`bookmarks.html`) import & export compatible
+/// with Chrome, Firefox, and Brave.
+pub fn bookmarks_page(
+    bookmarks: &profile::Bookmarks,
+    query: &str,
+    notice: Option<&str>,
+    theme: &Theme,
+) -> Page {
+    let css = theme.page_css();
+    let extra = "<style>\
+        .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}\
+        .searchform{display:flex;gap:8px;flex:1;max-width:380px}\
+        .io-acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px}\
+        .brow{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:6px;box-shadow:var(--shadow)}\
+        .brow .badge{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0}\
+        .brow .info{min-width:0;flex:1}\
+        .brow .title{display:block;font-size:14px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+        .brow .url{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+        .brow .del{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}\
+        .addgrid{display:grid;grid-template-columns:1.4fr 1fr auto;gap:8px;align-items:end}\
+        kbd{background:var(--card);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:12px;font-family:monospace;color:var(--text)}\
+        </style>";
+    let q_trimmed = query.trim();
+    let q_lower = q_trimmed.to_lowercase();
+    let total = bookmarks.all().len();
+    let mut html = format!(
+        "<!doctype html><title>Bokmärken</title>{css}{extra}<div class=wrap>\
+         <div class=top>\
+           <div><h1>Bokmärken</h1><p>{total} sparade sidor. Tryck <kbd>Ctrl+D</kbd> för att bokmärka aktuell sida.</p></div>\
+           <form class=searchform action=\"{BOOKMARKS}\">\
+             <input type=text name=q value=\"{qv}\" placeholder=\"Sök bokmärken …\">\
+             <button>Sök</button>\
+           </form>\
+         </div>",
+        qv = attr(q_trimmed),
+    );
+    if let Some(msg) = notice {
+        html.push_str(&format!("<div class=banner>✓ {}</div>", escape(msg)));
+    }
+
+    // One-click Netscape HTML import & export card
+    html.push_str(&format!(
+        "<h2>Importera &amp; exportera (Chrome / Firefox / Brave)</h2>\
+         <div class=card>\
+           <div class=io-acts>\
+             <a class=btn href=\"{BOOKMARKS}?import=1\">Importera bookmarks.html</a>\
+             <a class=btn-sec href=\"{BOOKMARKS}?export=1\">Exportera bookmarks.html</a>\
+           </div>\
+           <p>Standardformatet Netscape HTML (<code>bookmarks.html</code>) fungerar direkt med Chrome, Firefox, Brave, Edge och Safari. Export sparas i din hämtningsmapp.</p>\
+         </div>"
+    ));
+
+    // Filtered bookmark list
+    let filtered: Vec<&(String, String)> = bookmarks
+        .all()
+        .iter()
+        .filter(|(u, t)| {
+            q_lower.is_empty()
+                || q_lower
+                    .split_whitespace()
+                    .all(|w| u.to_lowercase().contains(w) || t.to_lowercase().contains(w))
+        })
+        .collect();
+    html.push_str(&format!("<h2>Sparade bokmärken ({})</h2>", filtered.len()));
+    if filtered.is_empty() {
+        let msg = if bookmarks.all().is_empty() {
+            "Inga bokmärken ännu. Tryck Ctrl+D på en webbsida eller importera en bookmarks.html-fil ovan."
+        } else {
+            "Inga bokmärken matchade sökningen."
+        };
+        html.push_str(&format!("<div class=card><p>{msg}</p></div>"));
+    } else {
+        for (url, title) in &filtered {
+            let host = host_of(url);
+            let shown_title = if title.trim().is_empty() { profile::typed_form(url) } else { title.trim() };
+            let (bg, fg) = monogram_colors(host, theme.is_dark);
+            let letter = escape(&initial_of(host, shown_title));
+            let encoded_url = percent_encode_param(url);
+            html.push_str(&format!(
+                "<div class=brow>\
+                   <div class=badge style=\"background:{bg};color:{fg}\">{letter}</div>\
+                   <div class=info>\
+                     <a class=title href=\"{href}\">{title}</a>\
+                     <div class=url>{shown}</div>\
+                   </div>\
+                   <a class=del href=\"{BOOKMARKS}?remove={encoded_url}\" title=\"Ta bort\">✕</a>\
+                 </div>",
+                href = attr(url),
+                title = escape(shown_title),
+                shown = escape(profile::typed_form(url)),
+            ));
+        }
+    }
+
+    // Manual add bookmark card
+    html.push_str(&format!(
+        "<h2>Lägg till bokmärke</h2>\
+         <div class=card>\
+           <form method=post action=\"{BOOKMARKS}\">\
+             <div class=addgrid>\
+               <div><div class=muted>Adress (t.ex. https://example.com)</div><input type=text name=add_url placeholder=\"https://example.com\"></div>\
+               <div><div class=muted>Titel (valfritt)</div><input type=text name=add_title placeholder=\"Min sajt\"></div>\
+               <div><button>Lägg till</button></div>\
+             </div>\
+           </form>\
+         </div>"
+    ));
+
+    html.push_str("</div>");
+    Page::from_html(Url::parse(BOOKMARKS).unwrap(), &html)
 }
 
 /// The history page (`about:history`, Ctrl+H): searchable, grouped by day, with per-item delete.
