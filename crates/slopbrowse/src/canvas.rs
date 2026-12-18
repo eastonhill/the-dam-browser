@@ -4423,6 +4423,110 @@ impl Canvas2D {
                             }
                         }
                     }
+                    Composite::Xor => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    rgba[idx] = 0;
+                                    rgba[idx + 1] = 0;
+                                    rgba[idx + 2] = 0;
+                                    rgba[idx + 3] = 0;
+                                } else if opaque && rgba[idx + 3] == 0 {
+                                    rgba[idx] = sr8;
+                                    rgba[idx + 1] = sg8;
+                                    rgba[idx + 2] = sb8;
+                                    rgba[idx + 3] = 255;
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Xor);
+                                }
+                            }
+                        }
+                    }
+                    Composite::Darken => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    rgba[idx] = rgba[idx].min(sr8);
+                                    rgba[idx + 1] = rgba[idx + 1].min(sg8);
+                                    rgba[idx + 2] = rgba[idx + 2].min(sb8);
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Darken);
+                                }
+                            }
+                        }
+                    }
+                    Composite::Lighten => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    rgba[idx] = rgba[idx].max(sr8);
+                                    rgba[idx + 1] = rgba[idx + 1].max(sg8);
+                                    rgba[idx + 2] = rgba[idx + 2].max(sb8);
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Lighten);
+                                }
+                            }
+                        }
+                    }
+                    Composite::Difference => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    rgba[idx] = rgba[idx].abs_diff(sr8);
+                                    rgba[idx + 1] = rgba[idx + 1].abs_diff(sg8);
+                                    rgba[idx + 2] = rgba[idx + 2].abs_diff(sb8);
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Difference);
+                                }
+                            }
+                        }
+                    }
+                    Composite::DestinationOver => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let sa8 = (sa * 255.0 + 0.5) as u8;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if rgba[idx + 3] == 255 {
+                                    continue;
+                                } else if rgba[idx + 3] == 0 {
+                                    rgba[idx] = sr8;
+                                    rgba[idx + 1] = sg8;
+                                    rgba[idx + 2] = sb8;
+                                    rgba[idx + 3] = sa8;
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::DestinationOver);
+                                }
+                            }
+                        }
+                    }
                     op => {
                         for py in iy0..iy1 {
                             let row = py * w * 4;
