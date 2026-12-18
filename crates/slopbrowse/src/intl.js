@@ -2564,6 +2564,62 @@
     return out;
   }
   function words(s) {
+    const len = s.length;
+    if (len === 0) return [];
+    let ascii = true;
+    for (let k = 0; k < len; k++) {
+      if (s.charCodeAt(k) >= 128) { ascii = false; break; }
+    }
+    if (ascii) {
+      const out = [];
+      let i = 0;
+      while (i < len) {
+        const c = s.charCodeAt(i);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) {
+          const start = i++;
+          while (i < len) {
+            const nc = s.charCodeAt(i);
+            if ((nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (nc >= 48 && nc <= 57) || nc === 95) {
+              i++;
+            } else if (i + 1 < len) {
+              const prev = s.charCodeAt(i - 1);
+              const nxt = s.charCodeAt(i + 1);
+              if ((nc === 39 || nc === 46 || nc === 58)
+                  && ((prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122))
+                  && ((nxt >= 65 && nxt <= 90) || (nxt >= 97 && nxt <= 122))) {
+                i += 2;
+              } else if ((nc === 46 || nc === 44 || nc === 59 || nc === 39)
+                  && (prev >= 48 && prev <= 57)
+                  && (nxt >= 48 && nxt <= 57)) {
+                i += 2;
+              } else {
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+          out.push([s.slice(start, i), start, true]);
+        } else if (c === 32 || c === 9 || c === 13 || c === 10 || c === 11 || c === 12) {
+          const start = i++;
+          if (c === 13 && i < len && s.charCodeAt(i) === 10) i++;
+          while (i < len) {
+            const nc = s.charCodeAt(i);
+            if (nc === 32 || nc === 9 || nc === 13 || nc === 11 || nc === 12) {
+              i++;
+              if (nc === 13 && i < len && s.charCodeAt(i) === 10) i++;
+            } else {
+              break;
+            }
+          }
+          out.push([s.slice(start, i), start, false]);
+        } else {
+          out.push([s[i], i, false]);
+          i++;
+        }
+      }
+      return out;
+    }
     const out = [];
     const gs = graphemes(s);
     let i = 0;

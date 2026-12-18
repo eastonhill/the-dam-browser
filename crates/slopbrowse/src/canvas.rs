@@ -4938,6 +4938,48 @@ impl Canvas2D {
                                     }
                                 }
                             }
+                            Composite::Hue | Composite::Saturation | Composite::Color | Composite::Luminosity if opaque => {
+                                let cs3 = [src[0], src[1], src[2]];
+                                let s_lum = blend_lum(cs3);
+                                let s_sat = blend_sat(cs3);
+                                let mut has_cache = false;
+                                let mut last_in = [0u8; 3];
+                                let mut last_out = [0u8; 3];
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        let cur = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+                                        if has_cache && cur == last_in {
+                                            rgba[idx..idx + 3].copy_from_slice(&last_out);
+                                        } else {
+                                            let dc = [cur[0] as f32 / 255.0, cur[1] as f32 / 255.0, cur[2] as f32 / 255.0];
+                                            let b = match op {
+                                                Composite::Hue => blend_set_lum(blend_set_sat(cs3, blend_sat(dc)), blend_lum(dc)),
+                                                Composite::Saturation => blend_set_lum(blend_set_sat(dc, s_sat), blend_lum(dc)),
+                                                Composite::Color => blend_set_lum(cs3, blend_lum(dc)),
+                                                _ => blend_set_lum(dc, s_lum),
+                                            };
+                                            let out = [
+                                                (b[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                                (b[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                                (b[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                            ];
+                                            rgba[idx..idx + 3].copy_from_slice(&out);
+                                            last_in = cur;
+                                            last_out = out;
+                                            has_cache = true;
+                                        }
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
                             Composite::ColorDodge | Composite::ColorBurn | Composite::SoftLight if blend_lut.is_some() => {
                                 let [lut_r, lut_g, lut_b] = blend_lut.as_ref().unwrap();
                                 for px in rx0..rx1 {
