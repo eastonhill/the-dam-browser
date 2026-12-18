@@ -14419,65 +14419,152 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
     });
     native!("btoa", 1, |rt, _st, args| {
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let input = text(rt, args, 0);
-        let mut bytes = Vec::with_capacity(input.len());
-        for c in input.chars() {
-            if c as u32 > 255 {
-                return Ok(Value::Null);
+        let owned_units: Vec<u16>;
+        let units: &[u16] = match args.first() {
+            Some(Value::String(js)) => js.as_slice(),
+            Some(other) => {
+                owned_units = rt.to_string(other).encode_utf16().collect();
+                &owned_units
             }
-            bytes.push(c as u8);
-        }
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
-            out.push(B64[(n >> 18) as usize] as char);
-            out.push(B64[(n >> 12 & 63) as usize] as char);
-            out.push(if chunk.len() > 1 { B64[(n >> 6 & 63) as usize] as char } else { '=' });
-            out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
-        }
-        Ok(Value::str(&out))
-    });
-    native!("atob", 1, |rt, _st, args| {
-        let input = text(rt, args, 0);
-        let mut clean = Vec::with_capacity(input.len());
-        for b in input.bytes() {
-            if matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
-                continue;
-            }
-            clean.push(b);
-        }
-        let mut len = clean.len();
-        if len % 4 == 0 {
-            if len > 0 && clean[len - 1] == b'=' {
-                len -= 1;
-                if len > 0 && clean[len - 1] == b'=' {
-                    len -= 1;
-                }
-            }
-        }
-        if len % 4 == 1 {
+            None => &[],
+        };
+        if units.iter().any(|&u| u > 255) {
             return Ok(Value::Null);
         }
-        let mut out = String::with_capacity(len * 3 / 4);
-        let mut bits = 0u32;
-        let mut n = 0u32;
-        for &b in &clean[..len] {
-            let v = match b {
-                b'A'..=b'Z' => (b - b'A') as u32,
-                b'a'..=b'z' => (b - b'a' + 26) as u32,
-                b'0'..=b'9' => (b - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                _ => return Ok(Value::Null),
-            };
-            n = (n << 6) | v;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push(((n >> bits) & 255) as u8 as char);
+        let mut out: Vec<u16> = Vec::with_capacity(units.len().div_ceil(3) * 4);
+        let chunks = units.chunks_exact(3);
+        let rem = chunks.remainder();
+        for c in chunks {
+            let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+            out.push(B64[(n >> 18) as usize] as u16);
+            out.push(B64[((n >> 12) & 63) as usize] as u16);
+            out.push(B64[((n >> 6) & 63) as usize] as u16);
+            out.push(B64[(n & 63) as usize] as u16);
+        }
+        if !rem.is_empty() {
+            let b0 = rem[0] as u32;
+            let b1 = if rem.len() > 1 { rem[1] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8);
+            out.push(B64[(n >> 18) as usize] as u16);
+            out.push(B64[((n >> 12) & 63) as usize] as u16);
+            out.push(if rem.len() > 1 { B64[((n >> 6) & 63) as usize] as u16 } else { b'=' as u16 });
+            out.push(b'=' as u16);
+        }
+        Ok(Value::String(slop_js::JsStr::from_units(out)))
+    });
+    native!("atob", 1, |rt, _st, args| {
+        const DEC: [u8; 128] = {
+            let mut t = [0xFFu8; 128];
+            let mut i = 0usize;
+            while i < 26 {
+                t[b'A' as usize + i] = i as u8;
+                t[b'a' as usize + i] = (i + 26) as u8;
+                i += 1;
+            }
+            let mut d = 0usize;
+            while d < 10 {
+                t[b'0' as usize + d] = (d + 52) as u8;
+                d += 1;
+            }
+            t[b'+' as usize] = 62;
+            t[b'/' as usize] = 63;
+            t[b'=' as usize] = 0xFD;
+            t[b'\t' as usize] = 0xFE;
+            t[b'\n' as usize] = 0xFE;
+            t[0x0c] = 0xFE;
+            t[b'\r' as usize] = 0xFE;
+            t[b' ' as usize] = 0xFE;
+            t
+        };
+        let owned_units: Vec<u16>;
+        let units: &[u16] = match args.first() {
+            Some(Value::String(js)) => js.as_slice(),
+            Some(other) => {
+                owned_units = rt.to_string(other).encode_utf16().collect();
+                &owned_units
+            }
+            None => &[],
+        };
+        let mut has_ws = false;
+        for &u in units {
+            if u >= 128 {
+                return Ok(Value::Null);
+            }
+            let v = DEC[u as usize];
+            if v == 0xFF {
+                return Ok(Value::Null);
+            }
+            if v == 0xFE {
+                has_ws = true;
             }
         }
-        Ok(Value::str(&out))
+        let mut clean_buf: Vec<u8> = Vec::new();
+        let decode_slice = |mut len: usize, get: &dyn Fn(usize) -> u8| -> Option<Vec<u16>> {
+            if len % 4 == 0 {
+                if len > 0 && get(len - 1) == 0xFD {
+                    len -= 1;
+                    if len > 0 && get(len - 1) == 0xFD {
+                        len -= 1;
+                    }
+                }
+            }
+            if len % 4 == 1 {
+                return None;
+            }
+            let mut out: Vec<u16> = Vec::with_capacity(len * 3 / 4);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let a = get(i);
+                let b = get(i + 1);
+                let c = get(i + 2);
+                let d = get(i + 3);
+                if (a | b | c | d) >= 64 {
+                    return None;
+                }
+                let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+                out.push(((n >> 16) & 255) as u16);
+                out.push(((n >> 8) & 255) as u16);
+                out.push((n & 255) as u16);
+                i += 4;
+            }
+            let rem = len - i;
+            if rem == 2 {
+                let a = get(i);
+                let b = get(i + 1);
+                if (a | b) >= 64 {
+                    return None;
+                }
+                let n = ((a as u32) << 6) | (b as u32);
+                out.push(((n >> 4) & 255) as u16);
+            } else if rem == 3 {
+                let a = get(i);
+                let b = get(i + 1);
+                let c = get(i + 2);
+                if (a | b | c) >= 64 {
+                    return None;
+                }
+                let n = ((a as u32) << 12) | ((b as u32) << 6) | (c as u32);
+                out.push(((n >> 10) & 255) as u16);
+                out.push(((n >> 2) & 255) as u16);
+            }
+            Some(out)
+        };
+        let out = if !has_ws {
+            decode_slice(units.len(), &|idx| DEC[units[idx] as usize])
+        } else {
+            clean_buf.reserve(units.len());
+            for &u in units {
+                let v = DEC[u as usize];
+                if v != 0xFE {
+                    clean_buf.push(v);
+                }
+            }
+            decode_slice(clean_buf.len(), &|idx| clean_buf[idx])
+        };
+        match out {
+            Some(v) => Ok(Value::String(slop_js::JsStr::from_units(v))),
+            None => Ok(Value::Null),
+        }
     });
     native!("utf8Decode", 3, |rt, _st, args| {
         let Some(bytes) = args.first().and_then(|v| rt.buffer_source_bytes(v)) else {
@@ -14595,6 +14682,70 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
         }
         Ok(Value::str(&out))
+    });
+    native!("formSerialize", 1, |rt, _st, args| {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let Some(arr_val) = args.first() else {
+            return Ok(Value::str(""));
+        };
+        let len = rt.array_length(arr_val) as u32;
+        if len == 0 {
+            return Ok(Value::str(""));
+        }
+        let mut out: Vec<u16> = Vec::with_capacity((len as usize) * 24);
+        let push_enc = |out: &mut Vec<u16>, v: &Value, rt: &mut Runtime| {
+            let owned: String;
+            let bytes: &[u8] = match v {
+                Value::String(js) => {
+                    let units = js.as_slice();
+                    if units.iter().all(|&u| u < 128) {
+                        for &u in units {
+                            let b = u as u8;
+                            if b == b' ' {
+                                out.push(b'+' as u16);
+                            } else if b == b'*' || b == b'-' || b == b'.' || b == b'_' || b.is_ascii_alphanumeric() {
+                                out.push(u);
+                            } else {
+                                out.push(b'%' as u16);
+                                out.push(HEX[(b >> 4) as usize] as u16);
+                                out.push(HEX[(b & 0xf) as usize] as u16);
+                            }
+                        }
+                        return;
+                    }
+                    owned = js.to_rust_string();
+                    owned.as_bytes()
+                }
+                other => {
+                    owned = rt.to_string(other);
+                    owned.as_bytes()
+                }
+            };
+            for &b in bytes {
+                if b == b' ' {
+                    out.push(b'+' as u16);
+                } else if b == b'*' || b == b'-' || b == b'.' || b == b'_' || b.is_ascii_alphanumeric() {
+                    out.push(b as u16);
+                } else {
+                    out.push(b'%' as u16);
+                    out.push(HEX[(b >> 4) as usize] as u16);
+                    out.push(HEX[(b & 0xf) as usize] as u16);
+                }
+            }
+        };
+        for i in 0..len {
+            if i > 0 {
+                out.push(b'&' as u16);
+            }
+            if let Ok(pair) = rt.get_index(arr_val, i) {
+                let k = rt.get_index(&pair, 0).unwrap_or(Value::str(""));
+                let v = rt.get_index(&pair, 1).unwrap_or(Value::str(""));
+                push_enc(&mut out, &k, rt);
+                out.push(b'=' as u16);
+                push_enc(&mut out, &v, rt);
+            }
+        }
+        Ok(Value::String(slop_js::JsStr::from_units(out)))
     });
     // WHATWG URL Standard §5.1 application/x-www-form-urlencoded decoder.
     native!("formDecode", 1, |rt, _st, args| {

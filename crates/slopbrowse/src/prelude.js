@@ -18874,11 +18874,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (at < 0) l.push([name, value]);
       this._changed();
     }
-    // A stable sort by code units.
+    // A stable sort by code units (Array.prototype.sort is guaranteed stable).
     sort() {
-      const keyed = this._list.map((p, i) => [p, i]);
-      keyed.sort((a, b) => a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1]);
-      this._list = keyed.map(e => e[0]);
+      this._list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
       this._changed();
     }
     forEach(f, thisArg) { for (let i = 0; i < this._list.length; i++) { const [k, v] = this._list[i]; f.call(thisArg, v, k, this); } }
@@ -18900,9 +18898,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     toString() {
       const l = this._list;
       if (l.length === 0) return '';
-      let out = formEncode(l[0][0]) + '=' + formEncode(l[0][1]);
-      for (let i = 1; i < l.length; i++) out += '&' + formEncode(l[i][0]) + '=' + formEncode(l[i][1]);
-      return out;
+      return host.formSerialize(l);
     }
     _changed() { if (this._url) this._url._searchDirty = true; }
   }
