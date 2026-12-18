@@ -15175,31 +15175,45 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Err(e) => Err(rt.throw_dom_exception("OperationError", e)),
         }
     });
-    // AES-CBC encrypt/decrypt for SubtleCrypto: (encrypt, key, iv, data) -> byte-string.
+    // AES-CBC encrypt/decrypt for SubtleCrypto: (encrypt, key, iv, data) -> Uint8Array | byte-string.
     native!("aesCbc", 4, |rt, _st, args| {
         let encrypt = args.first().is_some_and(|v| rt.to_bool(v));
-        let mut raw = |i: usize| -> Vec<u8> { text(rt, args, i).chars().map(|c| c as u32 as u8).collect() };
-        let key = raw(1);
-        let iv = raw(2);
-        let data = raw(3);
+        let raw_arg = |rt: &mut Runtime, i: usize| -> (Vec<u8>, bool) {
+            if let Some(bytes) = args.get(i).and_then(|v| rt.buffer_source_bytes(v)) {
+                (bytes, true)
+            } else {
+                (text(rt, args, i).chars().map(|c| c as u32 as u8).collect(), false)
+            }
+        };
+        let (key, _) = raw_arg(rt, 1);
+        let (iv, _) = raw_arg(rt, 2);
+        let (data, is_buf) = raw_arg(rt, 3);
         let out = if encrypt {
             crate::crypto::aes_cbc_encrypt(&key, &iv, &data)
         } else {
             crate::crypto::aes_cbc_decrypt(&key, &iv, &data)
         };
         match out {
+            Ok(bytes) if is_buf => rt.new_uint8_array(bytes),
             Ok(bytes) => Ok(Value::str(&bytes.iter().map(|&b| b as char).collect::<String>())),
             Err(e) => Err(rt.throw_dom_exception("OperationError", e)),
         }
     });
-    // AES-CTR encrypt/decrypt for SubtleCrypto: (key, counter, lengthBits, data) -> byte-string.
+    // AES-CTR encrypt/decrypt for SubtleCrypto: (key, counter, lengthBits, data) -> Uint8Array | byte-string.
     native!("aesCtr", 4, |rt, _st, args| {
-        let mut raw = |i: usize| -> Vec<u8> { text(rt, args, i).chars().map(|c| c as u32 as u8).collect() };
-        let key = raw(0);
-        let counter = raw(1);
-        let data = raw(3);
+        let raw_arg = |rt: &mut Runtime, i: usize| -> (Vec<u8>, bool) {
+            if let Some(bytes) = args.get(i).and_then(|v| rt.buffer_source_bytes(v)) {
+                (bytes, true)
+            } else {
+                (text(rt, args, i).chars().map(|c| c as u32 as u8).collect(), false)
+            }
+        };
+        let (key, _) = raw_arg(rt, 0);
+        let (counter, _) = raw_arg(rt, 1);
+        let (data, is_buf) = raw_arg(rt, 3);
         let length_bits = args.get(2).map_or(0.0, |v| rt.to_number(v)) as u32;
         match crate::crypto::aes_ctr_crypt(&key, &counter, length_bits, &data) {
+            Ok(bytes) if is_buf => rt.new_uint8_array(bytes),
             Ok(bytes) => Ok(Value::str(&bytes.iter().map(|&b| b as char).collect::<String>())),
             Err(e) => Err(rt.throw_dom_exception("OperationError", e)),
         }
@@ -15220,13 +15234,20 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Err(e) => Err(rt.throw_dom_exception("OperationError", e)),
         }
     });
-    // HMAC for SubtleCrypto: (hash, key, data) -> byte-string.
+    // HMAC for SubtleCrypto: (hash, key, data) -> Uint8Array | byte-string.
     native!("hmac", 3, |rt, _st, args| {
         let hash = text(rt, args, 0);
-        let mut raw = |i: usize| -> Vec<u8> { text(rt, args, i).chars().map(|c| c as u32 as u8).collect() };
-        let key = raw(1);
-        let data = raw(2);
+        let raw_arg = |rt: &mut Runtime, i: usize| -> (Vec<u8>, bool) {
+            if let Some(bytes) = args.get(i).and_then(|v| rt.buffer_source_bytes(v)) {
+                (bytes, true)
+            } else {
+                (text(rt, args, i).chars().map(|c| c as u32 as u8).collect(), false)
+            }
+        };
+        let (key, _) = raw_arg(rt, 1);
+        let (data, is_buf) = raw_arg(rt, 2);
         match crate::crypto::hmac(&hash, &key, &data) {
+            Ok(bytes) if is_buf => rt.new_uint8_array(bytes),
             Ok(bytes) => Ok(Value::str(&bytes.iter().map(|&b| b as char).collect::<String>())),
             Err(e) => Err(rt.throw_dom_exception("OperationError", e)),
         }

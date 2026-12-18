@@ -34597,12 +34597,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
       if (name === 'AES-CBC') {
         const iv = bytesOf(obj.iv, op);
-        return strToBytes(host.aesCbc(isEncrypt, bytesToStr(k.bytes), bytesToStr(iv), bytesToStr(dataBytes)));
+        return host.aesCbc(isEncrypt, k.bytes, iv, dataBytes);
       }
       if (name === 'AES-CTR') {
         const counter = bytesOf(obj.counter, op);
         const length = enforceRange(obj.length, 0, 255, 'length');
-        return strToBytes(host.aesCtr(bytesToStr(k.bytes), bytesToStr(counter), length, bytesToStr(dataBytes)));
+        return host.aesCtr(k.bytes, counter, length, dataBytes);
       }
       throw unsupported(op, name);
     };
@@ -34771,7 +34771,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           if (algInfo.name === 'HMAC') {
             const k = keyFor(key, 'sign', 'HMAC', 'sign');
             const bytes = bytesOf(data, 'sign');
-            return strToBytes(host.hmac(k.algorithm.hash.name, bytesToStr(k.bytes), bytesToStr(bytes))).buffer;
+            return host.hmac(k.algorithm.hash.name, k.bytes, bytes).buffer;
           }
           if (KMAC_ALGS.has(algInfo.name)) {
             const k = keyFor(key, 'sign', algInfo.name, 'sign');
@@ -34836,7 +34836,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             const k = keyFor(key, 'verify', 'HMAC', 'verify');
             const got = bytesOf(signature, 'verify');
             const msg = bytesOf(data, 'verify');
-            const want = strToBytes(host.hmac(k.algorithm.hash.name, bytesToStr(k.bytes), bytesToStr(msg)));
+            const want = host.hmac(k.algorithm.hash.name, k.bytes, msg);
             let different = want.length ^ got.length;
             for (let i = 0; i < want.length; i++) different |= want[i] ^ (got[i] || 0);
             return different === 0;

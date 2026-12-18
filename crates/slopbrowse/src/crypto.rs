@@ -103,6 +103,11 @@ impl AesKey {
     }
 
     fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("sse2") {
+            // SAFETY: CPU feature detection above verified AES-NI + SSE2 support.
+            return unsafe { encrypt_block_aesni(&self.round_keys, input) };
+        }
         let mut s = *input;
         xor_block(&mut s, &self.round_keys[0]);
         let nr = self.round_keys.len() - 1;
@@ -119,6 +124,11 @@ impl AesKey {
     }
 
     fn decrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("sse2") {
+            // SAFETY: CPU feature detection above verified AES-NI + SSE2 support.
+            return unsafe { decrypt_block_aesni(&self.round_keys, input) };
+        }
         let nr = self.round_keys.len() - 1;
         let mut s = *input;
         xor_block(&mut s, &self.round_keys[nr]);
@@ -132,6 +142,49 @@ impl AesKey {
         inv_sub_bytes(&mut s);
         xor_block(&mut s, &self.round_keys[0]);
         s
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "aes", enable = "sse2")]
+unsafe fn encrypt_block_aesni(round_keys: &[[u8; 16]], input: &[u8; 16]) -> [u8; 16] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut s = _mm_loadu_si128(input.as_ptr() as *const __m128i);
+        let nr = round_keys.len() - 1;
+        s = _mm_xor_si128(s, _mm_loadu_si128(round_keys[0].as_ptr() as *const __m128i));
+        for rk in &round_keys[1..nr] {
+            s = _mm_aesenc_si128(s, _mm_loadu_si128(rk.as_ptr() as *const __m128i));
+        }
+        s = _mm_aesenclast_si128(s, _mm_loadu_si128(round_keys[nr].as_ptr() as *const __m128i));
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, s);
+        out
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "aes", enable = "sse2")]
+unsafe fn decrypt_block_aesni(round_keys: &[[u8; 16]], input: &[u8; 16]) -> [u8; 16] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut s = _mm_loadu_si128(input.as_ptr() as *const __m128i);
+        let nr = round_keys.len() - 1;
+        s = _mm_xor_si128(s, _mm_loadu_si128(round_keys[nr].as_ptr() as *const __m128i));
+        for rk in round_keys[1..nr].iter().rev() {
+            let k = _mm_aesimc_si128(_mm_loadu_si128(rk.as_ptr() as *const __m128i));
+            s = _mm_aesdec_si128(s, k);
+        }
+        s = _mm_aesdeclast_si128(s, _mm_loadu_si128(round_keys[0].as_ptr() as *const __m128i));
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, s);
+        out
     }
 }
 
