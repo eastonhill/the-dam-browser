@@ -4787,6 +4787,94 @@ impl Canvas2D {
                                     }
                                 }
                             }
+                            Composite::Overlay if opaque => {
+                                let s8 = [sr8 as u32, sg8 as u32, sb8 as u32];
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        for c in 0..3 {
+                                            let cb = rgba[idx + c] as u32;
+                                            let cs = s8[c];
+                                            rgba[idx + c] = if cb <= 127 {
+                                                ((2 * cb * cs + 127) / 255) as u8
+                                            } else {
+                                                (255 - (2 * (255 - cb) * (255 - cs) + 127) / 255) as u8
+                                            };
+                                        }
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::HardLight if opaque => {
+                                let s8 = [sr8 as u32, sg8 as u32, sb8 as u32];
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        for c in 0..3 {
+                                            let cb = rgba[idx + c] as u32;
+                                            let cs = s8[c];
+                                            rgba[idx + c] = if cs <= 127 {
+                                                ((2 * cb * cs + 127) / 255) as u8
+                                            } else {
+                                                (255 - (2 * (255 - cb) * (255 - cs) + 127) / 255) as u8
+                                            };
+                                        }
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Difference if opaque => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = rgba[idx].abs_diff(sr8);
+                                        rgba[idx + 1] = rgba[idx + 1].abs_diff(sg8);
+                                        rgba[idx + 2] = rgba[idx + 2].abs_diff(sb8);
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Exclusion if opaque => {
+                                let (sr, sg, sb) = (sr8 as u32, sg8 as u32, sb8 as u32);
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        let (dr, dg, db) = (rgba[idx] as u32, rgba[idx + 1] as u32, rgba[idx + 2] as u32);
+                                        rgba[idx] = (dr + sr - (2 * dr * sr + 127) / 255) as u8;
+                                        rgba[idx + 1] = (dg + sg - (2 * dg * sg + 127) / 255) as u8;
+                                        rgba[idx + 2] = (db + sb - (2 * db * sb + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
                             _ => {
                                 for px in rx0..rx1 {
                                     let idx = row + px * 4;

@@ -4638,8 +4638,13 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         removeId(node._id);
       }
       replaceContents(this._id, () => {
-        for (const c of dom.children(this._id)) dom.remove(c);
-        if (node._id !== undefined && (dom.kind(node._id) !== 11 || dom.children(node._id).length)) dom.insertBefore(this._id, node._id, null);
+        if (dom.kind(this._id) === 9) {
+          const ch = dom.children(this._id);
+          for (let i = ch.length - 1; i >= 0; i--) dom.remove(ch[i]);
+        } else if (dom.childCount(this._id) > 0) {
+          dom.setTextContent(this._id, '');
+        }
+        if (node._id !== undefined && (dom.kind(node._id) !== 11 || dom.childCount(node._id) > 0)) dom.insertBefore(this._id, node._id, null);
       });
     }
     get children() {
