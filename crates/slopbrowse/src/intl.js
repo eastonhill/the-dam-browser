@@ -1309,8 +1309,15 @@
     static supportedLocalesOf(locales, options) { return supportedLocalesOf(locales, options, bestAvailablePlural); }
   }
   toStringTag(PluralRules, 'Intl.PluralRules');
+  const intPluralOp = { n: 0, i: 0, v: 0, f: 0, t: 0, w: 0, e: 0 };
   function selectPlural(s, n) {
     if (!Number.isFinite(n)) return 'other';
+    if (s.notation === 'standard' && s.minimumFractionDigits === 0 && s.roundingIncrement === 1 && s.minimumSignificantDigits === undefined && Number.isInteger(n)) {
+      const abs = Math.abs(n);
+      intPluralOp.n = abs;
+      intPluralOp.i = abs;
+      return s.fn(intPluralOp);
+    }
     if (s.notation !== 'standard') {
       // As the number would be formatted: the exponent is an operand.
       const core = numberCore(s, decimalOf(Math.abs(n)));

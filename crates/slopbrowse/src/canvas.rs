@@ -5088,6 +5088,129 @@ impl Canvas2D {
                             sx += 1;
                         }
                     }
+                } else if cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false) && *smooth && alpha >= 1.0 {
+                    let (iw, ih) = (image.width as usize, image.height as usize);
+                    let (x_lo, x_hi, y_lo, y_hi) = match *clamp {
+                        Some([lx0, ly0, lx1, ly1]) => (
+                            lx0.max(0.0),
+                            (lx1 - 1.0).clamp(0.0, (iw - 1) as f32),
+                            ly0.max(0.0),
+                            (ly1 - 1.0).clamp(0.0, (ih - 1) as f32),
+                        ),
+                        None => (0.0, (iw - 1) as f32, 0.0, (ih - 1) as f32),
+                    };
+                    let x_max_idx = (x_hi.ceil() as usize).min(iw - 1);
+                    let y_max_idx = (y_hi.ceil() as usize).min(ih - 1);
+                    let ix0 = (cx0.ceil() as usize).clamp(fx0, fx1);
+                    let ix1 = (cx1.floor() as usize).clamp(ix0, fx1);
+                    let iy0 = (cy0.ceil() as usize).clamp(fy0, fy1);
+                    let iy1 = (cy1.floor() as usize).clamp(iy0, fy1);
+                    let src = &image.rgba;
+                    let stride = iw * 4;
+                    if iy1 > iy0 && ix1 > ix0 {
+                        for y in iy0..iy1 {
+                            let py = y as f32 + 0.5;
+                            let sy = (py * cm[3] + cm[5] - 0.5).clamp(y_lo, y_hi);
+                            let y0 = sy.floor() as usize;
+                            let y1 = (y0 + 1).min(y_max_idx);
+                            let fy = ((sy - y0 as f32) * 256.0 + 0.5) as u32;
+                            let ify = 256 - fy;
+                            let r0_off = y0 * stride;
+                            let r1_off = y1 * stride;
+                            let dst_row = y * w * 4;
+                            let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
+                            for x in ix0..ix1 {
+                                let sx = (px - 0.5).clamp(x_lo, x_hi);
+                                let x0 = sx.floor() as usize;
+                                let x1 = (x0 + 1).min(x_max_idx);
+                                let fx = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
+                                let ifx = 256 - fx;
+                                let p00 = r0_off + x0 * 4;
+                                let p10 = r0_off + x1 * 4;
+                                let p01 = r1_off + x0 * 4;
+                                let p11 = r1_off + x1 * 4;
+                                let w00 = (ifx * ify) >> 8;
+                                let w10 = (fx * ify) >> 8;
+                                let w01 = (ifx * fy) >> 8;
+                                let w11 = (fx * fy) >> 8;
+                                let a00 = src[p00 + 3] as u32;
+                                let a10 = src[p10 + 3] as u32;
+                                let a01 = src[p01 + 3] as u32;
+                                let a11 = src[p11 + 3] as u32;
+                                let di = dst_row + x * 4;
+                                if (a00 & a10 & a01 & a11) == 255 {
+                                    rgba[di] = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                    rgba[di + 1] = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                    rgba[di + 2] = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                    rgba[di + 3] = 255;
+                                } else {
+                                    let sa_u8 = ((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 128) >> 8).min(255);
+                                    if sa_u8 > 0 {
+                                        let sr = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        let sg = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        let sb = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        let sa = sa_u8 as f32 / 255.0;
+                                        let color = [sr as f32 / 255.0, sg as f32 / 255.0, sb as f32 / 255.0, sa];
+                                        source_over_pixel_fast(&mut rgba[di..di + 4], color, [sr, sg, sb], sa);
+                                    }
+                                }
+                                px += cm[0];
+                            }
+                        }
+                    }
+                    let mut blend_img_row = |y: usize, x_start: usize, x_end: usize| {
+                        let yf = y as f32;
+                        let cov_y = (cy1.min(yf + 1.0) - cy0.max(yf)).clamp(0.0, 1.0);
+                        if cov_y <= 0.0 {
+                            return;
+                        }
+                        let py = yf + 0.5;
+                        let row = y * w * 4;
+                        let mut px = (x_start as f32 + 0.5) * cm[0] + py * cm[2] + cm[4];
+                        let mut ppy = (x_start as f32 + 0.5) * cm[1] + py * cm[3] + cm[5];
+                        for x in x_start..x_end {
+                            let xf = x as f32;
+                            let cov_x = (cx1.min(xf + 1.0) - cx0.max(xf)).clamp(0.0, 1.0);
+                            let cov = cov_x * cov_y;
+                            if cov > 0.0 {
+                                let color = sample_image(image, pt(px, ppy), *repeat, *smooth, *clamp);
+                                let sa = (color[3] * alpha * cov).clamp(0.0, 1.0);
+                                if sa > 0.0 {
+                                    let src_u8 = [
+                                        (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                        (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                        (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    ];
+                                    let i = row + x * 4;
+                                    source_over_pixel_fast(&mut rgba[i..i + 4], color, src_u8, sa);
+                                }
+                            }
+                            px += cm[0];
+                            ppy += cm[1];
+                        }
+                    };
+                    if iy1 > iy0 && ix1 > ix0 {
+                        if fy0 < iy0 {
+                            blend_img_row(fy0, fx0, fx1);
+                        }
+                        if fy1 > iy1 {
+                            blend_img_row(iy1, fx0, fx1);
+                        }
+                        if fx0 < ix0 {
+                            for y in iy0..iy1 {
+                                blend_img_row(y, fx0, ix0);
+                            }
+                        }
+                        if fx1 > ix1 {
+                            for y in iy0..iy1 {
+                                blend_img_row(y, ix1, fx1);
+                            }
+                        }
+                    } else {
+                        for y in fy0..fy1 {
+                            blend_img_row(y, fx0, fx1);
+                        }
+                    }
                 } else {
                     for y in fy0..fy1 {
                         let yf = y as f32;
