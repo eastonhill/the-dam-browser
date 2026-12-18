@@ -18739,7 +18739,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
     }
     static parse(href, base) { try { return new URL(href, base); } catch (e) { return null; } }
-    static canParse(href, base) { return !!host.parseUrl(String(href), base === undefined ? null : String(base)); }
+    static canParse(href, base) { return host.canParseUrl(String(href), base === undefined ? null : String(base)); }
     // A blob URL for a Blob (File API 3.1) or a MediaSource (MSE "URL extensions").
     static createObjectURL(blob) {
       const mediaSource = blob instanceof MediaSource;

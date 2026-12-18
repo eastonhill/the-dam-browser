@@ -14636,12 +14636,29 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
     });
     // charset, its query is encoded in it ("encoding-parsing a URL").
     native!("parseUrl", 2, |rt, st, args| {
+        thread_local! {
+            static LAST_BASE: std::cell::RefCell<Option<(String, Url)>> = const { std::cell::RefCell::new(None) };
+        }
         let input = text(rt, args, 0);
         let base = match args.get(1).filter(|v| !v.is_nullish()) {
-            Some(b) => match Url::parse(rt.to_string(b).trim()) {
-                Ok(b) => Some(b),
-                Err(_) => return Ok(Value::Null),
-            },
+            Some(b) => {
+                let raw = rt.to_string(b);
+                let trimmed = raw.trim();
+                let cached = LAST_BASE.with(|c| {
+                    c.borrow().as_ref().and_then(|(s, u)| if s == trimmed { Some(u.clone()) } else { None })
+                });
+                if let Some(u) = cached {
+                    Some(u)
+                } else {
+                    match Url::parse(trimmed) {
+                        Ok(u) => {
+                            LAST_BASE.with(|c| *c.borrow_mut() = Some((trimmed.to_string(), u.clone())));
+                            Some(u)
+                        }
+                        Err(_) => return Ok(Value::Null),
+                    }
+                }
+            }
             None => None,
         };
         let _ = &st;
@@ -14654,6 +14671,34 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Ok(url) => Ok(url_parts(rt, &url)),
             Err(_) => Ok(Value::Null),
         }
+    });
+    native!("canParseUrl", 2, |rt, _st, args| {
+        thread_local! {
+            static LAST_BASE: std::cell::RefCell<Option<(String, Url)>> = const { std::cell::RefCell::new(None) };
+        }
+        let input = text(rt, args, 0);
+        let base = match args.get(1).filter(|v| !v.is_nullish()) {
+            Some(b) => {
+                let raw = rt.to_string(b);
+                let trimmed = raw.trim();
+                let cached = LAST_BASE.with(|c| {
+                    c.borrow().as_ref().and_then(|(s, u)| if s == trimmed { Some(u.clone()) } else { None })
+                });
+                if let Some(u) = cached {
+                    Some(u)
+                } else {
+                    match Url::parse(trimmed) {
+                        Ok(u) => {
+                            LAST_BASE.with(|c| *c.borrow_mut() = Some((trimmed.to_string(), u.clone())));
+                            Some(u)
+                        }
+                        Err(_) => return Ok(Value::Bool(false)),
+                    }
+                }
+            }
+            None => None,
+        };
+        Ok(Value::Bool(Url::parse_with_base(&input, base.as_ref()).is_ok()))
     });
     // The document's base URL after its first <base href> changed (HTML
     // 2.4.1, "frozen base URL"): `href` against the document's URL, or the
