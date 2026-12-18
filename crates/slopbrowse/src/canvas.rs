@@ -4995,6 +4995,118 @@ impl Canvas2D {
             self.mark_dirty();
             return true;
         }
+        // Analytical rounded-rect / circle clip fast path for Paint::Linear:
+        // evaluate SDF inline with 256-entry RGBA8 LUT and zero clip-mask allocation.
+        if self.state.clip.is_none()
+            && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+            && radii != [0.0; 4]
+            && let Paint::Linear { from: start, to: end, stops } = &brush.paint
+            && !stops.is_empty()
+        {
+            if !(rw > 0.0 && rh > 0.0) {
+                return true;
+            }
+            let Some(inverse) = self.state.transform.invert() else { return false };
+            self.ensure_cpu();
+            self.cpu_dirty_for_gpu = true;
+            self.gpu_clear_first = false;
+            let (w, h) = (self.width(), self.height());
+            let x0 = ((ax0.max(rx - 1.0)).floor().max(0.0) as usize).min(w);
+            let y0 = ((ay0.max(ry - 1.0)).floor().max(0.0) as usize).min(h);
+            let x1 = ((ax1.min(rx + rw + 1.0)).ceil().max(0.0) as usize).min(w);
+            let y1 = ((ay1.min(ry + rh + 1.0)).ceil().max(0.0) as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            let gdx = end.x - start.x;
+            let gdy = end.y - start.y;
+            let gden = gdx * gdx + gdy * gdy;
+            let inv_gden = if gden > 1e-12 { 1.0 / gden } else { 0.0 };
+            let inv_m = inverse.0;
+            let dt_dx = (inv_m[0] * gdx + inv_m[1] * gdy) * inv_gden;
+            let dt_dy = (inv_m[2] * gdx + inv_m[3] * gdy) * inv_gden;
+            let t_origin = ((inv_m[4] - start.x) * gdx + (inv_m[5] - start.y) * gdy) * inv_gden;
+            let alpha = brush.alpha.clamp(0.0, 1.0);
+            let mut lut = [[0u8; 4]; 256];
+            for (k, entry) in lut.iter_mut().enumerate() {
+                let c = stop_color(stops, k as f32 / 255.0);
+                *entry = [
+                    (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (c[3].clamp(0.0, 1.0) * alpha * 255.0 + 0.5) as u8,
+                ];
+            }
+            let rr = slop_svg::fit_radii(rw, rh, radii);
+            let (hx, hy) = (rw * 0.5, rh * 0.5);
+            let (cx, cy) = (rx + hx, ry + hy);
+            let rgba = &mut self.image.rgba;
+            for py in y0..y1 {
+                let pf_y = py as f32;
+                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let y = pf_y + 0.5 - cy;
+                let row = py * w * 4;
+                let mut t = t_origin + (x0 as f32 + 0.5) * dt_dx + (pf_y + 0.5) * dt_dy;
+                for px in x0..x1 {
+                    let pf_x = px as f32;
+                    let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
+                    if cx_cov > 0.0 {
+                        let x = pf_x + 0.5 - cx;
+                        let rad = if x > 0.0 {
+                            if y < 0.0 { rr[1] } else { rr[2] }
+                        } else if y < 0.0 {
+                            rr[0]
+                        } else {
+                            rr[3]
+                        };
+                        let qx = x.abs() - hx + rad;
+                        let qy = y.abs() - hy + rad;
+                        let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                        let clip_cov = (0.5 - dist).clamp(0.0, 1.0);
+                        let cov = cx_cov * cy_cov * clip_cov;
+                        if cov > 0.0 {
+                            let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                            let s = lut[idx];
+                            let sa = if cov >= 1.0 - 1e-6 { s[3] as u32 } else { ((s[3] as f32 * cov) + 0.5) as u32 };
+                            let di = row + px * 4;
+                            if sa == 255 {
+                                rgba[di] = s[0];
+                                rgba[di + 1] = s[1];
+                                rgba[di + 2] = s[2];
+                                rgba[di + 3] = 255;
+                            } else if sa > 0 {
+                                let da = rgba[di + 3] as u32;
+                                if da == 0 {
+                                    rgba[di] = s[0];
+                                    rgba[di + 1] = s[1];
+                                    rgba[di + 2] = s[2];
+                                    rgba[di + 3] = sa as u8;
+                                } else {
+                                    let inv_sa = 255 - sa;
+                                    let out_a = sa * 255 + da * inv_sa;
+                                    let out_a_u8 = ((out_a + 127) / 255) as u8;
+                                    if out_a_u8 == 0 {
+                                        rgba[di..di + 4].fill(0);
+                                    } else {
+                                        let half = out_a / 2;
+                                        rgba[di] = ((s[0] as u32 * sa * 255 + rgba[di] as u32 * da * inv_sa + half) / out_a) as u8;
+                                        rgba[di + 1] = ((s[1] as u32 * sa * 255 + rgba[di + 1] as u32 * da * inv_sa + half) / out_a) as u8;
+                                        rgba[di + 2] = ((s[2] as u32 * sa * 255 + rgba[di + 2] as u32 * da * inv_sa + half) / out_a) as u8;
+                                        rgba[di + 3] = out_a_u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    t += dt_dx;
+                }
+            }
+            self.mark_dirty();
+            return true;
+        }
         // Analytical rounded-rect / circle clip fast path for Paint::Image (e.g. circular
         // avatar drawImage): evaluate SDF inline over the clamped intersection with zero
         // clip-mask or shape-mask heap allocation.

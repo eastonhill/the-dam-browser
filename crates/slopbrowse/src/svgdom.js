@@ -2823,26 +2823,36 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       let result = null;
       switch (name) {
         case 'rect': case 'circle': case 'ellipse': {
-          if (options.fill && !options.stroke && (!m || (Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9))) {
+          if ((options.fill || options.stroke) && (!m || (Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9))) {
+            let lb = null;
             if (name === 'rect') {
               const x = lengthOf(el, 'x', 'x') || 0, y = lengthOf(el, 'y', 'y') || 0;
               const w = lengthOf(el, 'width', 'x') || 0, h = lengthOf(el, 'height', 'y') || 0;
               if (!(w > 0 && h > 0)) return null;
-              result = m ? transformBoxAxisAligned([x, y, x + w, y + h], m) : [x, y, x + w, y + h];
-              break;
+              lb = [x, y, x + w, y + h];
+            } else {
+              const cx = lengthOf(el, 'cx', 'x') || 0, cy = lengthOf(el, 'cy', 'y') || 0;
+              let rx, ry;
+              if (name === 'circle') rx = ry = lengthOf(el, 'r', 'other') || 0;
+              else {
+                rx = lengthOf(el, 'rx', 'x'); ry = lengthOf(el, 'ry', 'y');
+                if (rx !== null && rx < 0) rx = null;
+                if (ry !== null && ry < 0) ry = null;
+                if (rx === null) rx = ry; if (ry === null) ry = rx;
+                rx = rx || 0; ry = ry || 0;
+              }
+              if (!(rx > 0 && ry > 0)) return null;
+              lb = [cx - rx, cy - ry, cx + rx, cy + ry];
             }
-            const cx = lengthOf(el, 'cx', 'x') || 0, cy = lengthOf(el, 'cy', 'y') || 0;
-            let rx, ry;
-            if (name === 'circle') rx = ry = lengthOf(el, 'r', 'other') || 0;
-            else {
-              rx = lengthOf(el, 'rx', 'x'); ry = lengthOf(el, 'ry', 'y');
-              if (rx !== null && rx < 0) rx = null;
-              if (ry !== null && ry < 0) ry = null;
-              if (rx === null) rx = ry; if (ry === null) ry = rx;
-              rx = rx || 0; ry = ry || 0;
+            if (options.stroke) {
+              const paint = prop(el, 'stroke');
+              if (paint && paint !== 'none') {
+                const hw = halfWidth(el);
+                if (hw > 0) lb = [lb[0] - hw, lb[1] - hw, lb[2] + hw, lb[3] + hw];
+              } else if (!options.fill) {
+                return null;
+              }
             }
-            if (!(rx > 0 && ry > 0)) return null;
-            const lb = [cx - rx, cy - ry, cx + rx, cy + ry];
             result = m ? transformBoxAxisAligned(lb, m) : lb;
             break;
           }
