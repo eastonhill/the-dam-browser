@@ -871,6 +871,9 @@ impl<'a> Compiler<'a> {
             let not_ta = self.a.label();
             self.a.cmp_m8_imm8(Mem::Base(Reg::Rdx, l.obj_kind + l.kind_tag_off), l.kind_tag_typed_array);
             self.a.jcc(Cond::Ne, not_ta);
+            // Only while `length` still reaches the intrinsic getter (an own `length`, a replaced
+            // prototype or a redefined getter go the slow way, which also refreshes the check).
+            emit_ta_length_guard(&mut self.a, l, Reg::Rdx, Reg::R9, Reg::R10, slow);
             self.a.mov_rm(Reg::R8, Mem::Base(Reg::Rdx, l.obj_kind + l.kind_ta_box_off));
             self.a.cmp_m8_imm8(Mem::Base(Reg::R8, l.ta_tracking), 0);
             self.a.jcc(Cond::Ne, slow);
@@ -4303,6 +4306,36 @@ impl<'a> Compiler<'a> {
         }
         Some((acc_reg, cap_idx))
     }
+}
+
+/// Jumps to `fail` unless typed array `obj` (pointer to its `Object`) answers `.length` with the
+/// intrinsic getter: it has no own properties, and its prototype is one the runtime verified
+/// (`Heap::ta_len_protos`) at the current `proto_epoch`, which any prototype change, any
+/// structural change of a prototype object and every GC sweep bump. Clobbers `s1` and `s2`.
+pub(crate) fn emit_ta_length_guard(a: &mut Asm, l: &HeapLayout, obj: Reg, s1: Reg, s2: Reg, fail: Label) {
+    let heap = std::mem::offset_of!(crate::interp::Runtime, heap) as i32;
+    let epoch = heap + std::mem::offset_of!(crate::heap::Heap, proto_epoch) as i32;
+    let ta_epoch = heap + std::mem::offset_of!(crate::heap::Heap, ta_len_epoch) as i32;
+    let ta_protos = heap + std::mem::offset_of!(crate::heap::Heap, ta_len_protos) as i32;
+    a.cmp_m64_imm32(Mem::Base(obj, l.obj_props + l.pmap_dict), 0);
+    a.jcc(Cond::Ne, fail);
+    a.cmp_m64_imm32(Mem::Base(obj, l.obj_props + l.pmap_shape), 0);
+    a.jcc(Cond::Ne, fail);
+    a.cmp_m8_imm8(Mem::Base(obj, l.obj_proto + l.opt_obj_tag_off), l.opt_obj_tag_some);
+    a.jcc(Cond::Ne, fail);
+    a.mov_rm(s2, Mem::Base(R_CTX, CTX_OFF_RT));
+    a.mov_rm(s1, Mem::Base(s2, epoch));
+    a.cmp_r_m64(s1, Mem::Base(s2, ta_epoch));
+    a.jcc(Cond::Ne, fail);
+    // The prototype id, zero-extended, against each remembered one.
+    a.mov32_rm(s1, Mem::Base(obj, l.obj_proto + l.opt_obj_val_off));
+    let ok = a.label();
+    for i in 0..4 {
+        a.cmp_m64_r(Mem::Base(s2, ta_protos + i * 8), s1);
+        a.jcc(Cond::E, ok);
+    }
+    a.jmp(fail);
+    a.bind(ok);
 }
 
 #[inline(always)]

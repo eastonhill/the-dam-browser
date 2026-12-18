@@ -1498,6 +1498,56 @@ impl Runtime {
         ho.props.slot(e.slot.get() as usize)
     }
 
+    /// Records that `length` on typed array `o` resolved to the intrinsic getter: if `o` has no
+    /// own properties, remembers its prototype for the JIT's inline `.length` (`Heap::ta_len_protos`),
+    /// after checking the chain from that prototype itself.
+    #[inline]
+    pub(crate) fn note_typed_length_proto(&self, o: ObjId) {
+        let obj = self.heap.get(o);
+        if obj.props.token() != 1 {
+            return;
+        }
+        let Some(p) = obj.proto else { return };
+        let h = &self.heap;
+        let id = u64::from(p.0);
+        let same_epoch = h.ta_len_epoch.get() == h.proto_epoch;
+        if same_epoch && h.ta_len_protos.iter().any(|c| c.get() == id) {
+            return;
+        }
+        if !self.typed_length_from_proto(p) {
+            return;
+        }
+        if !same_epoch {
+            for c in &h.ta_len_protos {
+                c.set(u64::MAX);
+            }
+            h.ta_len_epoch.set(h.proto_epoch);
+            h.ta_len_next.set(0);
+        }
+        let i = usize::from(h.ta_len_next.get()) % h.ta_len_protos.len();
+        h.ta_len_protos[i].set(id);
+        h.ta_len_next.set(((i + 1) % h.ta_len_protos.len()) as u8);
+    }
+
+    /// Whether a lookup of `length` that starts at `p` finds this realm's `%TypedArray%.prototype`
+    /// getter, through ordinary objects only (an array, a string wrapper or a function on the way
+    /// has a `length` of its own that is not in its property map).
+    pub(crate) fn typed_length_from_proto(&self, p: ObjId) -> bool {
+        let mut cur = Some(p);
+        for _ in 0..16 {
+            let Some(id) = cur else { return false };
+            let obj = self.heap.get(id);
+            if obj.has_host_hooks || !matches!(obj.kind, Kind::Ordinary) {
+                return false;
+            }
+            if let Some(prop) = obj.props.get(PropKey::Atom(atoms::LENGTH)) {
+                return matches!(prop.slot, Slot::Accessor { get: Some(g), .. } if g == self.intr.typed_length_getter);
+            }
+            cur = obj.proto;
+        }
+        false
+    }
+
     /// `v.length` for an array or a string primitive, which are never cached.
     #[inline(always)]
     pub(crate) fn fast_length(heap: &Heap, v: &Value) -> Option<Value> {
@@ -1588,6 +1638,7 @@ impl Runtime {
             // intrinsic getter's answer without the call.
             Hit::Getter(Some(g)) if g == self.intr.typed_length_getter && matches!(base, Value::Object(o) if matches!(self.heap.get(*o).kind, Kind::TypedArray(_))) => {
                 let Value::Object(o) = base else { unreachable!() };
+                self.note_typed_length_proto(*o);
                 Ok(Some(Value::Number(self.typed_length(*o) as f64)))
             }
             // A getter written in script gets a frame when the caller has
@@ -4257,6 +4308,7 @@ impl Runtime {
                                 Some(Prop { slot: Slot::Accessor { get: Some(g), .. }, .. }) => {
                                     if *g == self.intr.typed_length_getter && matches!(obj.kind, Kind::TypedArray(_)) {
                                         let len = Self::typed_length_heap(&self.heap, o) as f64;
+                                        self.note_typed_length_proto(o);
                                         unsafe { crate::value::store::number(self.heap.val_stack.as_mut_ptr().add(top_idx), len) };
                                         continue;
                                     }
@@ -4366,6 +4418,7 @@ impl Runtime {
                                 Some(Prop { slot: Slot::Data(v), .. }) => Some(v.clone()),
                                 Some(Prop { slot: Slot::Accessor { get: Some(g), .. }, .. }) => {
                                     if *g == self.intr.typed_length_getter && matches!(self.heap.get(*o).kind, Kind::TypedArray(_)) {
+                                        self.note_typed_length_proto(*o);
                                         Some(Value::Number(Self::typed_length_heap(&self.heap, *o) as f64))
                                     } else {
                                         fast_getter = Some(*g);
@@ -4477,6 +4530,7 @@ impl Runtime {
                                 Some(Prop { slot: Slot::Data(v), .. }) => Some(v.clone()),
                                 Some(Prop { slot: Slot::Accessor { get: Some(g), .. }, .. }) => {
                                     if *g == self.intr.typed_length_getter && matches!(self.heap.get(*o).kind, Kind::TypedArray(_)) {
+                                        self.note_typed_length_proto(*o);
                                         Some(Value::Number(Self::typed_length_heap(&self.heap, *o) as f64))
                                     } else {
                                         fast_getter = Some(*g);

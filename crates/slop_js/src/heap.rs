@@ -4052,6 +4052,16 @@ pub struct Heap {
     /// Monotonic invalidation epoch for `proto_mega_ic` (never 0).
     /// Bumped on any structural mutation of an `is_proto` object, any prototype change, or GC sweep.
     pub proto_epoch: u64,
+    /// Prototypes (`ObjId` indexes, zero-extended; `u64::MAX`: empty) from which a lookup of
+    /// `length` was seen to reach `%TypedArray%.prototype`'s getter, all at `proto_epoch`
+    /// `ta_len_epoch`. While the epoch is unchanged, a typed array with no own properties and
+    /// one of these prototypes has the intrinsic `length`; the JIT's inline `typedArray.length`
+    /// checks exactly that (`Runtime::note_typed_length_proto`,
+    /// `jit::baseline::emit_ta_length_guard`). Four, so code that mixes element types does not
+    /// keep evicting them.
+    pub ta_len_protos: [std::cell::Cell<u64>; 4],
+    pub ta_len_epoch: std::cell::Cell<u64>,
+    pub ta_len_next: std::cell::Cell<u8>,
     pub allocated: usize,
     pub threshold: usize,
     /// Approximate bytes allocated since the last collection.
@@ -4115,6 +4125,9 @@ impl Heap {
             mega_ic: Vec::new(),
             proto_mega_ic: Vec::new(),
             proto_epoch: 1,
+            ta_len_protos: std::array::from_fn(|_| std::cell::Cell::new(u64::MAX)),
+            ta_len_epoch: std::cell::Cell::new(0),
+            ta_len_next: std::cell::Cell::new(0),
             allocated: 0,
             threshold: 20_000,
             bytes: 0,
@@ -4156,6 +4169,9 @@ impl Heap {
             mega_ic: Vec::new(),
             proto_mega_ic: Vec::new(),
             proto_epoch: 1,
+            ta_len_protos: std::array::from_fn(|_| std::cell::Cell::new(u64::MAX)),
+            ta_len_epoch: std::cell::Cell::new(0),
+            ta_len_next: std::cell::Cell::new(0),
             allocated: self.allocated,
             threshold: self.threshold,
             bytes: self.bytes,

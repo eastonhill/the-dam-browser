@@ -2462,6 +2462,9 @@ fn try_compile_loop(proto: &FuncProto, rt: &Runtime, reg_base: usize, header_pc:
 
     // Build `HoistedObj` descriptors by inspecting live objects & warmed (or cold) `PropIc`s.
     let mut hoisted: Vec<HoistedObj> = Vec::new();
+    // Hoisted typed arrays whose `.length` the loop reads: their pre-header checks that `length`
+    // is still the intrinsic getter (`baseline::emit_ta_length_guard`).
+    let mut ta_len_guard: Vec<u16> = Vec::new();
     let mut resolved_ic_slots: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut next_gpr = 0usize;
     let fns = native_fn_table();
@@ -2529,6 +2532,12 @@ fn try_compile_loop(proto: &FuncProto, rt: &Runtime, reg_base: usize, header_pc:
                     if r == reg_slot && (is_w || proto.ics.get(ic as usize).is_none_or(|e| e.name != atoms::LENGTH)) {
                         return None;
                     }
+                }
+                if prop_obj_regs.iter().any(|&(r, _, _)| r == reg_slot) {
+                    // The loop reads `.length`: remember the prototype now if its chain is intact,
+                    // so the pre-header's check passes without a trip through the interpreter.
+                    rt.note_typed_length_proto(obj_id);
+                    ta_len_guard.push(reg_slot);
                 }
                 if next_gpr + 2 > HOIST_GPRS.len() {
                     return None;
@@ -3783,6 +3792,9 @@ fn try_compile_loop(proto: &FuncProto, rt: &Runtime, reg_base: usize, header_pc:
                 };
                 a.cmp_m8_imm8(Mem::Base(Reg::Rdx, layout.obj_kind + layout.kind_tag_off), layout.kind_tag_typed_array);
                 a.jcc(Cond::Ne, pre_miss);
+                if ta_len_guard.contains(&h.reg_slot) {
+                    super::baseline::emit_ta_length_guard(&mut a, layout, Reg::Rdx, Reg::R9, Reg::R10, pre_miss);
+                }
                 a.mov_rm(Reg::R9, Mem::Base(Reg::Rdx, layout.obj_kind + layout.kind_ta_box_off));
                 a.cmp_m8_imm8(Mem::Base(Reg::R9, layout.ta_tracking), 0);
                 a.jcc(Cond::Ne, pre_miss);

@@ -4801,3 +4801,51 @@ fn jit_sprint56_fast_paths() {
         })();
     "##);
 }
+
+/// `typedArray.length` in compiled code must still go through the prototype chain: an own
+/// `length`, a replaced prototype or a redefined getter win over the intrinsic length
+/// (found by differential fuzzing, fuzz/fuzzilli).
+#[test]
+fn jit_typed_array_length_respects_prototype_chain() {
+    run(r#"
+        function len(x) { return x.length; }
+        function sumTo(ta) { let s = 0; for (let i = 0; i < ta.length; i++) s += i; return s; }
+
+        const a = new Int32Array(2);
+        for (let t = 0; t < 200; t++) { assertEq(len(a), 2); assertEq(sumTo(a), 1); }
+        Object.setPrototypeOf(a, [7, 7, 7, 7]);
+        assertEq(len(a), 4, "prototype replaced by an array");
+        assertEq(sumTo(a), 6, "loop bound after prototype replaced");
+
+        const b = new Float64Array(3);
+        for (let t = 0; t < 200; t++) assertEq(sumTo(b), 3);
+        Object.defineProperty(b, "length", { value: 5 });
+        assertEq(len(b), 5, "own length");
+        assertEq(sumTo(b), 10, "loop bound with own length");
+
+        const c = new Uint8Array(2);
+        for (let t = 0; t < 200; t++) assertEq(len(c), 2);
+        Object.defineProperty(Uint8Array.prototype, "length", { value: 9, configurable: true });
+        assertEq(len(c), 9, "length on the element type's prototype");
+        delete Uint8Array.prototype.length;
+        assertEq(len(c), 2, "back to the intrinsic getter");
+
+        const d = new Int16Array(4);
+        for (let t = 0; t < 200; t++) assertEq(len(d), 4);
+        const TA = Object.getPrototypeOf(Int8Array.prototype);
+        const orig = Object.getOwnPropertyDescriptor(TA, "length");
+        Object.defineProperty(TA, "length", { get() { return 42; }, configurable: true });
+        assertEq(len(d), 42, "redefined %TypedArray%.prototype.length");
+        Object.defineProperty(TA, "length", orig);
+        assertEq(len(d), 4, "restored getter");
+
+        // An array in the chain above the element type's prototype has its own length.
+        const e = new Int32Array(3);
+        for (let t = 0; t < 200; t++) assertEq(len(e), 3);
+        const mid = [1, 2, 3, 4, 5];
+        Object.setPrototypeOf(mid, Int32Array.prototype);
+        Object.setPrototypeOf(e, mid);
+        assertEq(len(e), 5, "array between the typed array and its prototype");
+        "ok"
+    "#);
+}
