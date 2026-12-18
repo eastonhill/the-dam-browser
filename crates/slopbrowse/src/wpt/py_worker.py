@@ -536,6 +536,10 @@ class ResponseHeaders:
                 self.append(k, v)
 
 
+# Largest body a handler may stream through ResponseWriter.write().
+MAX_STREAMED_BODY = 64 * 1024 * 1024
+
+
 class ResponseWriter:
     def __init__(self, response):
         self._response = response
@@ -578,7 +582,15 @@ class ResponseWriter:
 
     def write(self, data):
         if data:
-            self._body.extend(self.encode(data))
+            data = self.encode(data)
+            # The body is sent in one piece when the handler returns, so a
+            # handler that streams without end (fetch/api/resources/
+            # huge-response.py writes 8 GB) would hold it all in memory.
+            # Past the cap, answer as wptserve does for a closed connection:
+            # False, and the handler stops writing.
+            if len(self._body) + len(data) > MAX_STREAMED_BODY:
+                return False
+            self._body.extend(data)
         self.content_written = True
         return True
 
