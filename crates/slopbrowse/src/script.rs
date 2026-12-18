@@ -16455,10 +16455,13 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         st.ensure_geometry();
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
+        let wm = style.as_ref().map_or(0, |s| s.writing_mode);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
         let is_flex = style.as_ref().is_some_and(|s| s.display.is_flex());
-        let negate_x = is_rtl ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
-        let negate_y = is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse);
+        let base_negate_x = if wm == 0 { is_rtl } else { matches!(wm, 1 | 4) };
+        let base_negate_y = if wm == 0 { false } else { (wm == 3) != is_rtl };
+        let negate_x = base_negate_x ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
+        let negate_y = base_negate_y ^ (is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse));
         let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
@@ -16483,10 +16486,13 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         st.scroll_initial_target_overridden.borrow_mut().insert(Some(id));
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
+        let wm = style.as_ref().map_or(0, |s| s.writing_mode);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
         let is_flex = style.as_ref().is_some_and(|s| s.display.is_flex());
-        let negate_x = is_rtl ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
-        let negate_y = is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse);
+        let base_negate_x = if wm == 0 { is_rtl } else { matches!(wm, 1 | 4) };
+        let base_negate_y = if wm == 0 { false } else { (wm == 3) != is_rtl };
+        let negate_x = base_negate_x ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
+        let negate_y = base_negate_y ^ (is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse));
         let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();

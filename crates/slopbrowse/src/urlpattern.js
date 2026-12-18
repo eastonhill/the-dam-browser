@@ -478,7 +478,7 @@
     return result;
   }
 
-  function makeURLPattern(URLCtor) {
+  function makeURLPattern(URLCtor, parseUrlFn) {
     // §1.3 Component Canonicalization
     function canonicalizeProtocol(value) {
       if (value === '') return '';
@@ -611,7 +611,15 @@
       const { regex, nameList } = generateRegExpAndNameList(partList, options);
       const patternString = generatePatternString(partList, options);
       const hasRegExpGroups = partList.some(p => p.type === 'regexp');
-      return { patternString, regex, nameList, hasRegExpGroups, partList, encodingCallback, options };
+      const isFullWildcard =
+        partList.length === 1 &&
+        partList[0].type === 'full-wildcard' &&
+        partList[0].prefix === '' &&
+        partList[0].suffix === '' &&
+        partList[0].modifier === 'none' &&
+        nameList.length === 1 &&
+        nameList[0] === '0';
+      return { patternString, regex, nameList, hasRegExpGroups, isFullWildcard, partList, encodingCallback, options };
     }
 
     function protocolComponentMatchesSpecialScheme(comp) {
@@ -1001,14 +1009,14 @@
       return { input, groups };
     }
 
-    function matchPattern(pattern, input, baseURL) {
+    function matchPattern(pattern, input, baseURL, testOnly) {
       let protocol = '', username = '', password = '', hostname = '', port = '', pathname = '', search = '', hash = '';
-      const inputs = [];
+      const inputs = testOnly ? null : [];
       if (typeof input === 'object' && input !== null) {
         if (baseURL !== undefined) {
           throw new TypeError("Failed to execute 'exec' on 'URLPattern': baseURL cannot be specified with a URLPatternInit dictionary.");
         }
-        inputs.push(input);
+        if (inputs) inputs.push(input);
         let processed;
         try {
           processed = processURLPatternInit(input, 'url', '', '', '', '', '', '', '', '');
@@ -1025,22 +1033,33 @@
         hash = processed.hash;
       } else {
         const str = input === undefined ? '' : String(input);
-        inputs.push(str);
-        let baseObj = undefined;
-        if (baseURL !== undefined) {
-          const baseStr = String(baseURL);
-          inputs.push(baseStr);
+        if (inputs) inputs.push(str);
+        let url;
+        if (parseUrlFn) {
+          if (baseURL !== undefined) {
+            const baseStr = String(baseURL);
+            if (inputs) inputs.push(baseStr);
+            url = parseUrlFn(str, baseStr);
+          } else {
+            url = parseUrlFn(str, null);
+          }
+          if (!url) return null;
+        } else {
+          let baseObj = undefined;
+          if (baseURL !== undefined) {
+            const baseStr = String(baseURL);
+            if (inputs) inputs.push(baseStr);
+            try {
+              baseObj = new URLCtor(baseStr);
+            } catch (e) {
+              return null;
+            }
+          }
           try {
-            baseObj = new URLCtor(baseStr);
+            url = baseObj !== undefined ? new URLCtor(str, baseObj.href) : new URLCtor(str);
           } catch (e) {
             return null;
           }
-        }
-        let url;
-        try {
-          url = baseObj !== undefined ? new URLCtor(str, baseObj.href) : new URLCtor(str);
-        } catch (e) {
-          return null;
         }
         protocol = url.protocol.endsWith(':') ? url.protocol.slice(0, -1) : url.protocol;
         username = url.username;
@@ -1052,33 +1071,48 @@
         hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
       }
 
-      const pRes = pattern._protocol.regex.exec(protocol);
-      if (!pRes) return null;
-      const uRes = pattern._username.regex.exec(username);
-      if (!uRes) return null;
-      const pwRes = pattern._password.regex.exec(password);
-      if (!pwRes) return null;
-      const hRes = pattern._hostname.regex.exec(hostname);
-      if (!hRes) return null;
-      const poRes = pattern._port.regex.exec(port);
-      if (!poRes) return null;
-      const paRes = pattern._pathname.regex.exec(pathname);
-      if (!paRes) return null;
-      const sRes = pattern._search.regex.exec(search);
-      if (!sRes) return null;
-      const haRes = pattern._hash.regex.exec(hash);
-      if (!haRes) return null;
+      const cp = pattern._protocol, cu = pattern._username, cpw = pattern._password,
+            ch = pattern._hostname, cpo = pattern._port, cpa = pattern._pathname,
+            cs = pattern._search, cha = pattern._hash;
+      if (testOnly) {
+        if (!cp.isFullWildcard && !cp.regex.test(protocol)) return null;
+        if (!cu.isFullWildcard && !cu.regex.test(username)) return null;
+        if (!cpw.isFullWildcard && !cpw.regex.test(password)) return null;
+        if (!ch.isFullWildcard && !ch.regex.test(hostname)) return null;
+        if (!cpo.isFullWildcard && !cpo.regex.test(port)) return null;
+        if (!cpa.isFullWildcard && !cpa.regex.test(pathname)) return null;
+        if (!cs.isFullWildcard && !cs.regex.test(search)) return null;
+        if (!cha.isFullWildcard && !cha.regex.test(hash)) return null;
+        return true;
+      }
+
+      const pRes = cp.isFullWildcard ? null : cp.regex.exec(protocol);
+      if (!cp.isFullWildcard && !pRes) return null;
+      const uRes = cu.isFullWildcard ? null : cu.regex.exec(username);
+      if (!cu.isFullWildcard && !uRes) return null;
+      const pwRes = cpw.isFullWildcard ? null : cpw.regex.exec(password);
+      if (!cpw.isFullWildcard && !pwRes) return null;
+      const hRes = ch.isFullWildcard ? null : ch.regex.exec(hostname);
+      if (!ch.isFullWildcard && !hRes) return null;
+      const poRes = cpo.isFullWildcard ? null : cpo.regex.exec(port);
+      if (!cpo.isFullWildcard && !poRes) return null;
+      const paRes = cpa.isFullWildcard ? null : cpa.regex.exec(pathname);
+      if (!cpa.isFullWildcard && !paRes) return null;
+      const sRes = cs.isFullWildcard ? null : cs.regex.exec(search);
+      if (!cs.isFullWildcard && !sRes) return null;
+      const haRes = cha.isFullWildcard ? null : cha.regex.exec(hash);
+      if (!cha.isFullWildcard && !haRes) return null;
 
       return {
         inputs,
-        protocol: createComponentMatchResult(protocol, pRes, pattern._protocol.nameList),
-        username: createComponentMatchResult(username, uRes, pattern._username.nameList),
-        password: createComponentMatchResult(password, pwRes, pattern._password.nameList),
-        hostname: createComponentMatchResult(hostname, hRes, pattern._hostname.nameList),
-        port: createComponentMatchResult(port, poRes, pattern._port.nameList),
-        pathname: createComponentMatchResult(pathname, paRes, pattern._pathname.nameList),
-        search: createComponentMatchResult(search, sRes, pattern._search.nameList),
-        hash: createComponentMatchResult(hash, haRes, pattern._hash.nameList),
+        protocol: cp.isFullWildcard ? { input: protocol, groups: { '0': protocol } } : createComponentMatchResult(protocol, pRes, cp.nameList),
+        username: cu.isFullWildcard ? { input: username, groups: { '0': username } } : createComponentMatchResult(username, uRes, cu.nameList),
+        password: cpw.isFullWildcard ? { input: password, groups: { '0': password } } : createComponentMatchResult(password, pwRes, cpw.nameList),
+        hostname: ch.isFullWildcard ? { input: hostname, groups: { '0': hostname } } : createComponentMatchResult(hostname, hRes, ch.nameList),
+        port: cpo.isFullWildcard ? { input: port, groups: { '0': port } } : createComponentMatchResult(port, poRes, cpo.nameList),
+        pathname: cpa.isFullWildcard ? { input: pathname, groups: { '0': pathname } } : createComponentMatchResult(pathname, paRes, cpa.nameList),
+        search: cs.isFullWildcard ? { input: search, groups: { '0': search } } : createComponentMatchResult(search, sRes, cs.nameList),
+        hash: cha.isFullWildcard ? { input: hash, groups: { '0': hash } } : createComponentMatchResult(hash, haRes, cha.nameList),
       };
     }
 
@@ -1219,12 +1253,12 @@
 
       test(input = {}, baseURL = undefined) {
         assertURLPatternBrand(this, 'test');
-        return matchPattern(this, input, baseURL) !== null;
+        return matchPattern(this, input, baseURL, true) !== null;
       }
 
       exec(input = {}, baseURL = undefined) {
         assertURLPatternBrand(this, 'exec');
-        return matchPattern(this, input, baseURL);
+        return matchPattern(this, input, baseURL, false);
       }
 
       generate(component, groups = {}) {

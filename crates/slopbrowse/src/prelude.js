@@ -1567,7 +1567,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     // compare against the true pre-mutation state without firing retroactive events.
     for (const rootId of shadowRootIds) {
       if (!dom.isShadowRoot(rootId)) continue;
-      const slotIds = dom.query(rootId, 'slot', true);
+      const slotIds = dom.elementsByTag(rootId, 'slot', true);
       for (let i = 0; i < slotIds.length; i++) {
         const slot = wrap(slotIds[i]);
         if (!slotCache.has(slot)) slotCache.set(slot, assignedTo(slot));
@@ -1603,7 +1603,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   const slotCacheDirtyRoots = new Set();
   function syncShadowSlotCache(rootId) {
     if (rootId == null || !dom.isShadowRoot(rootId)) return;
-    const slotIds = dom.query(rootId, 'slot', true);
+    const slotIds = dom.elementsByTag(rootId, 'slot', true);
     if (!slotIds.length) return;
     const root = wrap(rootId);
     if (root.slotAssignment === 'manual') {
@@ -1640,7 +1640,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   }
   function checkShadowSlots(rootId) {
     if (rootId == null || !dom.isShadowRoot(rootId)) return;
-    const slotIds = dom.query(rootId, 'slot', true);
+    const slotIds = dom.elementsByTag(rootId, 'slot', true);
     if (!slotIds.length) return;
     // Fast path: if every slot in this shadow root is already queued for a
     // slotchange microtask in the current turn, defer slotCache refresh until
@@ -1707,7 +1707,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
   }
   function maybeCheckSlots(parentId, isAttrChange) {
-    if (!hasShadow || parentId == null) return;
+    if (!hasShadow || !hasSlotChangeListener || parentId == null) return;
     if (!isAttrChange && dom.kind(parentId) === 1 && dom.name(parentId) === 'slot' && dom.namespace(parentId) === HTML_NS) {
       const slot = wrap(parentId);
       if (slot.getRootNode() instanceof ShadowRoot && assignedTo(slot).length === 0) {
@@ -8333,7 +8333,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       changeAttr(this, 'part', String(v));
     }
     get slot() { return dom.getAttrNS(this._id, null, 'slot') || ''; }
-    set slot(v) { changeAttrNS(this, null, 'slot', 'slot', String(v)); }
+    set slot(v) { changeAttr(this, 'slot', String(v)); }
     // The <slot> this element is shown in (DOM 4.2.2.3 "find a slot").
     get assignedSlot() { return slotFor(this, true); }
     getAttribute(name) { return dom.getAttr(this._id, typeof name === 'string' ? name : String(name)); }
@@ -12566,7 +12566,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return list.filter(n => n.parentNode === host && n._manualSlot === slot);
     }
     const targetName = dom.getAttrNS(slot._id, null, 'name') || '';
-    const slotIds = dom.query(rootId, 'slot', true);
+    const slotIds = dom.elementsByTag(rootId, 'slot', true);
     for (let i = 0; i < slotIds.length; i++) {
       const sid = slotIds[i];
       if ((dom.getAttrNS(sid, null, 'name') || '') === targetName) {
@@ -18383,20 +18383,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     nextSibling() { return this._siblings(true); }
     previousSibling() { return this._siblings(false); }
     previousNode() {
+      if (this._active) throw new DOMException('Recursive filter call', 'InvalidStateError');
+      const rootId = this.root._id, mask = this._whatToShow;
+      if (this._filterFn === null) {
+        const id = dom.twPrev(rootId, this._current, mask);
+        return id == null ? null : this._accept(id);
+      }
       let id = this._current;
-      while (id !== this.root._id) {
+      while (id !== rootId) {
         let sibling = dom.sibling(id, -1);
         while (sibling != null) {
           id = sibling;
-          let result = this._filter(id);
-          for (let c = dom.child(id, true); result !== FILTER_REJECT && c != null; c = dom.child(id, true)) { id = c; result = this._filter(id); }
+          let k = dom.kind(id);
+          let result = ((1 << (k - 1)) & mask) ? this._filter(id) : FILTER_SKIP;
+          if (result !== FILTER_REJECT && k !== 3 && k !== 8) {
+            for (let c = dom.child(id, true); c != null; ) {
+              id = c;
+              k = dom.kind(id);
+              result = ((1 << (k - 1)) & mask) ? this._filter(id) : FILTER_SKIP;
+              if (result === FILTER_REJECT || k === 3 || k === 8) break;
+              c = dom.child(id, true);
+            }
+          }
           if (result === FILTER_ACCEPT) return this._accept(id);
           sibling = dom.sibling(id, -1);
         }
         const parent = dom.parent(id);
-        if (id === this.root._id || parent == null) return null;
+        if (id === rootId || parent == null) return null;
         id = parent;
-        if (this._filter(id) === FILTER_ACCEPT) return this._accept(id);
+        if (((1 << (dom.kind(id) - 1)) & mask) && this._filter(id) === FILTER_ACCEPT) return this._accept(id);
       }
       return null;
     }
@@ -18947,7 +18962,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     });
   }
 
-  const URLPattern = typeof global.__makeURLPattern === 'function' ? global.__makeURLPattern(URL) : undefined;
+  const URLPattern = typeof global.__makeURLPattern === 'function' ? global.__makeURLPattern(URL, host.parseUrl) : undefined;
   delete global.__makeURLPattern;
 
   // ----- Session history: the page's own entries (pushState, fragment navigations) --------
