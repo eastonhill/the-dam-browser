@@ -1632,6 +1632,39 @@ struct AsciiFontMetricsCache {
     ascent: f32,
     descent: f32,
     glyphs: Box<[Option<(f32, Option<[f32; 4]>)>; 95]>,
+    extra: std::collections::HashMap<char, (f32, Option<[f32; 4]>)>,
+}
+
+#[inline]
+fn is_simple_measure_char(c: char) -> bool {
+    let u = c as u32;
+    (0x20..=0x7e).contains(&u)
+        || ((0x00a1..=0x024f).contains(&u) && u != 0x00ad)
+        || (0x2010..=0x2027).contains(&u)
+        || (0x2030..=0x205e).contains(&u)
+        || (0x20a0..=0x20cf).contains(&u)
+}
+
+#[inline]
+fn measure_single_char_outline(c: char, font: &Font) -> (f32, Option<[f32; 4]>) {
+    let mut buf = [0u8; 4];
+    let s = c.encode_utf8(&mut buf);
+    let (segs, adv) = geo::text_outline_spaced(s, font.size, font.bold, font.mono, 0.0, 0.0);
+    let bbox = if segs.is_empty() {
+        None
+    } else {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for poly in geo::flatten(&segs, 0.2) {
+            for p in poly.points {
+                x0 = x0.min(p.x);
+                x1 = x1.max(p.x);
+                y0 = y0.min(p.y);
+                y1 = y1.max(p.y);
+            }
+        }
+        if x0 <= x1 && y0 <= y1 { Some([x0, y0, x1, y1]) } else { None }
+    };
+    (adv, bbox)
 }
 
 thread_local! {
@@ -1648,14 +1681,18 @@ pub fn measure_text_styled(
     word_spacing: f32,
     opts: TextStyleOpts,
 ) -> TextMetrics {
-    // Fast path for printable ASCII system fonts: cache per-glyph (advance, bbox)
-    // and font metrics instead of building and flattening full Bezier outlines
-    // on every measureText() call.
-    if web_font.is_none()
+    // Fast path for printable ASCII and simple Latin/punctuation system fonts:
+    // cache per-glyph (advance, bbox) and font metrics instead of building and
+    // flattening full Bezier outlines on every measureText() call.
+    let all_simple = web_font.is_none()
         && !opts.rtl
         && opts.variant_caps == FontVariantCaps::Normal
-        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    {
+        && if text.is_ascii() {
+            text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        } else {
+            text.chars().all(is_simple_measure_char)
+        };
+    if all_simple {
         let key = (font.size.to_bits(), font.bold, font.mono);
         let (width, min_x, max_x, min_y, max_y, font_ascent, font_descent) =
             ASCII_MEASURE_CACHE.with(|cell| {
@@ -1669,6 +1706,7 @@ pub fn measure_text_styled(
                         ascent: a,
                         descent: d,
                         glyphs: vec![None; 95].into_boxed_slice().try_into().unwrap(),
+                        extra: std::collections::HashMap::new(),
                     }
                 });
                 let mut pen = 0.0f32;
@@ -1676,42 +1714,52 @@ pub fn measure_text_styled(
                 let mut max_x = f32::NEG_INFINITY;
                 let mut min_y = f32::INFINITY;
                 let mut max_y = f32::NEG_INFINITY;
-                let bytes = text.as_bytes();
-                let n = bytes.len();
-                for (i, &b) in bytes.iter().enumerate() {
-                    let slot = &mut entry.glyphs[(b - 0x20) as usize];
-                    let (adv, bbox) = *slot.get_or_insert_with(|| {
-                        let ch_bytes = [b];
-                        let s = std::str::from_utf8(&ch_bytes).unwrap();
-                        let (segs, adv) = geo::text_outline_spaced(s, font.size, font.bold, font.mono, 0.0, 0.0);
-                        let bbox = if segs.is_empty() {
-                            None
+                if text.is_ascii() {
+                    let bytes = text.as_bytes();
+                    let n = bytes.len();
+                    for (i, &b) in bytes.iter().enumerate() {
+                        let slot = &mut entry.glyphs[(b - 0x20) as usize];
+                        let (adv, bbox) = *slot.get_or_insert_with(|| measure_single_char_outline(b as char, font));
+                        if let Some([bx0, by0, bx1, by1]) = bbox {
+                            min_x = min_x.min(pen + bx0);
+                            max_x = max_x.max(pen + bx1);
+                            min_y = min_y.min(by0);
+                            max_y = max_y.max(by1);
+                        }
+                        pen += adv;
+                        if b == b' ' {
+                            pen += word_spacing;
+                        }
+                        if i + 1 < n {
+                            pen += letter_spacing;
+                        }
+                    }
+                } else {
+                    if entry.extra.len() > 1024 {
+                        entry.extra.clear();
+                    }
+                    let mut it = text.chars().peekable();
+                    while let Some(c) = it.next() {
+                        let u = c as u32;
+                        let (adv, bbox) = if (0x20..=0x7e).contains(&u) {
+                            let slot = &mut entry.glyphs[(u - 0x20) as usize];
+                            *slot.get_or_insert_with(|| measure_single_char_outline(c, font))
                         } else {
-                            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-                            for poly in geo::flatten(&segs, 0.2) {
-                                for p in poly.points {
-                                    x0 = x0.min(p.x);
-                                    x1 = x1.max(p.x);
-                                    y0 = y0.min(p.y);
-                                    y1 = y1.max(p.y);
-                                }
-                            }
-                            if x0 <= x1 && y0 <= y1 { Some([x0, y0, x1, y1]) } else { None }
+                            *entry.extra.entry(c).or_insert_with(|| measure_single_char_outline(c, font))
                         };
-                        (adv, bbox)
-                    });
-                    if let Some([bx0, by0, bx1, by1]) = bbox {
-                        min_x = min_x.min(pen + bx0);
-                        max_x = max_x.max(pen + bx1);
-                        min_y = min_y.min(by0);
-                        max_y = max_y.max(by1);
-                    }
-                    pen += adv;
-                    if b == b' ' {
-                        pen += word_spacing;
-                    }
-                    if i + 1 < n {
-                        pen += letter_spacing;
+                        if let Some([bx0, by0, bx1, by1]) = bbox {
+                            min_x = min_x.min(pen + bx0);
+                            max_x = max_x.max(pen + bx1);
+                            min_y = min_y.min(by0);
+                            max_y = max_y.max(by1);
+                        }
+                        pen += adv;
+                        if c == ' ' {
+                            pen += word_spacing;
+                        }
+                        if it.peek().is_some() {
+                            pen += letter_spacing;
+                        }
                     }
                 }
                 (pen, min_x, max_x, min_y, max_y, entry.ascent, entry.descent)

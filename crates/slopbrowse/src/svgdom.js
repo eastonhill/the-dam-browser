@@ -209,8 +209,32 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (!re) { re = new RegExp('(^|[;\\s])' + name + '\\s*:', 'i'); styleSetRe.set(name, re); }
       return re.test(st);
     };
+    let presCacheVer = -1;
+    let presCache = new WeakMap();
     function presentation(el, name) {
+      if (!el || el.nodeType !== 1) return null;
       const inherited = INHERITED.has(name);
+      if (domVersion) {
+        const ver = domVersion();
+        if (ver !== presCacheVer) {
+          presCacheVer = ver;
+          presCache = new WeakMap();
+        }
+        let m = presCache.get(el);
+        if (m && name in m) return m[name];
+        let res = null;
+        const st = el.getAttribute('style');
+        if (st && styleSets(st, name)) {
+          res = { node: el, value: null };
+        } else if (el.namespaceURI === SVG_NS && el.hasAttribute(name)) {
+          res = { node: el, value: trimWsp(el.getAttribute(name)) };
+        } else if (inherited) {
+          res = presentation(el.parentElement, name);
+        }
+        if (!m) { m = Object.create(null); presCache.set(el, m); }
+        m[name] = res;
+        return res;
+      }
       for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
         const st = n.getAttribute('style');
         if (st && styleSets(st, name)) return { node: n, value: null };
