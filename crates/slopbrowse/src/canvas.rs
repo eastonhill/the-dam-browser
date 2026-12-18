@@ -4632,8 +4632,40 @@ impl Canvas2D {
                     let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sa8 = (sa * 255.0 + 0.5) as u8;
                     let opaque = sa >= 1.0 - 1e-6;
                     let op = brush.op;
+                    let blend_lut: Option<[[u8; 256]; 3]> = if opaque
+                        && matches!(op, Composite::ColorDodge | Composite::ColorBurn | Composite::SoftLight)
+                    {
+                        let mut lut = [[0u8; 256]; 3];
+                        for c in 0..3 {
+                            let cs = src[c].clamp(0.0, 1.0);
+                            for b_i in 0..256 {
+                                let cb = b_i as f32 / 255.0;
+                                let out = match op {
+                                    Composite::ColorDodge => {
+                                        if cb == 0.0 { 0.0 } else if cs >= 1.0 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
+                                    }
+                                    Composite::ColorBurn => {
+                                        if cb >= 1.0 { 1.0 } else if cs == 0.0 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
+                                    }
+                                    _ => {
+                                        if cs <= 0.5 {
+                                            cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                                        } else {
+                                            let dv = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { cb.sqrt() };
+                                            cb + (2.0 * cs - 1.0) * (dv - cb)
+                                        }
+                                    }
+                                };
+                                lut[c][b_i] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            }
+                        }
+                        Some(lut)
+                    } else {
+                        None
+                    };
                     let rgba = &mut self.image.rgba;
                     let full_x0 = (ax0.max(rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
                     let full_x1 = (ax1.min(rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
@@ -4865,6 +4897,56 @@ impl Canvas2D {
                                         rgba[idx] = (dr + sr - (2 * dr * sr + 127) / 255) as u8;
                                         rgba[idx + 1] = (dg + sg - (2 * dg * sg + 127) / 255) as u8;
                                         rgba[idx + 2] = (db + sb - (2 * db * sb + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::DestinationOver => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        continue;
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = sa8;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::SourceAtop => {
+                                let sa_u = (sa * 256.0 + 0.5) as u32;
+                                let inv_u = 256u32.saturating_sub(sa_u);
+                                let sr_u = sr8 as u32 * sa_u;
+                                let sg_u = sg8 as u32 * sa_u;
+                                let sb_u = sb8 as u32 * sa_u;
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    if rgba[idx + 3] != 0 {
+                                        rgba[idx] = ((sr_u + rgba[idx] as u32 * inv_u + 128) >> 8) as u8;
+                                        rgba[idx + 1] = ((sg_u + rgba[idx + 1] as u32 * inv_u + 128) >> 8) as u8;
+                                        rgba[idx + 2] = ((sb_u + rgba[idx + 2] as u32 * inv_u + 128) >> 8) as u8;
+                                    }
+                                }
+                            }
+                            Composite::ColorDodge | Composite::ColorBurn | Composite::SoftLight if blend_lut.is_some() => {
+                                let [lut_r, lut_g, lut_b] = blend_lut.as_ref().unwrap();
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = lut_r[rgba[idx] as usize];
+                                        rgba[idx + 1] = lut_g[rgba[idx + 1] as usize];
+                                        rgba[idx + 2] = lut_b[rgba[idx + 2] as usize];
                                     } else if da == 0 {
                                         rgba[idx] = sr8;
                                         rgba[idx + 1] = sg8;
