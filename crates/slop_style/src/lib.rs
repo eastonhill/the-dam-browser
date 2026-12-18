@@ -2501,6 +2501,10 @@ pub struct ComputedStyle {
     /// True when this element has an active compositor-only `transform`
     /// animation/transition (always gets its own `Transform` layer).
     pub compositor_transform: bool,
+    /// True when `will-change` lists a transform property (`transform`,
+    /// `translate`, `scale`, `rotate`), keeping a dedicated 2D transform layer
+    /// so `translate(...)`/`translate3d(x, y, 0)` updates patch in-place.
+    pub will_change_transform: bool,
     /// True when `will-change` lists a property that establishes a containing
     /// block for fixed-positioned (and abspos) descendants. CSS Will Change 1 §2.
     pub will_change_cb: bool,
@@ -3067,6 +3071,7 @@ impl ComputedStyle {
             paint_opacity: 1.0,
             layer_opacity: None,
             compositor_transform: false,
+            will_change_transform: false,
             will_change_cb: false,
             will_change_abspos_cb: false,
             will_change_stacking_context: false,
@@ -3641,6 +3646,7 @@ impl ComputedStyle {
             paint_opacity: _,
             layer_opacity: _,
             compositor_transform: _,
+            will_change_transform,
             will_change_cb,
             will_change_abspos_cb,
             will_change_stacking_context,
@@ -3701,6 +3707,7 @@ impl ComputedStyle {
             && *display == other.display
             && *position == other.position
             && *float == other.float
+            && *will_change_transform == other.will_change_transform
             && *will_change_cb == other.will_change_cb
             && *will_change_abspos_cb == other.will_change_abspos_cb
             && *will_change_stacking_context == other.will_change_stacking_context
@@ -3785,7 +3792,7 @@ impl ComputedStyle {
             && *ellipsis_text == other.ellipsis_text
             && *text_overflow == other.text_overflow
             && *text_overflow_two_values == other.text_overflow_two_values
-            && *translate == other.translate
+            && (ignore_2d_transform || *translate == other.translate)
             && *transform_origin == other.transform_origin
             && *transform_origin_z == other.transform_origin_z
             && *transform_box == other.transform_box
@@ -3793,7 +3800,7 @@ impl ComputedStyle {
             && *transform_3d == other.transform_3d
             && (ignore_2d_transform || *transform_prop_ops == other.transform_prop_ops)
             && (ignore_2d_transform || *combined_transform_ops == other.combined_transform_ops)
-            && *own_translate == other.own_translate
+            && (ignore_2d_transform || *own_translate == other.own_translate)
             && (ignore_2d_transform || *own_rotate == other.own_rotate)
             && (ignore_2d_transform || *own_scale == other.own_scale)
             && *perspective == other.perspective
@@ -15512,6 +15519,7 @@ fn compute(
     if let Some(raw_wc) = spec.get("will-change") {
         match global(raw_wc) {
             Some(Global::Inherit) => {
+                s.will_change_transform = parent.will_change_transform;
                 s.will_change_cb = parent.will_change_cb;
                 s.will_change_abspos_cb = parent.will_change_abspos_cb;
                 s.will_change_stacking_context = parent.will_change_stacking_context;
@@ -15519,6 +15527,7 @@ fn compute(
                 s.will_change = parent.will_change.clone();
             }
             Some(_) => {
+                s.will_change_transform = false;
                 s.will_change_cb = false;
                 s.will_change_abspos_cb = false;
                 s.will_change_stacking_context = false;
@@ -15528,6 +15537,7 @@ fn compute(
             None => {
                 if let Some(serialized) = syntax::parse_will_change_canonical(raw_wc) {
                     if serialized == "auto" {
+                        s.will_change_transform = false;
                         s.will_change_cb = false;
                         s.will_change_abspos_cb = false;
                         s.will_change_stacking_context = false;
@@ -15538,25 +15548,25 @@ fn compute(
                             .split(", ")
                             .map(|w| w.to_ascii_lowercase())
                             .collect();
-                        s.will_change_cb = lower_parts.iter().any(|w| {
-                            matches!(
-                                w.as_str(),
-                                "transform"
-                                    | "translate"
-                                    | "scale"
-                                    | "rotate"
-                                    | "perspective"
-                                    | "-webkit-perspective"
-                                    | "transform-style"
-                                    | "filter"
-                                    | "-webkit-filter"
-                                    | "backdrop-filter"
-                                    | "-webkit-backdrop-filter"
-                                    | "offset-path"
-                                    | "contain"
-                                    | "content-visibility"
-                            )
+                        s.will_change_transform = lower_parts.iter().any(|w| {
+                            matches!(w.as_str(), "transform" | "translate" | "scale" | "rotate")
                         });
+                        s.will_change_cb = s.will_change_transform
+                            || lower_parts.iter().any(|w| {
+                                matches!(
+                                    w.as_str(),
+                                    "perspective"
+                                        | "-webkit-perspective"
+                                        | "transform-style"
+                                        | "filter"
+                                        | "-webkit-filter"
+                                        | "backdrop-filter"
+                                        | "-webkit-backdrop-filter"
+                                        | "offset-path"
+                                        | "contain"
+                                        | "content-visibility"
+                                )
+                            });
                         s.will_change_abspos_cb = s.will_change_cb
                             || lower_parts.iter().any(|w| w.as_str() == "position");
                         s.will_change_stacking_context = s.will_change_cb

@@ -2579,6 +2579,51 @@ fn try_update_paint_with_damage_reports_noop_and_mutated_nodes() {
 }
 
 #[test]
+fn try_update_paint_only_patches_will_change_2d_translate_in_place() {
+    let html = "<style>
+        body { margin: 0; }
+        .stage { position: relative; width: 200px; height: 200px; }
+        .wc { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: rgb(0, 128, 255); will-change: transform; }
+        .plain { position: absolute; left: 80px; top: 10px; width: 40px; height: 40px; background: rgb(255, 64, 0); }
+    </style><div class=stage><div id=wc class=wc></div><div id=plain class=plain></div></div>";
+    let mut doc = slop_html::parse(html);
+    let wc = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("wc")).unwrap();
+    let plain = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("plain")).unwrap();
+    let sheet = slop_css::parse_stylesheet(html.split("<style>").nth(1).unwrap().split("</style>").next().unwrap());
+    let env = slop_css::MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let prep = slop_style::PreparedSheets::new(std::rc::Rc::new(vec![slop_style::AuthorSheet::new(sheet, None, None)]), &env, false, true);
+    let mut styles = prep.style(&doc, &HashMap::new(), None);
+    let mut fonts = FontLibrary::new();
+    let mut layout = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let rect_of = |lay: &LayoutResult, node: NodeId| {
+        lay.boxes.iter().find(|b| b.node == node).unwrap().transformed_border_box()
+    };
+
+    // Frame 1: `none` -> `translate3d(0, 15px, 0)` patches in place with exact hit-testing & geometry.
+    for tf in ["transform: translate3d(0, 15px, 0)", "transform: translate(12px, 24px)", "transform: none"] {
+        let old: HashMap<_, _> = std::iter::once(wc).map(|n| (n, styles.get(n).cloned().flatten())).collect();
+        let before = rect_of(&layout, wc);
+        doc.set_attribute(wc, "style", tf);
+        let layout_changed = prep.restyle_subtrees_checked(&doc, &mut styles, &[wc]).unwrap();
+        let dmg = layout.try_update_paint_with_damage(&doc, &[wc], &old, &styles, layout_changed).unwrap();
+        assert!(dmg.any_item_changed, "expected transform mutation for `{tf}`");
+        let moved = dmg.transformed.as_deref().expect("expected transformed damage");
+        let fresh = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+        assert_eq!(rect_of(&layout, wc), rect_of(&fresh, wc));
+        assert!(moved.iter().any(|r| r.node == wc && r.before == before && r.after == rect_of(&fresh, wc)));
+        let [rx, ry, rw, rh] = rect_of(&fresh, wc);
+        assert_eq!(layout.hit_layout().element_at_viewport(rx + rw * 0.5, ry + rh * 0.5, 0.0), Some(wc));
+    }
+
+    // Without `will-change: transform`, translation is baked into coordinates and must fall back.
+    let old_plain: HashMap<_, _> = std::iter::once(plain).map(|n| (n, styles.get(n).cloned().flatten())).collect();
+    doc.set_attribute(plain, "style", "transform: translate3d(0, 10px, 0)");
+    let changed = prep.restyle_subtrees_checked(&doc, &mut styles, &[plain]).unwrap();
+    assert!(layout.try_update_paint_with_damage(&doc, &[plain], &old_plain, &styles, changed).is_err());
+}
+
+#[test]
 fn multicol_rules_span_fill_break_and_rtl() {
     // 1. column-rule (solid) centered in gap between occupied columns.
     let (_, r) = render(

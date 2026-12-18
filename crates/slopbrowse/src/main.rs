@@ -13874,6 +13874,16 @@ impl App {
             UserEvent::ElementScroll { navigation, node, to } => {
                 if navigation == self.navigation {
                     self.element_scroll.insert(node, to);
+                    if node != slop_html::Document::ROOT
+                        && self.layout_dirty == LayoutDirty::Clean
+                        && self.layout.as_ref().is_some_and(|(_, l)| !l.inner_stickies.keys().any(|&(sc, _)| sc == node))
+                        && let Some(Surface { presenter: Presenter::Gpu(gpu), .. }) = &mut self.surface
+                        && gpu.update_element_scroll(node, to)
+                    {
+                        self.element_scroll_hit_dirty = true;
+                        self.request_redraw();
+                        return;
+                    }
                     self.relayout_keeping_styles();
                 }
                 return;

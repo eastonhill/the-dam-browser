@@ -1263,7 +1263,7 @@ fn paint_items(
     content: Clip,
 ) {
     let mut clips: Vec<Clip> = Vec::new();
-    paint_list(canvas, fonts, items, images, scaled, scroll_y, scale, content, &mut clips);
+    paint_list(canvas, fonts, items, images, scaled, 0.0, scroll_y, scale, content, &mut clips);
     canvas.set_clip(Some(content));
 }
 
@@ -1274,6 +1274,7 @@ fn paint_list(
     items: &[DisplayItem],
     images: &PageImages,
     scaled: &mut ScaledImages,
+    scroll_x_init: f32,
     scroll_y: f32,
     scale: f32,
     content: Clip,
@@ -1286,19 +1287,21 @@ fn paint_list(
     let cull_right = (limit_x + limit_w) as f32;
     let cull_top = top.max(limit_y as f32);
     let bottom = (limit_y + limit_h) as f32;
-    // Sticky boxes paint as if the page were scrolled less (their offset).
+    // Sticky boxes and inner scroll containers shift the painted coordinate origin.
+    let scroll_x = std::cell::Cell::new(scroll_x_init);
     let scroll = std::cell::Cell::new(scroll_y);
     let mut sticky: Vec<f32> = Vec::new();
-    let mut scroll_stack: Vec<f32> = Vec::new();
+    let mut scroll_stack: Vec<(f32, f32)> = Vec::new();
     let mut rounded_clips: Vec<Option<RoundedClipBackup>> = Vec::new();
+    let to_x = |x: f32| (x - scroll_x.get()) * scale;
     let to_y = |y: f32| top + (y - scroll.get()) * scale;
     // A rectangle snapped to device pixels, at least one pixel thick.
     let rect = |canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, color: Color, alpha: u8| {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let (x0, y0) = ((x * scale).round(), to_y(y).round());
-        let x1 = ((x + w) * scale).round().max(x0 + 1.0);
+        let (x0, y0) = (to_x(x).round(), to_y(y).round());
+        let x1 = to_x(x + w).round().max(x0 + 1.0);
         let y1 = to_y(y + h).round().max(y0 + 1.0);
         canvas.blend_rect(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32, color, alpha);
     };
@@ -1328,7 +1331,7 @@ fn paint_list(
                 let inner = &items[next..end.min(items.len())];
                 next = end + 1;
                 let clip = clips.last().copied().unwrap_or(content);
-                paint_transformed(canvas, fonts, inner, t, images, scaled, scroll.get(), scale, top, clip);
+                paint_transformed(canvas, fonts, inner, t, images, scaled, scroll_x.get(), scroll.get(), scale, top, clip);
                 canvas.set_clip(Some(clip));
             }
             DisplayItem::PopTransform => {}
@@ -1336,20 +1339,20 @@ fn paint_list(
                 if *alpha == 0 {
                     continue;
                 }
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
                 rect(canvas, *x, *y, *w, *h, *color, *alpha);
             }
             DisplayItem::Backdrop { x, y, w, h, blur, filter, radii } => {
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
                 // The part of the canvas under the box (within what may be
                 // painted now), with a margin to blur from, blurred in place.
                 let (cx, cy, cw, ch) = canvas.clip();
-                let (x0, y0) = (((x * scale).round() as i32).max(cx), (to_y(*y).round() as i32).max(cy));
-                let (x1, y1) = ((((x + w) * scale).round() as i32).min(cx + cw), (to_y(*y + *h).round() as i32).min(cy + ch));
+                let (x0, y0) = ((to_x(*x).round() as i32).max(cx), (to_y(*y).round() as i32).max(cy));
+                let (x1, y1) = ((to_x(*x + *w).round() as i32).min(cx + cw), (to_y(*y + *h).round() as i32).min(cy + ch));
                 if x0 >= x1 || y0 >= y1 {
                     continue;
                 }
@@ -1373,12 +1376,12 @@ fn paint_list(
                 // The backdrop is the border box's part of what is painted:
                 // the blur reads nothing outside it, nor outside the canvas.
                 let area = (
-                    ((x * scale).round() as i32).max(0),
+                    (to_x(*x).round() as i32).max(0),
                     (to_y(*y).round() as i32).max(0),
-                    (((x + w) * scale).round() as i32).min(canvas.width as i32),
+                    (to_x(*x + *w).round() as i32).min(canvas.width as i32),
                     (to_y(*y + *h).round() as i32).min((canvas.pixels.len() / canvas.width.max(1)) as i32),
                 );
-                let corners = BackdropCorners::save(canvas, [*x * scale, to_y(*y), (*x + *w) * scale, to_y(*y + *h)], radii.map(|r| r * scale), (x0, y0, x1, y1));
+                let corners = BackdropCorners::save(canvas, [to_x(*x), to_y(*y), to_x(*x + *w), to_y(*y + *h)], radii.map(|r| r * scale), (x0, y0, x1, y1));
                 // Inside a layer drawn apart (a backdrop root: filter,
                 // clip-path, mask, blend mode), the backdrop is that layer's
                 // own pixels, transparent where it has nothing (Filter
@@ -1476,11 +1479,11 @@ fn paint_list(
                 if *alpha == 0 {
                     continue;
                 }
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
-                let (x0, y0) = ((x * scale).round() as i32, to_y(*y).round() as i32);
-                let (dw, dh) = (((x + w) * scale).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
+                let (x0, y0) = (to_x(*x).round() as i32, to_y(*y).round() as i32);
+                let (dw, dh) = (to_x(*x + *w).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
                 if dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384 {
                     continue;
                 }
@@ -1499,11 +1502,11 @@ fn paint_list(
             }
             DisplayItem::Shadow { x, y, w, h, dx, dy, blur: b, spread, radii, corner_shape, color, alpha, inset } => {
                 if *inset {
-                    if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                    if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                         continue;
                     }
-                    let (x0, y0) = ((x * scale).round() as i32, to_y(*y).round() as i32);
-                    let (dw, dh) = (((x + w) * scale).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
+                    let (x0, y0) = (to_x(*x).round() as i32, to_y(*y).round() as i32);
+                    let (dw, dh) = (to_x(*x + *w).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
                     if dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192 {
                         continue;
                     }
@@ -1526,11 +1529,11 @@ fn paint_list(
                     }
                 } else {
                     let reach = b + spread.abs() + dx.abs().max(dy.abs());
-                    if to_y(*y + *h + reach) < cull_top || to_y(*y - reach) > bottom || (*x + *w + reach) * scale < cull_left || (*x - reach) * scale > cull_right {
+                    if to_y(*y + *h + reach) < cull_top || to_y(*y - reach) > bottom || to_x(*x + *w + reach) < cull_left || to_x(*x - reach) > cull_right {
                         continue;
                     }
-                    let (x0, y0) = ((x * scale).round() as i32, to_y(*y).round() as i32);
-                    let (dw, dh) = (((x + w) * scale).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
+                    let (x0, y0) = (to_x(*x).round() as i32, to_y(*y).round() as i32);
+                    let (dw, dh) = (to_x(*x + *w).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
                     if dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192 {
                         continue;
                     }
@@ -1559,11 +1562,11 @@ fn paint_list(
                 if colors.iter().all(|c| c.1 == 0) {
                     continue;
                 }
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
-                let (x0, y0) = ((x * scale).round() as i32, to_y(*y).round() as i32);
-                let (dw, dh) = (((x + w) * scale).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
+                let (x0, y0) = (to_x(*x).round() as i32, to_y(*y).round() as i32);
+                let (dw, dh) = (to_x(*x + *w).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
                 if dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384 {
                     continue;
                 }
@@ -1608,15 +1611,15 @@ fn paint_list(
                 if colors.iter().all(|c| c.1 == 0) {
                     continue;
                 }
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
                 let [t, r, b, l] = *widths;
                 // Sides of different colours meet on diagonals (CSS triangles).
                 let shown: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0).collect();
                 if shown.iter().any(|&i| colors[i] != colors[shown[0]]) {
-                    let (x0, y0) = ((x * scale).round() as i32, to_y(*y).round() as i32);
-                    let (dw, dh) = (((x + w) * scale).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
+                    let (x0, y0) = (to_x(*x).round() as i32, to_y(*y).round() as i32);
+                    let (dw, dh) = (to_x(*x + *w).round() as i32 - x0, to_y(y + h).round() as i32 - y0);
                     if dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384 {
                         continue;
                     }
@@ -1637,15 +1640,15 @@ fn paint_list(
                 if *alpha == 0 || *w <= 0.0 || *h <= 0.0 {
                     continue;
                 }
-                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || (*x + *w) * scale < cull_left || *x * scale > cull_right {
+                if to_y(*y + *h) < cull_top || to_y(*y) > bottom || to_x(*x + *w) < cull_left || to_x(*x) > cull_right {
                     continue;
                 }
                 for (rx, ry, rw, rh, rc, ra, is_dot) in gap_rule_primitives(*x, *y, *w, *h, *vertical, *style, *color, *alpha) {
                     if is_dot {
                         let rad = (rw.min(rh) * 0.5 * scale).max(0.5);
-                        let x0 = (rx * scale).round() as i32;
+                        let x0 = to_x(rx).round() as i32;
                         let y0 = to_y(ry).round() as i32;
-                        let dw = ((rx + rw) * scale).round() as i32 - x0;
+                        let dw = to_x(rx + rw).round() as i32 - x0;
                         let dh = to_y(ry + rh).round() as i32 - y0;
                         if dw > 0 && dh > 0 && dw <= 16384 && dh <= 16384 {
                             let m = scaled.mask(MaskKey::Round(dw, dh, [rad.round() as i32; 4]));
@@ -1661,12 +1664,12 @@ fn paint_list(
                 if bi.alpha == 0 || aw <= 0.0 || ah <= 0.0 {
                     continue;
                 }
-                if to_y(ay + ah) < cull_top || to_y(ay) > bottom || (ax + aw) * scale < cull_left || ax * scale > cull_right {
+                if to_y(ay + ah) < cull_top || to_y(ay) > bottom || to_x(ax + aw) < cull_left || to_x(ax) > cull_right {
                     continue;
                 }
-                let x0 = (ax * scale).round() as i32;
+                let x0 = to_x(ax).round() as i32;
                 let y0 = to_y(ay).round() as i32;
-                let dw = ((ax + aw) * scale).round() as i32 - x0;
+                let dw = to_x(ax + aw).round() as i32 - x0;
                 let dh = to_y(ay + ah).round() as i32 - y0;
                 if dw <= 0 || dh <= 0 {
                     continue;
@@ -1683,17 +1686,17 @@ fn paint_list(
             DisplayItem::Text { x, baseline, text, font, size, color, alpha } => {
                 let b = to_y(*baseline);
                 let px = size * scale;
-                if b + px * 0.3 < cull_top || b - px * 1.2 > bottom || *x * scale > cull_right {
+                if b + px * 0.3 < cull_top || b - px * 1.2 > bottom || to_x(*x) > cull_right {
                     continue;
                 }
-                fonts.get(*font).draw_display(canvas, text, x * scale, b, px, *color, *alpha);
+                fonts.get(*font).draw_display(canvas, text, to_x(*x), b, px, *color, *alpha);
             }
             DisplayItem::Image { x, y, w, h, alpha, .. }
             | DisplayItem::Svg { x, y, w, h, alpha, .. }
             | DisplayItem::Picture { x, y, w, h, alpha, .. }
             | DisplayItem::Gradient { x, y, w, h, alpha, .. } => {
-                let (x0, y0) = ((x * scale).round(), to_y(*y).round());
-                let (dw, dh) = (((x + w) * scale).round() - x0, to_y(y + h).round() - y0);
+                let (x0, y0) = (to_x(*x).round(), to_y(*y).round());
+                let (dw, dh) = (to_x(*x + *w).round() - x0, to_y(y + h).round() - y0);
                 if y0 + dh < cull_top || y0 > bottom || x0 + dw < cull_left || x0 > cull_right || dw < 1.0 || dh < 1.0 {
                     continue;
                 }
@@ -1740,7 +1743,7 @@ fn paint_list(
                     let visible = intersect((x0 as i32, y0 as i32, w as i32, h as i32), canvas.clip());
                     if visible.2 > 0 && visible.3 > 0 {
                         canvas.fill_rect(visible.0, visible.1, visible.2, visible.3, VIDEO_HOLE);
-                        let (fx, fy) = (full[0] * scale, to_y(full[1]));
+                        let (fx, fy) = (to_x(full[0]), to_y(full[1]));
                         scaled.holes.push((*node, visible, [fx, fy, full[2] * scale, full[3] * scale]));
                     }
                     scaled.place(*node, visible);
@@ -1753,8 +1756,8 @@ fn paint_list(
                             let radii = radii.map(|r| (r * scale).round() as i32);
                             return scaled.cropped(preview, Source::Node(*node), (w, h), [0, 0, w as i32, h as i32], radii, scale);
                         }
-                        let (fx, fy) = ((full[0] * scale).round(), to_y(full[1]).round());
-                        let (fw, fh) = (((full[0] + full[2]) * scale).round() - fx, to_y(full[1] + full[3]).round() - fy);
+                        let (fx, fy) = (to_x(full[0]).round(), to_y(full[1]).round());
+                        let (fw, fh) = (to_x(full[0] + full[2]).round() - fx, to_y(full[1] + full[3]).round() - fy);
                         let whole = (fw.clamp(1.0, 16384.0) as u32, fh.clamp(1.0, 16384.0) as u32);
                         let crop = [(x0 - fx) as i32, (y0 - fy) as i32, w as i32, h as i32];
                         let radii = radii.map(|r| (r * scale).round() as i32);
@@ -1832,17 +1835,17 @@ fn paint_list(
                 }
             }
             DisplayItem::Backgrounds { paint, items, mask, .. } => {
-                if to_y(paint[1] + paint[3]) < cull_top || to_y(paint[1]) > bottom || (paint[0] + paint[2]) * scale < cull_left || paint[0] * scale > cull_right {
+                if to_y(paint[1] + paint[3]) < cull_top || to_y(paint[1]) > bottom || to_x(paint[0] + paint[2]) < cull_left || to_x(paint[0]) > cull_right {
                     continue;
                 }
                 match mask {
-                    None => paint_list(canvas, fonts, items, images, scaled, scroll.get(), scale, content, clips),
-                    Some(m) => paint_masked(canvas, items, m, *paint, images, scaled, scroll.get(), scale, top),
+                    None => paint_list(canvas, fonts, items, images, scaled, scroll_x.get(), scroll.get(), scale, content, clips),
+                    Some(m) => paint_masked(canvas, items, m, *paint, images, scaled, scroll_x.get(), scroll.get(), scale, top),
                 }
             }
             DisplayItem::PushClip { x, y, w, h, radii, corner_shape, .. } => {
-                let (x0, y0) = ((x * scale).round(), to_y(*y).round());
-                let (x1, y1) = (((x + w) * scale).round(), to_y(y + h).round());
+                let (x0, y0) = (to_x(*x).round(), to_y(*y).round());
+                let (x1, y1) = (to_x(*x + *w).round(), to_y(y + h).round());
                 let rect_clip = (x0.clamp(-1e6, 1e6) as i32, y0.clamp(-1e6, 1e6) as i32, (x1 - x0).clamp(0.0, 2e6) as i32, (y1 - y0).clamp(0.0, 2e6) as i32);
                 let clip = intersect(clips.last().copied().unwrap_or(content), rect_clip);
                 if clip.2 <= 0 || clip.3 <= 0 {
@@ -1880,7 +1883,7 @@ fn paint_list(
                                 if next < items.len() {
                                     next += 1;
                                 }
-                                paint_list(canvas, fonts, inner, images, scaled, 0.0, scale, content, &mut Vec::new());
+                                paint_list(canvas, fonts, inner, images, scaled, 0.0, 0.0, scale, content, &mut Vec::new());
                                 canvas.set_clip(Some(clips.last().copied().unwrap_or(content)));
                             }
                             _ => {
@@ -1940,26 +1943,32 @@ fn paint_list(
                 }
                 let inner = &items[next..end.min(items.len())];
                 next = end + 1;
-                paint_list(canvas, fonts, inner, images, scaled, 0.0, scale, content, &mut Vec::new());
+                paint_list(canvas, fonts, inner, images, scaled, 0.0, 0.0, scale, content, &mut Vec::new());
                 canvas.set_clip(Some(clips.last().copied().unwrap_or(content)));
             }
             DisplayItem::PushScroll { node, baked, multiplier, .. } => {
-                let dy = if multiplier.y != 0.0 {
+                let (dx, dy) = if multiplier.x != 0.0 || multiplier.y != 0.0 {
                     if let Some(live) = images.element_scroll.and_then(|m| m.get(node)) {
-                        (live.y - baked.y) * multiplier.y
+                        ((live.x - baked.x) * multiplier.x, (live.y - baked.y) * multiplier.y)
                     } else {
-                        0.0
+                        (0.0, 0.0)
                     }
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
-                scroll_stack.push(dy);
+                scroll_stack.push((dx, dy));
+                if dx != 0.0 {
+                    scroll_x.set(scroll_x.get() - dx);
+                }
                 if dy != 0.0 {
                     scroll.set(scroll.get() - dy);
                 }
             }
             DisplayItem::PopScroll => {
-                if let Some(dy) = scroll_stack.pop() {
+                if let Some((dx, dy)) = scroll_stack.pop() {
+                    if dx != 0.0 {
+                        scroll_x.set(scroll_x.get() + dx);
+                    }
                     if dy != 0.0 {
                         scroll.set(scroll.get() + dy);
                     }
@@ -2218,8 +2227,8 @@ fn lookup_tile<'a>(src: &TileSource, images: &'a PageImages<'a>, scaled: &'a Sca
 /// drawn only where the mask tiles are opaque (their alphas add up like
 /// `mask-composite: add`). `paint` is the border box, in CSS pixels.
 #[allow(clippy::too_many_arguments)]
-fn paint_masked(canvas: &mut Canvas, items: &[DisplayItem], m: &slop_layout::MaskFill, paint: [f32; 4], images: &PageImages, scaled: &mut ScaledImages, scroll_y: f32, scale: f32, top: f32) {
-    let to_device = |x: f32, y: f32| (x * scale, top + (y - scroll_y) * scale);
+fn paint_masked(canvas: &mut Canvas, items: &[DisplayItem], m: &slop_layout::MaskFill, paint: [f32; 4], images: &PageImages, scaled: &mut ScaledImages, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
+    let to_device = |x: f32, y: f32| ((x - scroll_x) * scale, top + (y - scroll_y) * scale);
     // The part of the border box that can show: inside it and the clip.
     let (px0, py0) = to_device(paint[0], paint[1]);
     let (px1, py1) = to_device(paint[0] + paint[2], paint[1] + paint[3]);
@@ -3991,11 +4000,11 @@ impl PreparedPlane3d {
         Some((z_fwd / w_fwd, [acc[0], acc[1], acc[2], a]))
     }
 
-    fn composite_into(&self, canvas: &mut Canvas, scroll_y: f32, scale: f32, top: f32) {
+    fn composite_into(&self, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
         for py in self.y0..self.y1 {
             let dy_doc = scroll_y + (py as f32 + 0.5 - top) / scale;
             for px in self.x0..self.x1 {
-                let dx_doc = (px as f32 + 0.5) / scale;
+                let dx_doc = scroll_x + (px as f32 + 0.5) / scale;
                 if let Some((_, rgba)) = self.sample_at(dx_doc, dy_doc, scale) {
                     let dst = &mut canvas.pixels[py as usize * canvas.width + px as usize];
                     composite_pixel(dst, rgba[0], rgba[1], rgba[2], rgba[3], self.blend_mode);
@@ -4015,6 +4024,7 @@ fn prepare_plane_3d(
     t: &slop_layout::Transform,
     images: &PageImages,
     scaled: &mut ScaledImages,
+    scroll_x: f32,
     scroll_y: f32,
     scale: f32,
     top: f32,
@@ -4052,8 +4062,9 @@ fn prepare_plane_3d(
     let h_inv = inv3(&h_mat)?;
     let pad = 2.0 + t.filter.as_deref().map_or(0.0, |ops| filter_pad_css(ops, bounds[2], bounds[3]));
     let [bx_raw, by_raw, bw, bh] = bounds;
+    let device_x = (bx_raw - scroll_x) * scale;
     let device_y = top + (by_raw - scroll_y) * scale;
-    let (snap_x, snap_y) = (((bx_raw * scale).round() - bx_raw * scale) / scale, (device_y.round() - device_y) / scale);
+    let (snap_x, snap_y) = ((device_x.round() - device_x) / scale, (device_y.round() - device_y) / scale);
     let (bx, by) = (bx_raw + snap_x, by_raw + snap_y);
     let (w, h) = (((bw + 2.0 * pad) * scale).ceil().max(0.0) as usize, ((bh + 2.0 * pad) * scale).ceil().max(0.0) as usize);
     if w == 0 || h == 0 || w * h > 4_000_000 {
@@ -4076,7 +4087,7 @@ fn prepare_plane_3d(
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for [vx, vy, vw] in &clipped {
-        let dx = (vx / vw) * scale;
+        let dx = (vx / vw - scroll_x) * scale;
         let dy = top + (vy / vw - scroll_y) * scale;
         min_x = min_x.min(dx);
         max_x = max_x.max(dx);
@@ -4103,7 +4114,7 @@ fn prepare_plane_3d(
     layer.clear(VIDEO_HOLE);
     scaled.in_layer += 1;
     let whole = (0, 0, w as i32, h as i32);
-    paint_list(&mut layer, fonts, &shifted, images, scaled, by - pad, scale, whole, &mut vec![whole]);
+    paint_list(&mut layer, fonts, &shifted, images, scaled, 0.0, by - pad, scale, whole, &mut vec![whole]);
     scaled.in_layer -= 1;
     if layer.pixels.iter().all(|&p| p == VIDEO_HOLE) {
         for item in items {
@@ -4181,13 +4192,14 @@ fn paint_plane_3d(
     t: &slop_layout::Transform,
     images: &PageImages,
     scaled: &mut ScaledImages,
+    scroll_x: f32,
     scroll_y: f32,
     scale: f32,
     top: f32,
     clip: Clip,
 ) {
-    if let Some(plane) = prepare_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_y, scale, top, clip, 0) {
-        plane.composite_into(canvas, scroll_y, scale, top);
+    if let Some(plane) = prepare_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_x, scroll_y, scale, top, clip, 0) {
+        plane.composite_into(canvas, scroll_x, scroll_y, scale, top);
     }
 }
 
@@ -4356,7 +4368,7 @@ fn composite_pixel(dst: &mut u32, sr: f32, sg: f32, sb: f32, sa: f32, mode: slop
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[DisplayItem], t: &slop_layout::Transform, images: &PageImages, scaled: &mut ScaledImages, scroll_y: f32, scale: f32, top: f32, clip: Clip) {
+fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[DisplayItem], t: &slop_layout::Transform, images: &PageImages, scaled: &mut ScaledImages, scroll_x: f32, scroll_y: f32, scale: f32, top: f32, clip: Clip) {
     if !has_drawable_items(items) {
         return;
     }
@@ -4375,6 +4387,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                 plane.template,
                 images,
                 scaled,
+                scroll_x,
                 scroll_y,
                 scale,
                 top,
@@ -4388,7 +4401,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             return;
         }
         if prepared.len() == 1 {
-            prepared[0].composite_into(canvas, scroll_y, scale, top);
+            prepared[0].composite_into(canvas, scroll_x, scroll_y, scale, top);
             return;
         }
         // Per-pixel Z-sorted compositing across all planes in this 3D rendering
@@ -4424,7 +4437,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             let dy_doc = scroll_y + (py as f32 + 0.5 - top) / scale;
             let row_off = py as usize * canvas.width;
             for px in row_x0..row_x1 {
-                let dx_doc = (px as f32 + 0.5) / scale;
+                let dx_doc = scroll_x + (px as f32 + 0.5) / scale;
                 frags.clear();
                 for &idx in &active {
                     let p = &prepared[idx];
@@ -4464,7 +4477,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     if t.matrix3d.is_some() || t.backface_hidden {
         let m_doc = transform_doc_matrix(t);
         let bounds = effective_transform_bounds(items, t.bounds);
-        paint_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_y, scale, top, clip);
+        paint_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_x, scroll_y, scale, top, clip);
         return;
     }
     let group_opacity = t.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -4481,20 +4494,34 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     // boxes are, and transformed from there: its content and origin move
     // together, so a half turn of a box at y = 10.4 stays sharp.
     let [bx, by, bw, bh] = effective_transform_bounds(items, t.bounds);
+    let device_x = (bx - scroll_x) * scale;
     let device_y = top + (by - scroll_y) * scale;
-    let (snap_x, snap_y) = (((bx * scale).round() - bx * scale) / scale, (device_y.round() - device_y) / scale);
+    let (snap_x, snap_y) = ((device_x.round() - device_x) / scale, (device_y.round() - device_y) / scale);
     let (bx, by) = (bx + snap_x, by + snap_y);
     let (origin_x, origin_y) = (t.origin[0] + snap_x, t.origin[1] + snap_y);
     let (w, h) = (((bw + 2.0 * pad) * scale).ceil().max(0.0) as usize, ((bh + 2.0 * pad) * scale).ceil().max(0.0) as usize);
     if det.abs() < 1e-6 {
         return; // flattened to nothing (scale(0))
     }
-    if w == 0 || h == 0 || w * h > 4_000_000 {
+    // Pure 2D translation without opacity/filter/shadow/clip-path: paint
+    // directly onto `canvas` with zero scratch buffer allocation or resampling.
+    let pure_translate = !has_filter_ops
+        && group_opacity >= 0.999
+        && t.blend_mode == slop_style::BlendMode::Normal
+        && t.clip_polygon.is_none()
+        && t.mask.is_none()
+        && (m_a - 1.0).abs() < 1e-6
+        && m_b.abs() < 1e-6
+        && m_c.abs() < 1e-6
+        && (m_d - 1.0).abs() < 1e-6
+        && !has_blended_descendant(items)
+        && !items.iter().any(|i| matches!(i, DisplayItem::PushFixed));
+    if !pure_translate && (w == 0 || h == 0 || w * h > 4_000_000) {
         let mut clips = vec![clip];
-        return paint_list(canvas, fonts, items, images, scaled, scroll_y, scale, clip, &mut clips);
+        return paint_list(canvas, fonts, items, images, scaled, scroll_x, scroll_y, scale, clip, &mut clips);
     }
     // Where the box's corners land on the target, to bound the work.
-    let to_device = |x: f32, y: f32| (x * scale, top + (y - scroll_y) * scale);
+    let to_device = |x: f32, y: f32| ((x - scroll_x) * scale, top + (y - scroll_y) * scale);
     let (ox, oy) = to_device(origin_x, origin_y);
     let (sx0, sy0) = to_device(bx - pad, by - pad);
     let (tx_dev, ty_dev) = (t.translate[0] * scale, t.translate[1] * scale);
@@ -4510,32 +4537,23 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         return;
     }
 
-    // Pure 2D translation without opacity/filter/shadow/clip-path: paint
-    // directly onto `canvas` with zero scratch buffer allocation or resampling.
-    let pure_translate = !has_filter_ops
-        && group_opacity >= 0.999
-        && t.blend_mode == slop_style::BlendMode::Normal
-        && t.clip_polygon.is_none()
-        && t.mask.is_none()
-        && (m_a - 1.0).abs() < 1e-6
-        && m_b.abs() < 1e-6
-        && m_c.abs() < 1e-6
-        && (m_d - 1.0).abs() < 1e-6
-        && !has_blended_descendant(items)
-        && !items.iter().any(|i| matches!(i, DisplayItem::PushFixed));
     if pure_translate {
-        let shifted: Vec<DisplayItem> = items
-            .iter()
-            .map(|i| {
-                let mut i = i.clone();
-                i.translate(t.translate[0], t.translate[1]);
-                i
-            })
-            .collect();
         let content_rect = (0, top as i32, canvas.width as i32, canvas.height as i32 - top as i32);
         let mut clips = vec![(cx0, cy0, cx1 - cx0, cy1 - cy0)];
         canvas.set_clip(Some((cx0, cy0, cx1 - cx0, cy1 - cy0)));
-        paint_list(canvas, fonts, &shifted, images, scaled, scroll_y, scale, content_rect, &mut clips);
+        if !items.iter().any(|i| matches!(i, DisplayItem::PushSticky { .. })) {
+            paint_list(canvas, fonts, items, images, scaled, scroll_x - t.translate[0], scroll_y - t.translate[1], scale, content_rect, &mut clips);
+        } else {
+            let shifted: Vec<DisplayItem> = items
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    i.translate(t.translate[0], t.translate[1]);
+                    i
+                })
+                .collect();
+            paint_list(canvas, fonts, &shifted, images, scaled, scroll_x, scroll_y, scale, content_rect, &mut clips);
+        }
         return;
     }
 
@@ -4582,7 +4600,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     for &(i, p) in own_backdrop.iter().flatten() {
         layer.pixels[i] = p;
     }
-    paint_list(&mut layer, fonts, &shifted, images, scaled, by - pad, scale, whole, &mut vec![whole]);
+    paint_list(&mut layer, fonts, &shifted, images, scaled, 0.0, by - pad, scale, whole, &mut vec![whole]);
     scaled.in_layer -= 1;
     // If nothing actually painted into the scratch layer, skip filter and resampling.
     if layer.pixels.iter().all(|&p| p == VIDEO_HOLE) {
@@ -6950,5 +6968,59 @@ mod video_hole_tests {
         assert!((r as i32 - 127).abs() <= 2 && (g as i32 - 127).abs() <= 2 && b >= 253, "got rgb=({r},{g},{b})");
         // Untouched outside translated rect.
         assert_eq!(canvas.pixels[22 * 300 + 22], 0xffffff);
+    }
+
+    #[test]
+    fn horizontal_push_scroll_and_pure_translate_shift_x_and_y() {
+        let mut live = HashMap::new();
+        live.insert(7, slop_layout::ScrollOffset::new(40.0, 15.0));
+        let items = vec![
+            DisplayItem::PushClip { x: 10.0, y: 10.0, w: 120.0, h: 80.0, radii: [0.0; 4], corner_shape: [1.0; 4], positioned: false },
+            DisplayItem::PushScroll {
+                node: 7,
+                baked: slop_layout::ScrollOffset::default(),
+                multiplier: slop_layout::ScrollOffset::new(-1.0, -1.0),
+                positioned: false,
+            },
+            DisplayItem::Rect { x: 60.0, y: 30.0, w: 30.0, h: 20.0, color: 0xff0000, alpha: 255, node: None },
+            DisplayItem::PopScroll,
+            DisplayItem::PopClip,
+            // Pure 2D translate layer painted via direct zero-clone scroll_x/scroll_y offset.
+            DisplayItem::PushTransform(slop_layout::Transform {
+                node: None,
+                owner: Some(9),
+                bounds: [150.0, 20.0, 30.0, 20.0],
+                origin: [165.0, 30.0],
+                matrix: [1.0, 0.0, 0.0, 1.0],
+                matrix3d: None,
+                translate: [12.0, 18.0],
+                opacity: None,
+                filter: None,
+                blur: 0.0,
+                shadow: None,
+                blend_mode: slop_style::BlendMode::Normal,
+                clip_polygon: None,
+                mask: None,
+                preserve_3d: false,
+                backface_hidden: false,
+                parent_persp: None,
+            }),
+            DisplayItem::Rect { x: 150.0, y: 20.0, w: 30.0, h: 20.0, color: 0x00aa00, alpha: 255, node: None },
+            DisplayItem::PopTransform,
+        ];
+        let mut canvas = Canvas::new(300, 200);
+        canvas.clear(0xffffff);
+        let mut fonts = FontLibrary::new();
+        let mut scaled = ScaledImages::default();
+        let content = (0, 0, 300, 200);
+        canvas.set_clip(Some(content));
+        let images = PageImages { element_scroll: Some(&live), ..PageImages::default() };
+        paint_items(&mut canvas, &mut fonts, &items, &images, &mut scaled, 0.0, 1.0, content);
+        // Scrolled red rect moved from (60, 30)..(90, 50) by (-40, -15) -> (20, 15)..(50, 35).
+        assert_eq!(canvas.pixels[25 * 300 + 35], 0xff0000);
+        assert_eq!(canvas.pixels[40 * 300 + 75], 0xffffff);
+        // Pure-translated green rect moved from (150, 20)..(180, 40) by (+12, +18) -> (162, 38)..(192, 58).
+        assert_eq!(canvas.pixels[48 * 300 + 175], 0x00aa00);
+        assert_eq!(canvas.pixels[25 * 300 + 155], 0xffffff);
     }
 }

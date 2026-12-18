@@ -6345,16 +6345,12 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             let found = std::iter::successors(Some(hit_node), |&n| page.dom.parent(n))
                                 .find_map(|anc| crate::element_scroll_step(&layout.scrollers, &state.element_scroll, anc, dx, dy).map(|to| (anc, to)));
                             if let Some((anc, next)) = found {
-                                let prev = state.element_scroll.get(&anc).copied().unwrap_or_default();
-                                let baked = layout.baked_scroll.get(&anc).copied().unwrap_or_default();
-                                let fast_vertical = (next.x - prev.x).abs() < 0.01
-                                    && (next.x - baked.x).abs() < 0.01
-                                    && layout.sticky.is_empty();
+                                let fast_scroll = !layout.inner_stickies.keys().any(|&(sc, _)| sc == anc);
                                 state.element_scroll.insert(anc, next);
                                 if state.live {
                                     let _ = state.send_page_event(PageEvent::ElementScrolled(anc, next));
                                 }
-                                if fast_vertical {
+                                if fast_scroll {
                                     state.element_scroll_needs_relayout = true;
                                     state.last_scroll_input = Some(Instant::now());
                                     state.needs_paint = true;
@@ -6996,17 +6992,13 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                 }
                 RendererWake::ElementScroll { navigation_id, node, to } => {
                     if navigation_id == state.navigation_id && state.script_dom_shown(node) {
-                        let prev = state.element_scroll.get(&node).copied().unwrap_or_default();
-                        let fast_vertical = node != slop_html::Document::ROOT
+                        let fast_scroll = node != slop_html::Document::ROOT
                             && state.layout.as_ref().is_some_and(|layout| {
-                                let baked = layout.baked_scroll.get(&node).copied().unwrap_or_default();
                                 layout.scrollers.contains_key(&node)
-                                    && (to.x - prev.x).abs() < 0.01
-                                    && (to.x - baked.x).abs() < 0.01
-                                    && layout.sticky.is_empty()
+                                    && !layout.inner_stickies.keys().any(|&(sc, _)| sc == node)
                             });
                         state.element_scroll.insert(node, to);
-                        if fast_vertical {
+                        if fast_scroll {
                             state.element_scroll_needs_relayout = true;
                             state.needs_paint = true;
                             state.full_paint = true;

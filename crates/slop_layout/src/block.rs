@@ -798,6 +798,7 @@ impl<'b> Engine<'_, 'b> {
         let compositor_layer = (s.compositor_transform || s.layer_opacity.is_some()) && b.node.is_some();
         let own_plane_override = my_p3d_bf_hidden && !s.backface_hidden;
         let transformed = (s.has_transform()
+            || s.will_change_transform
             || s.preserve_3d
             || s.backface_hidden
             || own_plane_override
@@ -2773,12 +2774,14 @@ impl<'b> Engine<'_, 'b> {
                     || s.mix_blend_mode != slop_style::BlendMode::Normal
                     || has_clip_polygon
                     || mask_group
-                    || compositor_layer;
+                    || compositor_layer
+                    || s.will_change_transform;
+                let unbaked_translate = s.compositor_transform || s.will_change_transform;
                 // Pure 2D translation needs no offscreen raster layer;
                 // `self.translate(start, end, tx, ty)` moves it directly without clipping children.
-                // Keep the `Transform` layer for elements with CSS transitions so
-                // paint-only hover updates (e.g. `scale(1) -> scale(0.9)`) can
-                // always patch `tr.matrix` in-place without missing the layer.
+                // Keep the `Transform` layer for elements with CSS transitions or
+                // `will-change: transform` so paint-only updates can patch
+                // `tr.matrix` / `tr.translate` in-place without relayout.
                 let pure_2d_translate = matrix3d.is_none()
                     && is_2d_linear_identity
                     && !eff_preserve_3d
@@ -2787,14 +2790,18 @@ impl<'b> Engine<'_, 'b> {
                     && !has_fx
                     && s.transition_raw.is_none();
                 if let Some((tx, ty)) = composed_2d_translate {
-                    if !s.compositor_transform && !used_matrix3d {
+                    if !unbaked_translate && !used_matrix3d {
                         used_matrix3d = true;
                         deferred_2d_translate = Some((tx, ty));
                     }
                 }
                 if !pure_2d_translate {
-                    let translate = if s.compositor_transform {
-                        s.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(tf_ref_w), ty.resolve(tf_ref_h)])
+                    let translate = if unbaked_translate && !used_matrix3d {
+                        if let Some((tx, ty)) = composed_2d_translate {
+                            [tx, ty]
+                        } else {
+                            s.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(tf_ref_w), ty.resolve(tf_ref_h)])
+                        }
                     } else {
                         [0.0, 0.0]
                     };
@@ -2845,7 +2852,7 @@ impl<'b> Engine<'_, 'b> {
         if let Some((tx, ty)) = deferred_2d_translate {
             let end = self.mark();
             self.translate(start, end, tx, ty);
-        } else if !s.compositor_transform && !used_matrix3d
+        } else if !(s.compositor_transform || s.will_change_transform) && !used_matrix3d
             && let Some((tx, ty)) = &s.translate
         {
             // A transform's translation moves the box like relative positioning;

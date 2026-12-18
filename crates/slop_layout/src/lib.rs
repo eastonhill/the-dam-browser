@@ -1740,7 +1740,7 @@ impl LayoutResult {
     ) -> Result<PaintUpdateDamage, &'static str> {
         let mut changed: HashMap<NodeId, (Color, Color, f32, bool)> = HashMap::new();
         let mut border_nodes: HashMap<NodeId, ([(u32, u8); 4], bool)> = HashMap::new();
-        let mut tf_nodes: HashMap<NodeId, &ComputedStyle> = HashMap::new();
+        let mut tf_nodes: HashMap<NodeId, (&ComputedStyle, bool)> = HashMap::new();
         for &raw_root in roots {
             let shallow = raw_root & slop_style::SHALLOW_ROOT != 0;
             let root = raw_root & !slop_style::SHALLOW_ROOT;
@@ -1787,6 +1787,8 @@ impl LayoutResult {
                         let tf_changed = o.transform != nw.transform
                             || o.transform_prop_ops != nw.transform_prop_ops
                             || o.combined_transform_ops != nw.combined_transform_ops
+                            || o.translate != nw.translate
+                            || o.own_translate != nw.own_translate
                             || o.own_scale != nw.own_scale
                             || o.own_rotate != nw.own_rotate;
                         let complex_changed = o.visible != nw.visible
@@ -1808,8 +1810,6 @@ impl LayoutResult {
                             || o.perspective != nw.perspective
                             || o.perspective_origin != nw.perspective_origin
                             || o.backface_hidden != nw.backface_hidden
-                            || o.translate != nw.translate
-                            || o.own_translate != nw.own_translate
                             || o.preserve_3d != nw.preserve_3d
                             || o.outline_color != nw.outline_color
                             || o.outline_style != nw.outline_style
@@ -1818,11 +1818,16 @@ impl LayoutResult {
                             return Err("complex_prop");
                         }
                         if tf_changed {
+                            let unbaked = (o.compositor_transform && nw.compositor_transform)
+                                || (o.will_change_transform && nw.will_change_transform);
+                            let tl_changed = o.translate != nw.translate || o.own_translate != nw.own_translate;
                             if o.transform_3d.is_some()
                                 || nw.transform_3d.is_some()
                                 || o.preserve_3d
                                 || nw.preserve_3d
-                                || o.has_transform() != nw.has_transform()
+                                || o.motion.is_some()
+                                || nw.motion.is_some()
+                                || (!unbaked && o.has_transform() != nw.has_transform())
                                 || o.transform_origin != nw.transform_origin
                                 || o.transform_origin_z != nw.transform_origin_z
                                 || o.transform_box != nw.transform_box
@@ -1832,7 +1837,10 @@ impl LayoutResult {
                             {
                                 return Err("tf_structure_or_3d");
                             }
-                            tf_nodes.insert(n, nw);
+                            if tl_changed && !unbaked {
+                                return Err("tf_baked_translate");
+                            }
+                            tf_nodes.insert(n, (nw, unbaked));
                         }
                         if !bg_changed && !fg_changed && !op_changed && !border_changed {
                             continue;
@@ -1891,7 +1899,7 @@ impl LayoutResult {
         // transform node has a `PushLayer { transform: Some(tr) }` in `self.items`.
         let mut need_bg_count = changed.values().filter(|v| v.3).count();
         let mut need_border_count = border_nodes.values().filter(|v| v.1).count();
-        let mut resolved_tf: HashMap<NodeId, [f32; 4]> = HashMap::new();
+        let mut resolved_tf: HashMap<NodeId, ([f32; 4], [f32; 2])> = HashMap::new();
         if !tf_nodes.is_empty() && anchor::any(doc, new_styles) {
             return Err("tf_anchor_geometry");
         }
@@ -1921,21 +1929,34 @@ impl LayoutResult {
                         if !tf_nodes.is_empty() =>
                     {
                         if let Some(owner) = tr.owner
-                            && let Some(&nw) = tf_nodes.get(&owner)
+                            && let Some(&(nw, unbaked)) = tf_nodes.get(&owner)
                         {
-                            if tr.matrix3d.is_some() || tr.translate != [0.0, 0.0] {
+                            if tr.matrix3d.is_some() {
+                                return Err("tf_layer_3d");
+                            }
+                            if !unbaked && tr.translate != [0.0, 0.0] {
                                 return Err("tf_layer_3d_or_translate");
                             }
-                            let new_m = match nw.resolve_transform_4x4(tr.bounds[2], tr.bounds[3]) {
-                                None => nw.transform.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                            let (new_m, new_tl) = match nw.resolve_transform_4x4(tr.bounds[2], tr.bounds[3]) {
+                                None => (
+                                    nw.transform.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                                    if unbaked {
+                                        nw.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(tr.bounds[2]), ty.resolve(tr.bounds[3])])
+                                    } else {
+                                        [0.0, 0.0]
+                                    },
+                                ),
                                 Some(m) => {
-                                    if !slop_style::is_matrix_2d(&m) || m[12].abs() > 1e-4 || m[13].abs() > 1e-4 {
+                                    if !slop_style::is_matrix_2d(&m) {
+                                        return Err("tf_resolved_3d");
+                                    }
+                                    if !unbaked && (m[12].abs() > 1e-4 || m[13].abs() > 1e-4) {
                                         return Err("tf_resolved_3d_or_translate");
                                     }
-                                    [m[0], m[1], m[4], m[5]]
+                                    ([m[0], m[1], m[4], m[5]], if unbaked { [m[12], m[13]] } else { [0.0, 0.0] })
                                 }
                             };
-                            if resolved_tf.insert(owner, new_m).is_some() {
+                            if resolved_tf.insert(owner, (new_m, new_tl)).is_some() {
                                 return Err("tf_fragmented");
                             }
                         }
@@ -1965,11 +1986,12 @@ impl LayoutResult {
                 DisplayItem::PushLayer { transform: Some(tr), .. }
                 | DisplayItem::PushTransform(tr) => {
                     if let Some(owner) = tr.owner
-                        && let Some(&m) = resolved_tf.get(&owner)
-                        && tr.matrix != m
+                        && let Some(&(m, tl)) = resolved_tf.get(&owner)
+                        && (tr.matrix != m || tr.translate != tl)
                     {
                         let before = transform_rect(tr.bounds, transform_doc_matrix(tr));
                         tr.matrix = m;
+                        tr.translate = tl;
                         let after_m = transform_doc_matrix(tr);
                         let after = transform_rect(tr.bounds, after_m);
                         any_item_changed = true;
