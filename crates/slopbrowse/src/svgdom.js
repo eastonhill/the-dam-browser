@@ -993,18 +993,20 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     // A DOMMatrix whose a..f are the transform's: changing it makes the transform a matrix.
     function liveMatrix(s) {
       const mat = new DOMMatrix();
-      const read = () => { const m = itemValue(s).m; return [m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1]; };
-      const write = arr => {
+      const arr = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      const write = a => {
         if (s.ro || (s.list && s.list.ro)) throw readOnlyError();
-        const v = { type: 1, m: [arr[0], arr[1], arr[4], arr[5], arr[12], arr[13]].map(x => Math.fround(+x)), angle: 0, cx: 0, cy: 0 };
+        const v = { type: 1, m: [a[0], a[1], a[4], a[5], a[12], a[13]].map(x => Math.fround(+x)), angle: 0, cx: 0, cy: 0 };
         itemSet(s, v);
       };
+      const proxy = new Proxy(arr, { set(t, p, v) { t[p] = v; write(t); return true; } });
       Object.defineProperty(mat, '_m', {
         get() {
-          const arr = read();
-          return new Proxy(arr, { set(t, p, v) { t[p] = v; write(t); return true; } });
+          const m = itemValue(s).m;
+          arr[0] = m[0]; arr[1] = m[1]; arr[4] = m[2]; arr[5] = m[3]; arr[12] = m[4]; arr[13] = m[5];
+          return proxy;
         },
-        set(arr) { write(Array.from(arr)); },
+        set(a) { write(Array.from(a)); },
         configurable: true,
       });
       return mat;
@@ -2023,12 +2025,23 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       return v ? lengthToUser(v, el, dir) : null;
     }
     // The element's geometry as a path (SVG 2 §10 "equivalent path").
+    const shapePathCache = new WeakMap();
     function pathOf(el) {
+      const localName = el.localName;
+      let cacheVer = -1;
+      if (localName !== 'path' && domVersion) {
+        const svg = outermostSvg(el);
+        if (!svg || collectAnims(svg).length === 0) {
+          cacheVer = domVersion();
+          const c = shapePathCache.get(el);
+          if (c && c.ver === cacheVer) return c.path;
+        }
+      }
       const path = new Path();
       const L = (attr, dir) => { const v = lengthOf(el, attr, dir); return v === null ? 0 : v; };
       const line = (a, b) => path.add(new Segment('L', { p0: a, p1: b }));
       const arc = (a, rx, ry, b) => path.add(arcSegment(a, rx, ry, 0, false, true, b));
-      switch (el.localName) {
+      switch (localName) {
         case 'path': {
           const animD = smilSampleAttr(el, 'd', 'path', {});
           if (animD !== undefined) return parsePathData(animD);
@@ -2069,7 +2082,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           line([x, y + h - ry], [x, y + ry]);
           if (rx && ry) arc([x, y + ry], rx, ry, [x + rx, y]);
           path.subpaths[0].closed = true;
-          return path;
+          break;
         }
         case 'circle': case 'ellipse': {
           const cx = L('cx', 'x'), cy = L('cy', 'y');
@@ -2082,29 +2095,30 @@ Object.defineProperty(globalThis, '__svgDomModule', {
             if (rx === null) rx = ry; if (ry === null) ry = rx;
             rx = rx || 0; ry = ry || 0;
           }
-          if (!(rx > 0 && ry > 0)) return path;
+          if (!(rx > 0 && ry > 0)) break;
           path.move([cx + rx, cy]);
           arc([cx + rx, cy], rx, ry, [cx, cy + ry]);
           arc([cx, cy + ry], rx, ry, [cx - rx, cy]);
           arc([cx - rx, cy], rx, ry, [cx, cy - ry]);
           arc([cx, cy - ry], rx, ry, [cx + rx, cy]);
           path.subpaths[0].closed = true;
-          return path;
+          break;
         }
         case 'line': {
           const a = [L('x1', 'x'), L('y1', 'y')], b = [L('x2', 'x'), L('y2', 'y')];
           path.move(a); line(a, b);
-          return path;
+          break;
         }
         case 'polyline': case 'polygon': {
           const pts = parsePoints(el.getAttribute('points') || '');
-          if (!pts.length) return path;
+          if (!pts.length) break;
           path.move(pts[0]);
           for (let i = 1; i < pts.length; i++) line(pts[i - 1], pts[i]);
           if (el.localName === 'polygon') { line(pts[pts.length - 1], pts[0]); path.subpaths[0].closed = true; }
-          return path;
+          break;
         }
       }
+      if (cacheVer >= 0) shapePathCache.set(el, { ver: cacheVer, path });
       return path;
     }
     function windingAt(polys, x, y) {

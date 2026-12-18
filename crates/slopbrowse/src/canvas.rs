@@ -4268,10 +4268,172 @@ impl Canvas2D {
     fn try_cpu_fill_device_rect(&mut self, ax0: f32, ay0: f32, ax1: f32, ay1: f32, brush: &Brush) -> bool {
         if self.shadow.is_some()
             || !self.filters.is_empty()
-            || !matches!(brush.op, Composite::SourceOver)
             || !(brush.alpha > 0.0)
         {
             return false;
+        }
+        // Direct CPU fast path for non-SourceOver composite modes that do not affect pixels outside
+        // the shape (Multiply, Screen, SourceAtop, DestinationOut, DestinationOver, Lighter, Xor,
+        // Overlay, Darken, Lighten, etc.) with solid Paint::Color and a simple rect clip.
+        if !matches!(brush.op, Composite::SourceOver) {
+            if matches!(
+                brush.op,
+                Composite::Clear
+                    | Composite::SourceIn
+                    | Composite::SourceOut
+                    | Composite::DestinationIn
+                    | Composite::DestinationAtop
+                    | Composite::Copy
+            ) {
+                return false;
+            }
+            let Paint::Color(src) = brush.paint else { return false };
+            let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else {
+                return false;
+            };
+            self.ensure_cpu();
+            self.cpu_dirty_for_gpu = true;
+            self.gpu_clear_first = false;
+            let (w, h) = (self.width(), self.height());
+            let cx0 = ax0.max(clip_x0).min(clip_x1).max(0.0).min(w as f32);
+            let cy0 = ay0.max(clip_y0).min(clip_y1).max(0.0).min(h as f32);
+            let cx1 = ax1.max(clip_x0).min(clip_x1).max(0.0).min(w as f32);
+            let cy1 = ay1.max(clip_y0).min(clip_y1).max(0.0).min(h as f32);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                return true;
+            }
+            let fx0 = (cx0.floor() as usize).min(w);
+            let fy0 = (cy0.floor() as usize).min(h);
+            let fx1 = (cx1.ceil() as usize).min(w);
+            let fy1 = (cy1.ceil() as usize).min(h);
+            let ix0 = (cx0.ceil() as usize).min(fx1);
+            let iy0 = (cy0.ceil() as usize).min(fy1);
+            let ix1 = (cx1.floor() as usize).max(ix0).min(fx1);
+            let iy1 = (cy1.floor() as usize).max(iy0).min(fy1);
+            let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+            let rgba = &mut self.image.rgba;
+            if iy0 < iy1 && ix0 < ix1 {
+                match brush.op {
+                    Composite::DestinationOut => {
+                        if sa >= 1.0 - 1e-6 {
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                rgba[row + ix0 * 4..row + ix1 * 4].fill(0);
+                            }
+                        } else if sa > 0.0 {
+                            let inv = ((1.0 - sa) * 256.0 + 0.5) as u32;
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                for px in ix0..ix1 {
+                                    let idx = row + px * 4;
+                                    let na = ((rgba[idx + 3] as u32 * inv) >> 8) as u8;
+                                    rgba[idx + 3] = na;
+                                    if na == 0 {
+                                        rgba[idx] = 0;
+                                        rgba[idx + 1] = 0;
+                                        rgba[idx + 2] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Composite::SourceAtop => {
+                        let sa_u = (sa * 256.0 + 0.5) as u32;
+                        let inv_u = 256u32.saturating_sub(sa_u);
+                        let sr_u = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa_u;
+                        let sg_u = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa_u;
+                        let sb_u = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa_u;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if rgba[idx + 3] != 0 {
+                                    rgba[idx] = ((sr_u + rgba[idx] as u32 * inv_u + 128) >> 8) as u8;
+                                    rgba[idx + 1] = ((sg_u + rgba[idx + 1] as u32 * inv_u + 128) >> 8) as u8;
+                                    rgba[idx + 2] = ((sb_u + rgba[idx + 2] as u32 * inv_u + 128) >> 8) as u8;
+                                }
+                            }
+                        }
+                    }
+                    Composite::Multiply => {
+                        let kr = (((1.0 - sa + sa * src[0].clamp(0.0, 1.0)) * 256.0) + 0.5) as u32;
+                        let kg = (((1.0 - sa + sa * src[1].clamp(0.0, 1.0)) * 256.0) + 0.5) as u32;
+                        let kb = (((1.0 - sa + sa * src[2].clamp(0.0, 1.0)) * 256.0) + 0.5) as u32;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if rgba[idx + 3] == 255 {
+                                    rgba[idx] = ((rgba[idx] as u32 * kr + 128) >> 8).min(255) as u8;
+                                    rgba[idx + 1] = ((rgba[idx + 1] as u32 * kg + 128) >> 8).min(255) as u8;
+                                    rgba[idx + 2] = ((rgba[idx + 2] as u32 * kb + 128) >> 8).min(255) as u8;
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Multiply);
+                                }
+                            }
+                        }
+                    }
+                    Composite::Screen => {
+                        let sr_sa = sa * src[0].clamp(0.0, 1.0);
+                        let sg_sa = sa * src[1].clamp(0.0, 1.0);
+                        let sb_sa = sa * src[2].clamp(0.0, 1.0);
+                        let kr = ((1.0 - sr_sa) * 256.0 + 0.5) as u32;
+                        let kg = ((1.0 - sg_sa) * 256.0 + 0.5) as u32;
+                        let kb = ((1.0 - sb_sa) * 256.0 + 0.5) as u32;
+                        let br = (sr_sa * 255.0 * 256.0 + 128.0) as u32;
+                        let bg = (sg_sa * 255.0 * 256.0 + 128.0) as u32;
+                        let bb = (sb_sa * 255.0 * 256.0 + 128.0) as u32;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if rgba[idx + 3] == 255 {
+                                    rgba[idx] = ((rgba[idx] as u32 * kr + br) >> 8).min(255) as u8;
+                                    rgba[idx + 1] = ((rgba[idx + 1] as u32 * kg + bg) >> 8).min(255) as u8;
+                                    rgba[idx + 2] = ((rgba[idx + 2] as u32 * kb + bb) >> 8).min(255) as u8;
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Screen);
+                                }
+                            }
+                        }
+                    }
+                    op => {
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                            }
+                        }
+                    }
+                }
+            }
+            // Border pixels with partial coverage.
+            if fx0 < ix0 || ix1 < fx1 || fy0 < iy0 || iy1 < fy1 {
+                for py in fy0..fy1 {
+                    let pf_y = py as f32;
+                    let cy_cov = (cy1.min(pf_y + 1.0) - cy0.max(pf_y)).clamp(0.0, 1.0);
+                    if !(cy_cov > 0.0) {
+                        continue;
+                    }
+                    let row = py * w * 4;
+                    let full_y = py >= iy0 && py < iy1;
+                    for px in fx0..fx1 {
+                        if full_y && px >= ix0 && px < ix1 {
+                            continue;
+                        }
+                        let pf_x = px as f32;
+                        let cx_cov = (cx1.min(pf_x + 1.0) - cx0.max(pf_x)).clamp(0.0, 1.0);
+                        let cov = cx_cov * cy_cov;
+                        if cov > 0.0 {
+                            let idx = row + px * 4;
+                            composite(&mut rgba[idx..idx + 4], src, brush.alpha * cov, 1.0, brush.op);
+                        }
+                    }
+                }
+            }
+            self.mark_dirty();
+            return true;
         }
         // Analytical rounded-rect / circle clip fast path for solid-color fillRect:
         // evaluate SDF inline over the clamped intersection with zero heap allocation.
