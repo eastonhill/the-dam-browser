@@ -6982,22 +6982,66 @@ impl Canvas2D {
             if let Some(shadow) = shadow {
                 composite_shadow_of_layer(&mut self.image.rgba, &layer, w, h, shadow, brush.op, clip.as_deref().map(|v| v.as_slice()));
             }
-            for ly in 0..rh {
-                let y = ry0 + ly;
-                for lx in 0..rw {
-                    let x = rx0 + lx;
-                    let li = (ly * rw + lx) * 4;
-                    let la = layer[li + 3] as f32 / 255.0;
-                    if la <= 0.0 && !unbounded {
-                        continue;
+            if brush.op == Composite::SourceOver && clip.is_none() {
+                for ly in 0..rh {
+                    let y = ry0 + ly;
+                    let src_row = ly * rw * 4;
+                    let dst_row = (y * w + rx0) * 4;
+                    for lx in 0..rw {
+                        let li = src_row + lx * 4;
+                        let la = layer[li + 3];
+                        if la == 0 {
+                            continue;
+                        }
+                        let ci = dst_row + lx * 4;
+                        if la == 255 {
+                            self.image.rgba[ci] = layer[li];
+                            self.image.rgba[ci + 1] = layer[li + 1];
+                            self.image.rgba[ci + 2] = layer[li + 2];
+                            self.image.rgba[ci + 3] = 255;
+                        } else {
+                            let da = self.image.rgba[ci + 3] as u32;
+                            if da == 0 {
+                                self.image.rgba[ci] = layer[li];
+                                self.image.rgba[ci + 1] = layer[li + 1];
+                                self.image.rgba[ci + 2] = layer[li + 2];
+                                self.image.rgba[ci + 3] = la;
+                            } else {
+                                let sa = la as u32;
+                                let inv_sa = 255 - sa;
+                                let out_a = sa * 255 + da * inv_sa;
+                                let out_a_u8 = ((out_a + 127) / 255) as u8;
+                                if out_a_u8 == 0 {
+                                    self.image.rgba[ci..ci + 4].fill(0);
+                                } else {
+                                    let half = out_a / 2;
+                                    self.image.rgba[ci] = ((layer[li] as u32 * sa * 255 + self.image.rgba[ci] as u32 * da * inv_sa + half) / out_a) as u8;
+                                    self.image.rgba[ci + 1] = ((layer[li + 1] as u32 * sa * 255 + self.image.rgba[ci + 1] as u32 * da * inv_sa + half) / out_a) as u8;
+                                    self.image.rgba[ci + 2] = ((layer[li + 2] as u32 * sa * 255 + self.image.rgba[ci + 2] as u32 * da * inv_sa + half) / out_a) as u8;
+                                    self.image.rgba[ci + 3] = out_a_u8;
+                                }
+                            }
+                        }
                     }
-                    let clip_cov = clip.as_ref().map_or(1.0, |c| c[y * w + x]);
-                    if clip_cov <= 0.0 {
-                        continue;
+                }
+            } else {
+                for ly in 0..rh {
+                    let y = ry0 + ly;
+                    for lx in 0..rw {
+                        let x = rx0 + lx;
+                        let li = (ly * rw + lx) * 4;
+                        let la = layer[li + 3] as f32 / 255.0;
+                        if la <= 0.0 && !unbounded {
+                            continue;
+                        }
+                        let clip_cov = clip.as_ref().map_or(1.0, |c| c[y * w + x]);
+                        if clip_cov <= 0.0 {
+                            continue;
+                        }
+                        let ci = (y * w + x) * 4;
+                        let color = [layer[li] as f32 / 255.0, layer[li + 1] as f32 / 255.0, layer[li + 2] as f32 / 255.0, la];
+                        composite(&mut self.image.rgba[ci..ci + 4], color, 1.0, clip_cov, brush.op);
                     }
-                    let ci = (y * w + x) * 4;
-                    let color = [layer[li] as f32 / 255.0, layer[li + 1] as f32 / 255.0, layer[li + 2] as f32 / 255.0, la];
-                    composite(&mut self.image.rgba[ci..ci + 4], color, 1.0, clip_cov, brush.op);
                 }
             }
             self.mark_dirty();
@@ -7405,6 +7449,43 @@ fn composite_layer_onto(
     }
     if let Some(shadow) = shadow {
         composite_shadow_of_layer(dst, layer_rgba, w, h, shadow, op, clip);
+    }
+    if op == Composite::SourceOver && clip.is_none() {
+        let len = w * h * 4;
+        let mut i = 0;
+        while i < len {
+            let la = layer_rgba[i + 3];
+            if la == 255 {
+                dst[i] = layer_rgba[i];
+                dst[i + 1] = layer_rgba[i + 1];
+                dst[i + 2] = layer_rgba[i + 2];
+                dst[i + 3] = 255;
+            } else if la > 0 {
+                let da = dst[i + 3] as u32;
+                if da == 0 {
+                    dst[i] = layer_rgba[i];
+                    dst[i + 1] = layer_rgba[i + 1];
+                    dst[i + 2] = layer_rgba[i + 2];
+                    dst[i + 3] = la;
+                } else {
+                    let sa = la as u32;
+                    let inv_sa = 255 - sa;
+                    let out_a = sa * 255 + da * inv_sa;
+                    let out_a_u8 = ((out_a + 127) / 255) as u8;
+                    if out_a_u8 == 0 {
+                        dst[i..i + 4].fill(0);
+                    } else {
+                        let half = out_a / 2;
+                        dst[i] = ((layer_rgba[i] as u32 * sa * 255 + dst[i] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[i + 1] = ((layer_rgba[i + 1] as u32 * sa * 255 + dst[i + 1] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[i + 2] = ((layer_rgba[i + 2] as u32 * sa * 255 + dst[i + 2] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[i + 3] = out_a_u8;
+                    }
+                }
+            }
+            i += 4;
+        }
+        return;
     }
     for y in 0..h {
         for x in 0..w {
@@ -8269,21 +8350,49 @@ fn apply_canvas_filters(rgba: &mut [u8], w: usize, h: usize, filters: &[CanvasFi
                     let dx_box = ((sx.max(0.0) * 3.0 * (2.0 * PI).sqrt() / 4.0 + 0.5).floor() as usize).min(500);
                     let dy_box = ((sy.max(0.0) * 3.0 * (2.0 * PI).sqrt() / 4.0 + 0.5).floor() as usize).min(500);
                     if dx_box >= 2 || dy_box >= 2 {
+                        let mut min_x = w;
+                        let mut min_y = h;
+                        let mut max_x = 0usize;
+                        let mut max_y = 0usize;
+                        for y in 0..h {
+                            let row = &rgba[y * w * 4..(y + 1) * w * 4];
+                            for x in 0..w {
+                                if row[x * 4 + 3] != 0 {
+                                    if x < min_x { min_x = x; }
+                                    if x + 1 > max_x { max_x = x + 1; }
+                                    if y < min_y { min_y = y; }
+                                    if y + 1 > max_y { max_y = y + 1; }
+                                }
+                            }
+                        }
+                        if min_x >= max_x || min_y >= max_y {
+                            continue;
+                        }
                         let mut pad_x = if dx_box >= 2 { (3 * (dx_box / 2 + 1)).min(256) } else { 0 };
                         let mut pad_y = if dy_box >= 2 { (3 * (dy_box / 2 + 1)).min(256) } else { 0 };
-                        if ((w + 2 * pad_x) as u64) * ((h + 2 * pad_y) as u64) > MAX_PIXELS {
+                        let rx0 = min_x.saturating_sub(pad_x);
+                        let ry0 = min_y.saturating_sub(pad_y);
+                        let rx1 = (max_x + pad_x).min(w);
+                        let ry1 = (max_y + pad_y).min(h);
+                        let rw = rx1 - rx0;
+                        let rh = ry1 - ry0;
+                        if ((rw + 2 * pad_x) as u64) * ((rh + 2 * pad_y) as u64) > MAX_PIXELS {
                             pad_x = 0;
                             pad_y = 0;
                         }
-                        let (pw, ph) = (w + 2 * pad_x, h + 2 * pad_y);
+                        let (pw, ph) = (rw + 2 * pad_x, rh + 2 * pad_y);
                         let mut ch = [vec![0.0f32; pw * ph], vec![0.0f32; pw * ph], vec![0.0f32; pw * ph], vec![0.0f32; pw * ph]];
-                        for y in 0..h {
-                            let prow = (y + pad_y) * pw + pad_x;
+                        for y in min_y..max_y {
+                            let prow = (y - ry0 + pad_y) * pw + (min_x - rx0 + pad_x);
                             let srow = y * w;
-                            for x in 0..w {
+                            for x in min_x..max_x {
                                 let si = (srow + x) * 4;
-                                let di = prow + x;
-                                let a = rgba[si + 3] as f32 / 255.0;
+                                let a_u8 = rgba[si + 3];
+                                if a_u8 == 0 {
+                                    continue;
+                                }
+                                let di = prow + (x - min_x);
+                                let a = a_u8 as f32 / 255.0;
                                 ch[0][di] = (rgba[si] as f32 / 255.0) * a;
                                 ch[1][di] = (rgba[si + 1] as f32 / 255.0) * a;
                                 ch[2][di] = (rgba[si + 2] as f32 / 255.0) * a;
@@ -8293,19 +8402,20 @@ fn apply_canvas_filters(rgba: &mut [u8], w: usize, h: usize, filters: &[CanvasFi
                         for c in &mut ch {
                             svg_gaussian_blur_f32(c, pw, ph, sx, sy);
                         }
-                        for y in 0..h {
-                            let prow = (y + pad_y) * pw + pad_x;
+                        for y in ry0..ry1 {
+                            let prow = (y - ry0 + pad_y) * pw + pad_x;
                             let srow = y * w;
-                            for x in 0..w {
-                                let di = prow + x;
+                            for x in rx0..rx1 {
+                                let di = prow + (x - rx0);
                                 let si = (srow + x) * 4;
                                 let a = ch[3][di];
                                 if a <= 1e-6 {
                                     rgba[si..si + 4].fill(0);
                                 } else {
-                                    rgba[si] = to_u8(ch[0][di] / a);
-                                    rgba[si + 1] = to_u8(ch[1][di] / a);
-                                    rgba[si + 2] = to_u8(ch[2][di] / a);
+                                    let inv_a = 1.0 / a;
+                                    rgba[si] = to_u8(ch[0][di] * inv_a);
+                                    rgba[si + 1] = to_u8(ch[1][di] * inv_a);
+                                    rgba[si + 2] = to_u8(ch[2][di] * inv_a);
                                     rgba[si + 3] = to_u8(a);
                                 }
                             }
@@ -8314,7 +8424,11 @@ fn apply_canvas_filters(rgba: &mut [u8], w: usize, h: usize, filters: &[CanvasFi
                 }
             }
             CanvasFilterOp::ColorMatrix(m) => {
+                let skip_zero_alpha = m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0 && m[19] == 0.0;
                 for px in rgba.chunks_exact_mut(4) {
+                    if skip_zero_alpha && px[3] == 0 {
+                        continue;
+                    }
                     let (r, g, b, a) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0, px[3] as f32 / 255.0);
                     let nr = m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4];
                     let ng = m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9];

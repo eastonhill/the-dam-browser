@@ -110,6 +110,28 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     const LENGTH = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(%|[a-zA-Z]+)?$/;
     function parseLength(s) {
       if (s == null) return null;
+      if (typeof s === 'string' && s.length > 0) {
+        if (s === '0' || s === '0px') return { num: 0, unit: s.length === 1 ? '' : 'px' };
+        const len = s.length;
+        const c0 = s.charCodeAt(0);
+        if ((c0 >= 48 && c0 <= 57) || c0 === 45 || c0 === 43 || c0 === 46) {
+          const last = s.charCodeAt(len - 1);
+          if (last >= 48 && last <= 57) {
+            const n = +s;
+            if (Number.isFinite(n) && !(c0 === 48 && len > 1 && ((s.charCodeAt(1) | 32) === 120 || (s.charCodeAt(1) | 32) === 98 || (s.charCodeAt(1) | 32) === 111))) {
+              return { num: Math.fround(n), unit: '' };
+            }
+          } else if (len > 2 && last === 120 && s.charCodeAt(len - 2) === 112) {
+            const p = s.charCodeAt(len - 3);
+            if (p >= 48 && p <= 57) {
+              const n = +s.slice(0, len - 2);
+              if (Number.isFinite(n) && !(c0 === 48 && len > 3 && ((s.charCodeAt(1) | 32) === 120 || (s.charCodeAt(1) | 32) === 98 || (s.charCodeAt(1) | 32) === 111))) {
+                return { num: Math.fround(n), unit: 'px' };
+              }
+            }
+          }
+        }
+      }
       const m = LENGTH.exec(trimWsp(String(s)));
       if (!m) return null;
       const num = Number(m[1]);
@@ -2021,9 +2043,24 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     const segString = seg => (seg.type === 'z' ? 'Z' : seg.type) + (seg.values.length ? ' ' + seg.values.map(v => String(Math.fround(v) === v ? v : Math.fround(v))).join(' ') : '');
     function segmentObject(seg) { return { type: seg.type, values: seg.values.slice() }; }
 
+    let noSmilFast = false;
     function lengthOf(el, attr, dir) {
-      const anim = smilSampleAttr(el, attr, 'length', { el, attr, dir, initial: '0', nonNeg: NON_NEGATIVE.has(attr) });
-      const v = anim !== undefined ? anim : parseLength(el.getAttribute(attr));
+      const anim = noSmilFast ? undefined : smilSampleAttr(el, attr, 'length', { el, attr, dir, initial: '0', nonNeg: NON_NEGATIVE.has(attr) });
+      if (anim !== undefined) return anim ? lengthToUser(anim, el, dir) : null;
+      const raw = el.getAttribute(attr);
+      if (raw === null) return null;
+      const len = raw.length;
+      if (len > 0) {
+        const c0 = raw.charCodeAt(0);
+        const last = raw.charCodeAt(len - 1);
+        if (last >= 48 && last <= 57 && ((c0 >= 48 && c0 <= 57) || c0 === 45 || c0 === 43 || c0 === 46)) {
+          const n = +raw;
+          if (Number.isFinite(n) && !(c0 === 48 && len > 1 && ((raw.charCodeAt(1) | 32) === 120 || (raw.charCodeAt(1) | 32) === 98 || (raw.charCodeAt(1) | 32) === 111))) {
+            return Math.fround(n);
+          }
+        }
+      }
+      const v = parseLength(raw);
       return v ? lengthToUser(v, el, dir) : null;
     }
     // The element's geometry as a path (SVG 2 §10 "equivalent path").
@@ -3314,6 +3351,18 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     function bbox(el, options) {
       if (!connected(el) && !['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'].includes(el.localName)) return null;
       const fill = options.fill !== false, stroke = !!options.stroke, clipped = !!options.clipped;
+      const runBox = () => {
+        const prevNoSmil = noSmilFast;
+        if (!prevNoSmil) {
+          const svg = outermostSvg(el);
+          if (!svg || collectAnims(svg).length === 0) noSmilFast = true;
+        }
+        try {
+          return boxOf(el, null, { fill, stroke, clipped }, true);
+        } finally {
+          noSmilFast = prevNoSmil;
+        }
+      };
       if (domVersion) {
         const ver = domVersion();
         const key = (fill ? 1 : 0) | (stroke ? 2 : 0) | (clipped ? 4 : 0);
@@ -3324,13 +3373,13 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           const entry = bboxCache.get(el);
           if (entry && entry[key] !== undefined) return entry[key];
         }
-        const b = boxOf(el, null, { fill, stroke, clipped }, true);
+        const b = runBox();
         let entry = bboxCache.get(el);
         if (!entry) { entry = new Array(8); bboxCache.set(el, entry); }
         entry[key] = b;
         return b;
       }
-      return boxOf(el, null, { fill, stroke, clipped }, true);
+      return runBox();
     }
     function bboxRect(b) {
       const r = b ? [b[0], b[1], b[2] - b[0], b[3] - b[1]].map(Math.fround) : [0, 0, 0, 0];
@@ -3340,6 +3389,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     // ----- Text layout (an estimate: one line per text chunk, the canvas's font metrics) ----------
     let measureCtx = null;
     let measureCtxFont = '';
+    let measureTextCache = new Map();
     function fontFor(el) {
       const fs = fontSize(el);
       const family = prop(el, 'font-family') || 'sans-serif';
@@ -3348,6 +3398,9 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       return { fs, css: `${fstyle} ${weight} ${fs}px ${family}` };
     }
     function measureWithFont(el, text, f) {
+      const cacheKey = f.css + '\0' + text;
+      const hit = measureTextCache.get(cacheKey);
+      if (hit !== undefined) return hit;
       try {
         if (!measureCtx && el.ownerDocument) measureCtx = el.ownerDocument.createElement('canvas').getContext('2d');
         if (measureCtx) {
@@ -3358,7 +3411,10 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           const m = measureCtx.measureText(text);
           const asc = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : f.fs * 0.8;
           const desc = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : f.fs * 0.2;
-          return { width: m.width, ascent: asc, descent: desc };
+          const res = { width: m.width, ascent: asc, descent: desc };
+          if (measureTextCache.size >= 2048) measureTextCache.clear();
+          measureTextCache.set(cacheKey, res);
+          return res;
         }
       } catch (e) { /* no canvas */ }
       return { width: Array.from(text).length * f.fs * 0.5, ascent: f.fs * 0.8, descent: f.fs * 0.2 };
@@ -3403,7 +3459,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     };
     function cssLengthProp(el, name, ref) {
       const v = prop(el, name);
-      if (!v || v === 'normal' || v === 'auto' || v === 'baseline') return 0;
+      if (!v || v === '0px' || v === '0' || v === 'normal' || v === 'auto' || v === 'baseline') return 0;
       const l = parseLength(v);
       return l ? lengthToUser(l, el, ref || 'x') : 0;
     }
@@ -3711,6 +3767,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       const chunks = [];
       let curChunk = null;
       let lastEl = null, elWm = null, elFs = 16, elFont = null, elLs = 0, elWs = 0, elHasWs = false, elBaseShift = 0, elBaseKey = '';
+      const elPropCache = new Map();
       for (let i = 0; i < chars.length; i++) {
         const c = chars[i];
         if (c.isLowSurrogate || c.isClusterCont) {
@@ -3725,14 +3782,20 @@ Object.defineProperty(globalThis, '__svgDomModule', {
         }
         if (c.el !== lastEl) {
           lastEl = c.el;
-          elWm = writingModeInfo(lastEl);
-          elFont = fontFor(lastEl);
-          elFs = elFont.fs;
-          elLs = cssLengthProp(lastEl, 'letter-spacing', 'x');
-          elWs = cssLengthProp(lastEl, 'word-spacing', 'x');
-          elHasWs = elWs !== 0;
-          elBaseKey = (prop(lastEl, 'dominant-baseline', 'auto') || 'auto').trim().toLowerCase();
-          elBaseShift = baselineOffset(lastEl, elFs * 0.8, elFs * 0.2, elFs);
+          let ep = elPropCache.get(lastEl);
+          if (!ep) {
+            const wm = writingModeInfo(lastEl);
+            const font = fontFor(lastEl);
+            const fs = font.fs;
+            const ls = cssLengthProp(lastEl, 'letter-spacing', 'x');
+            const ws = cssLengthProp(lastEl, 'word-spacing', 'x');
+            const baseKey = (prop(lastEl, 'dominant-baseline', 'auto') || 'auto').trim().toLowerCase();
+            const baseShift = baselineOffset(lastEl, fs * 0.8, fs * 0.2, fs);
+            ep = { wm, font, fs, ls, ws, hasWs: ws !== 0, baseKey, baseShift };
+            elPropCache.set(lastEl, ep);
+          }
+          elWm = ep.wm; elFont = ep.font; elFs = ep.fs; elLs = ep.ls;
+          elWs = ep.ws; elHasWs = ep.hasWs; elBaseKey = ep.baseKey; elBaseShift = ep.baseShift;
         }
         const wmInfo = elWm;
         const fs = elFs;
@@ -4049,8 +4112,27 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     function nowMs() {
       return global.performance && typeof global.performance.now === 'function' ? global.performance.now() : Date.now();
     }
+    let outerSvgCacheVer = -1;
+    let outerSvgCache = new WeakMap();
     function outermostSvg(el) {
       if (!el) return null;
+      if (treeVersion) {
+        const ver = treeVersion();
+        if (ver !== outerSvgCacheVer) {
+          outerSvgCacheVer = ver;
+          outerSvgCache = new WeakMap();
+        } else {
+          const hit = outerSvgCache.get(el);
+          if (hit !== undefined) return hit;
+        }
+        let top = isSvg(el, 'svg') ? el : null;
+        for (let n = el.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+          if (isSvg(n, 'svg')) top = n;
+          else if (n.namespaceURI !== SVG_NS || n.localName === 'foreignObject') break;
+        }
+        outerSvgCache.set(el, top);
+        return top;
+      }
       let top = isSvg(el, 'svg') ? el : null;
       for (let n = el.parentNode; n && n.nodeType === 1; n = n.parentNode) {
         if (isSvg(n, 'svg')) top = n;
@@ -5264,8 +5346,9 @@ Object.defineProperty(globalThis, '__svgDomModule', {
 
     // Sample <animateTransform> list on el for attrName ('transform' | 'gradientTransform' | 'patternTransform').
     function smilSampleTransformList(el, attrName) {
+      if (noSmilFast) return undefined;
       const svg = outermostSvg(el);
-      if (!svg) return undefined;
+      if (!svg || collectAnims(svg).length === 0) return undefined;
       const list = animsTargeting(svg, el, attrName, tag => tag === 'animateTransform' || tag === 'set');
       if (!list.length) return undefined;
       const t = smilGetCurrentTime(svg);
@@ -5344,8 +5427,9 @@ Object.defineProperty(globalThis, '__svgDomModule', {
 
     // Sample <animateMotion> matrix on el.
     function smilMotionMatrix(el) {
+      if (noSmilFast) return null;
       const svg = outermostSvg(el);
-      if (!svg) return null;
+      if (!svg || collectAnims(svg).length === 0) return null;
       const list = animsTargeting(svg, el, null, tag => tag === 'animateMotion');
       if (!list.length) return null;
       const t = smilGetCurrentTime(svg);
@@ -5507,9 +5591,9 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     // Sample SMIL animations for an element attribute.
     // Returns undefined when no animation is in effect for (el, attrName).
     function smilSampleAttr(el, attrName, kind, meta) {
-      if (!el || smilSamplingDepth > 8) return undefined;
+      if (noSmilFast || !el || smilSamplingDepth > 8) return undefined;
       const svg = outermostSvg(el);
-      if (!svg) return undefined;
+      if (!svg || collectAnims(svg).length === 0) return undefined;
       if (kind === 'transformList') return smilSampleTransformList(el, attrName);
       smilSamplingDepth++;
       try {
