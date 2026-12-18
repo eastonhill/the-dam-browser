@@ -1102,14 +1102,27 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     'anchor', 'aria', 'ariaCache', 'ariaRefs', 'availableToInternals', 'canvasEl', 'cerNull', 'clonable', 'coalescedEvents', 'declarative', 'delegatesFocus', 'flags', 'formState', 'formValue', 'guard', 'hasBody', 'manualNodes', 'nonce', 'oncontrollerchange', 'onmessageerror', 'predictedEvents', 'ready', 'redirected', 'serializable', 'slotAssignment', 'status', 'statusText', 'used',
     'baseURL', 'ownerRule', 'parentSheet', 'adoptedArr',
     'originTime', 'timeline', 'target', 'pseudoElement', 'composite', 'iterationComposite', 'effect', 'prevTime', 'pendingToken', 'resolveReady', 'rejectReady', 'readySettled', 'finishToken', 'replaceState', 'seq', 'matches', 'readyState', 'result',
+    'at', 'bodyCache', 'bodyVer', 'domVer', 'efpCache', 'evtPathCache', 'fastApply', 'hasLis', 'headCache', 'headVer', 'isIter', 'linkUrlCache', 'nodes', 'ownerDoc', 'searchDirty', 'selInitFormVer', 'selInitVer', 'selLastOpt', 'startVer', 'transform',
   ];
   // Pointer Events 3 §10: each pointer's capture target, as set by
   // setPointerCapture (pending) and as events last saw it (current). The
   // mouse is always an active pointer; others become active when the
   // window sends their events.
   const pointerCapture = { pending: new Map(), current: new Map(), active: new Set([1]), down: new Map(), over: new Map() };
+  // The window's listener flag lives here, not as an own property, so it
+  // doesn't show in Object.getOwnPropertyNames(window).
+  let windowHasLis = false;
+  Object.defineProperty(EventTarget.prototype, '_hasLis', {
+    get() { return this === globalThis ? windowHasLis : undefined; },
+    set(value) {
+      if (this === globalThis) { windowHasLis = value; return; }
+      Object.defineProperty(this, '_hasLis', { value, writable: true, configurable: true, enumerable: false });
+    },
+    configurable: true, enumerable: false,
+  });
   for (const field of INTERNAL_FIELDS) {
     const key = '_' + field;
+    if (key === '_hasLis') continue;
     Object.defineProperty(EventTarget.prototype, key, {
       get() { return undefined; },
       set(value) { Object.defineProperty(this, key, { value, writable: true, configurable: true, enumerable: false }); },
@@ -4156,7 +4169,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     set nodeValue(v) { const k = this.nodeType; if (k === 3 || k === 4 || k === 7 || k === 8) setData(this._id, v == null ? '' : String(v)); }
     hasChildNodes() { return dom.children(this._id).length > 0; }
     appendChild(child) {
-      if (!fullscreenEl && child && (child._kind === 1 || child._kind === 3 || child._kind === 8) && wrappers[child._id] === child && (this._kind === 1 || this._kind === 11)) {
+      if (!fullscreenEl && child && (child._kind === 1 || child._kind === 3 || child._kind === 8) && wrappers[child._id] === child && (this._kind === 1 || this._kind === 11) && this._localName !== 'select' && this._localName !== 'optgroup') {
         if (!domSlow || (!domSlowNoDocs && (this._ownerDoc || this.ownerDocument) === (child._ownerDoc || child.ownerDocument))) {
           const oldParentId = child._kind === 1 ? dom.parent(child._id) : null;
           if (oldParentId != null && focusedElement && !movingNode && isInclusiveDescendantId(focusedElement._id, child._id)) {
@@ -4193,7 +4206,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     insertBefore(child, ref) {
       if (arguments.length < 2) throw new TypeError("Failed to execute 'insertBefore': 2 arguments required, but only " + arguments.length + " present.");
-      if (!fullscreenEl && child && (child._kind === 1 || child._kind === 3 || child._kind === 8) && wrappers[child._id] === child && (this._kind === 1 || this._kind === 11)) {
+      if (!fullscreenEl && child && (child._kind === 1 || child._kind === 3 || child._kind === 8) && wrappers[child._id] === child && (this._kind === 1 || this._kind === 11) && this._localName !== 'select' && this._localName !== 'optgroup') {
         const refId = ref == null ? null : (ref._id !== undefined && wrappers[ref._id] === ref ? ref._id : -1);
         if (refId === null || (refId >= 0 && dom.parent(refId) === this._id)) {
           if (!domSlow || (!domSlowNoDocs && (this._ownerDoc || this.ownerDocument) === (child._ownerDoc || child.ownerDocument))) {
@@ -33728,6 +33741,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     html.append(head, documentObject.createElement('body'));
     if (title !== undefined) { const t = documentObject.createElement('title'); t.appendChild(documentObject.createTextNode(String(title))); head.append(t); }
     dom.insertBefore(holder, html._id, null);
+    // html.append() above cached this page's document as the owner of these
+    // wrappers; the native insert into `holder` doesn't clear that cache.
+    (function clearOwner(n) { n._ownerDoc = undefined; for (let c = n.firstChild; c; c = c.nextSibling) clearOwner(c); })(html);
     return doc;
   }
 

@@ -1089,7 +1089,9 @@
             if (!tpl) return null;
             const i = tpl.indexOf(NUM);
             if (i < 0) return null;
-            const clean = str => str.replace(/[\uE000-\uE00F]/g, '');
+            // Drop the template's internal markers: the compact-symbol
+            // brackets (CMP/END) and the private-use literal markers.
+            const clean = str => str.replace(/[\u0005\u0006\uE000-\uE00F]/g, '');
             return [clean(tpl.slice(0, i)), clean(tpl.slice(i + 1))];
           };
           const entries = new Array(16).fill(null);
