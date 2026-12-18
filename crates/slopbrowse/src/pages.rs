@@ -472,13 +472,18 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
     ));
     let checked = |b: bool| if b { " checked" } else { "" };
     html.push_str(&format!(
-        "<div class=field><div class=field-title>Vid start</div>\
+        "<div class=cols><div class=field><div class=field-title>Vid start</div>\
          <label><input type=radio name=startup value=restore{}> Öppna flikarna från förra gången</label>\
          <label><input type=radio name=startup value=newtab{}> Öppna en ny flik</label></div>\
+         <div class=field><div class=field-title>Ctrl+Tab flikordning</div>\
+         <select name=ctrl_tab_mru><option value=off{}>Tabbordning (vänster till höger)</option><option value=on{}>Senast använda (MRU)</option></select>\
+         <p><code>Ctrl+PgUp</code>/<code>Ctrl+PgDn</code> byter alltid i tabbordning.</p></div></div>\
          <div class=field><div class=field-title>Uppdateringskoll</div>\
          <select name=check_updates><option value=on{}>Kolla efter nya releaser på GitHub (max 1 gång/dygn)</option><option value=off{}>Avstängd</option></select></div>",
         checked(s.startup == settings::Startup::Restore),
         checked(s.startup == settings::Startup::NewTab),
+        if !s.ctrl_tab_mru { " selected" } else { "" },
+        if s.ctrl_tab_mru { " selected" } else { "" },
         if s.check_updates { " selected" } else { "" },
         if s.check_updates { "" } else { " selected" },
     ));

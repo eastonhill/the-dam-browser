@@ -1098,6 +1098,22 @@ impl crate::App {
                             let _ = reply.send(done("Ctrl+0 zoom 100%".into()));
                             return self.request_redraw();
                         }
+                        "Tab" if ctrl && !alt => {
+                            self.switch_tab_for_key(crate::tab_mru::TabSwitchKey::CtrlTab { shift });
+                            self.tab_mru.commit_cycle(self.active, self.tabs.len());
+                            let _ = reply.send(done(format!("Ctrl+{}Tab -> tab {}", if shift { "Shift+" } else { "" }, self.active + 1)));
+                            return self.request_redraw();
+                        }
+                        "PageDown" if ctrl && !alt => {
+                            self.switch_tab_for_key(crate::tab_mru::TabSwitchKey::CtrlPageDown);
+                            let _ = reply.send(done(format!("Ctrl+PageDown -> tab {}", self.active + 1)));
+                            return self.request_redraw();
+                        }
+                        "PageUp" if ctrl && !alt => {
+                            self.switch_tab_for_key(crate::tab_mru::TabSwitchKey::CtrlPageUp);
+                            let _ = reply.send(done(format!("Ctrl+PageUp -> tab {}", self.active + 1)));
+                            return self.request_redraw();
+                        }
                         _ => {}
                     }
                     if self.find.is_some() && !self.editing {

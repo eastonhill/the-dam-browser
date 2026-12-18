@@ -151,6 +151,8 @@ pub struct Settings {
     pub scroll_step: u32,
     /// Enable snappy smooth scroll interpolation (60/120 Hz).
     pub smooth_scroll: bool,
+    /// Cycle tabs with `Ctrl+Tab` in most-recently-used (MRU) order (keeping `Ctrl+PgUp`/`Ctrl+PgDn` sequential).
+    pub ctrl_tab_mru: bool,
     /// Block ads and trackers (`adblock.rs`).
     pub adblock: bool,
     /// Automatically strip known tracking query parameters (`utm_*`, `fbclid`, …) on navigation.
@@ -188,6 +190,7 @@ impl Default for Settings {
             zoom: 100,
             scroll_step: 96,
             smooth_scroll: true,
+            ctrl_tab_mru: false,
             adblock: true,
             strip_tracking_on_nav: true,
             send_gpc: true,
@@ -237,11 +240,12 @@ impl Settings {
         let js_off = self.js_disabled.join(",");
         let img_off = self.images_disabled.join(",");
         format!(
-            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
+            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
             self.search.key(),
             self.zoom,
             self.scroll_step,
             if self.smooth_scroll { "on" } else { "off" },
+            if self.ctrl_tab_mru { "on" } else { "off" },
             if self.adblock { "on" } else { "off" },
             if self.strip_tracking_on_nav { "on" } else { "off" },
             if self.send_gpc { "on" } else { "off" },
@@ -328,6 +332,11 @@ impl Settings {
                 "off" => self.smooth_scroll = false,
                 _ => {}
             },
+            "ctrl_tab_mru" => match value {
+                "on" => self.ctrl_tab_mru = true,
+                "off" => self.ctrl_tab_mru = false,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -412,6 +421,7 @@ mod tests {
             zoom: 125,
             scroll_step: 135,
             smooth_scroll: false,
+            ctrl_tab_mru: true,
             adblock: false,
             strip_tracking_on_nav: false,
             send_gpc: false,
@@ -437,15 +447,17 @@ mod tests {
     #[test]
     fn the_form_changes_what_it_sends() {
         let mut s = Settings::default();
-        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&adblock=off");
+        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&adblock=off&ctrl_tab_mru=on");
         assert!(!s.adblock);
+        assert!(s.ctrl_tab_mru);
         assert_eq!(s.search, Search::Google);
         assert_eq!(s.startup, Startup::NewTab);
         assert_eq!(s.download_dir, Some(PathBuf::from("C:\\Users\\x\\Hämtat")));
         assert_eq!(s.zoom, 90);
-        s.apply_form("downloads=+&zoom=7");
+        s.apply_form("downloads=+&zoom=7&ctrl_tab_mru=off");
         assert_eq!(s.download_dir, None, "an empty folder means the default");
         assert_eq!(s.zoom, 90);
+        assert!(!s.ctrl_tab_mru);
         assert_eq!(form_pairs("a=1+2&b&c=%26"), [("a".into(), "1 2".into()), ("b".into(), String::new()), ("c".into(), "&".into())]);
     }
 }

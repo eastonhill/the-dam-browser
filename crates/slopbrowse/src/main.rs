@@ -73,6 +73,7 @@ mod split;
 mod settings;
 mod stream;
 mod sysdec;
+mod tab_mru;
 mod theme;
 mod timestretch;
 #[cfg(windows)]
@@ -5161,6 +5162,8 @@ struct App {
     /// lives in the fields below.
     tabs: Vec<Tab>,
     active: usize,
+    /// Most-recently-used tab order & active `Ctrl+Tab` MRU cycling state.
+    tab_mru: tab_mru::TabMru,
     /// Closed tabs, the most recent last.
     closed: Vec<ClosedTab>,
     /// Navigation ids are unique across tabs, so results find their tab.
@@ -5678,6 +5681,7 @@ impl App {
         App {
             tabs: vec![Tab::new()],
             active: 0,
+            tab_mru: tab_mru::TabMru::new(1, 0),
             closed: Vec::new(),
             next_navigation: 0,
             background: false,
@@ -6252,7 +6256,23 @@ impl App {
     }
 
     fn switch_to(&mut self, i: usize) {
-        if i == self.active || i >= self.tabs.len() {
+        self.switch_to_inner(i, true);
+    }
+
+    fn switch_tab_for_key(&mut self, key: tab_mru::TabSwitchKey) {
+        if let Some((next, commit)) = self.tab_mru.next_tab_for_key(key, self.settings.ctrl_tab_mru, self.tabs.len(), self.active) {
+            self.switch_to_inner(next, commit);
+        }
+    }
+
+    fn switch_to_inner(&mut self, i: usize, commit_mru: bool) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if i == self.active {
+            if commit_mru {
+                self.tab_mru.activate(i, self.tabs.len());
+            }
             return;
         }
         if self.fullscreen {
@@ -6263,6 +6283,9 @@ impl App {
             prev.last_active = Some(Instant::now());
         }
         self.active = i;
+        if commit_mru {
+            self.tab_mru.activate(i, self.tabs.len());
+        }
         if let Some(next) = self.tabs.get_mut(i) {
             next.hibernated = false;
             next.hibernated_title = None;
@@ -6314,6 +6337,7 @@ impl App {
         tab.zoom = self.settings.zoom as f32 / 100.0;
         tab.opener = url.is_some().then_some(self.navigation);
         self.tabs.insert(i, tab);
+        self.tab_mru.on_insert(i, self.tabs.len());
         if show {
             self.switch_to(i);
             match url {
@@ -6370,12 +6394,14 @@ impl App {
         }
         if self.tabs.is_empty() {
             self.tabs.push(Tab::new());
+            self.tab_mru.reset(1, 0);
             return false;
         }
         // Tab 0's (empty) state is in `self`: swap it in, then show the saved active one.
         self.active = 0;
         self.swap_tab(0);
         let active = session.active.min(self.tabs.len() - 1);
+        self.tab_mru.reset(self.tabs.len(), active);
         if active == 0 {
             if let Some(url) = self.current.clone() {
                 self.navigate(url, false);
@@ -6868,8 +6894,13 @@ impl App {
             }
         });
         let new_active = indexed.iter().position(|(orig, _)| *orig == old_active).unwrap_or(0);
+        let mut old_to_new = vec![0usize; indexed.len()];
+        for (new_idx, (orig, _)) in indexed.iter().enumerate() {
+            old_to_new[*orig] = new_idx;
+        }
         self.tabs = indexed.into_iter().map(|(_, t)| t).collect();
         self.active = new_active;
+        self.tab_mru.on_remap(&old_to_new, self.tabs.len());
         self.swap_tab(new_active);
         self.save_session();
         self.request_redraw();
@@ -7907,6 +7938,7 @@ impl App {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.active = moved_index(self.active, from, to);
+        self.tab_mru.on_move(from, to, self.tabs.len());
         self.save_session();
         self.request_redraw();
     }
@@ -7945,6 +7977,7 @@ impl App {
         if !reuse {
             let at = closed.index.min(self.tabs.len());
             self.tabs.insert(at, Tab::new());
+            self.tab_mru.on_insert(at, self.tabs.len());
             if at <= self.active {
                 self.active += 1;
             }
@@ -7976,6 +8009,7 @@ impl App {
         if self.active > i {
             self.active -= 1;
         }
+        self.tab_mru.on_remove(i, self.tabs.len());
         self.save_session();
         self.request_redraw();
     }
@@ -8503,6 +8537,9 @@ impl App {
                         usercss::set_hide_cookie_banners(self.settings.hide_cookie_banners);
                         usercss::set_smart_dark_mode(self.settings.smart_dark_mode);
                         self.smooth_scroll.enabled = self.settings.smooth_scroll;
+                        if !self.settings.ctrl_tab_mru {
+                            self.tab_mru.cancel_cycle();
+                        }
                         if self.settings.adblock != blocking {
                             adblock::start(self.settings.adblock, false);
                         }
@@ -9005,6 +9042,9 @@ impl App {
         match event {
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
+                if !self.modifiers.control_key() {
+                    self.tab_mru.commit_cycle(self.active, self.tabs.len());
+                }
                 false
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -9806,6 +9846,9 @@ impl App {
         match event {
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
+                if !self.modifiers.control_key() {
+                    self.tab_mru.commit_cycle(self.active, self.tabs.len());
+                }
                 false
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -10431,6 +10474,7 @@ impl App {
                     tab.pending_window_id = (window_id > 0).then_some(window_id);
                     tab.pending_opener_id = (!noopener && opener_window_id > 0).then_some(opener_window_id);
                     self.tabs.insert(at, tab);
+                    self.tab_mru.on_insert(at, self.tabs.len());
                     self.switch_to(at);
                     if !is_blank {
                         self.navigate(url, false);
@@ -11427,10 +11471,14 @@ impl App {
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => return self.open_tab(Url::parse("about:history").ok(), true),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("j") => return self.open_tab(Url::parse(DOWNLOADS).ok(), true),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("w") => return self.close_tab(self.active),
-            Key::Named(NamedKey::Tab) if ctrl => {
-                let n = self.tabs.len();
-                let next = if self.modifiers.shift_key() { (self.active + n - 1) % n } else { (self.active + 1) % n };
-                return self.switch_to(next);
+            Key::Named(NamedKey::Tab) if ctrl && !alt => {
+                return self.switch_tab_for_key(tab_mru::TabSwitchKey::CtrlTab { shift });
+            }
+            Key::Named(NamedKey::PageDown) if ctrl && !alt => {
+                return self.switch_tab_for_key(tab_mru::TabSwitchKey::CtrlPageDown);
+            }
+            Key::Named(NamedKey::PageUp) if ctrl && !alt => {
+                return self.switch_tab_for_key(tab_mru::TabSwitchKey::CtrlPageUp);
             }
             Key::Character(c) if ctrl && c.len() == 1 && c.as_bytes()[0].is_ascii_digit() && c != "0" => {
                 let d = (c.as_bytes()[0] - b'0') as usize;
@@ -13258,6 +13306,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.tab_mru.commit_cycle(self.active, self.tabs.len());
+        }
         #[cfg(target_os = "linux")]
         match &event {
             WindowEvent::Focused(false) => self.wheel_buttons = Default::default(),
@@ -13286,7 +13337,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.request_redraw();
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                if !self.modifiers.control_key() {
+                    self.tab_mru.commit_cycle(self.active, self.tabs.len());
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let was_over_bar = view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, self.scale());
                 let was_on_page = self.cursor.1 >= self.toolbar_height() * self.scale();
@@ -13903,7 +13959,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.key_to_page(&event, true);
                 self.on_key(&event);
             }
-            WindowEvent::KeyboardInput { event, .. } => self.key_to_page(&event, false),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Control)) {
+                    self.tab_mru.commit_cycle(self.active, self.tabs.len());
+                }
+                self.key_to_page(&event, false);
+            }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.on_ime_commit(&text),
             _ => {}
         }
@@ -14166,6 +14227,7 @@ mod tests {
         let mut s = settings::Settings::default();
         s.search = settings::Search::Bing;
         s.zoom = 125;
+        s.ctrl_tab_mru = true;
         let page = settings_page(&s);
         let dom = &page.dom;
         let form = dom.find_element("form").unwrap();
@@ -14174,7 +14236,7 @@ mod tests {
         assert_eq!(sent.url.scheme(), "about");
         assert_eq!(sent.url.path(), "settings");
         let query = sent.url.query().unwrap().to_string();
-        assert!(query.contains("search=bing") && query.contains("zoom=125") && query.contains("startup=restore"), "{query}");
+        assert!(query.contains("search=bing") && query.contains("zoom=125") && query.contains("startup=restore") && query.contains("ctrl_tab_mru=on"), "{query}");
         let mut again = settings::Settings::default();
         again.apply_form(&query);
         assert_eq!(again, s);
