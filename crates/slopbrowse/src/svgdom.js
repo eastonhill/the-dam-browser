@@ -2194,6 +2194,36 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (ver >= 0) ellipseHitCache.set(el, info);
       return info;
     }
+    let rectHitVer = -1;
+    let rectHitCache = new WeakMap();
+    function getRectHitInfo(el) {
+      const ver = domVersion ? domVersion() : -1;
+      if (ver >= 0) {
+        if (ver !== rectHitVer) { rectHitVer = ver; rectHitCache = new WeakMap(); }
+        const hit = rectHitCache.get(el);
+        if (hit !== undefined) return hit;
+      }
+      const w = lengthOf(el, 'width', 'x');
+      const h = lengthOf(el, 'height', 'y');
+      if (!(w > 0) || !(h > 0)) {
+        const info = { empty: true };
+        if (ver >= 0) rectHitCache.set(el, info);
+        return info;
+      }
+      const rxRaw = lengthOf(el, 'rx', 'x');
+      const ryRaw = lengthOf(el, 'ry', 'y');
+      const rounded = (rxRaw > 0) || (ryRaw > 0);
+      const x = lengthOf(el, 'x', 'x');
+      const y = lengthOf(el, 'y', 'y');
+      const nonScaling = prop(el, 'vector-effect') === 'non-scaling-stroke';
+      const rawDash = prop(el, 'stroke-dasharray');
+      const dashed = !!(rawDash && rawDash !== 'none');
+      const join = prop(el, 'stroke-linejoin') || 'miter';
+      const hw = strokeWidth(el) / 2;
+      const info = { empty: false, rounded, x0: x, y0: y, x1: x + w, y1: y + h, nonScaling, dashed, join, hw };
+      if (ver >= 0) rectHitCache.set(el, info);
+      return info;
+    }
     function pointInFill(el, x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
       if (el.localName === 'circle') {
@@ -2207,6 +2237,11 @@ Object.defineProperty(globalThis, '__svgDomModule', {
         if (e.empty) return false;
         const dx = (x - e.cx) * e.invRx, dy = (y - e.cy) * e.invRy;
         return dx * dx + dy * dy <= 1 + 1e-6;
+      }
+      if (el.localName === 'rect') {
+        const r = getRectHitInfo(el);
+        if (r.empty) return false;
+        if (!r.rounded) return x >= r.x0 - 1e-6 && x <= r.x1 + 1e-6 && y >= r.y0 - 1e-6 && y <= r.y1 + 1e-6;
       }
       const path = pathOf(el);
       if (path.empty) return false;
@@ -2294,6 +2329,18 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           if (!(c.hw > 0)) return false;
           const d = Math.hypot(x - c.cx, y - c.cy);
           return Math.abs(d - c.r) <= c.hw + 1e-6;
+        }
+      }
+      if (el.localName === 'rect') {
+        const r = getRectHitInfo(el);
+        if (r.empty) return false;
+        if (!r.rounded && !r.nonScaling && !r.dashed && r.join === 'miter') {
+          if (!(r.hw > 0)) return false;
+          const hw = r.hw + 1e-6;
+          const inOuter = x >= r.x0 - hw && x <= r.x1 + hw && y >= r.y0 - hw && y <= r.y1 + hw;
+          if (!inOuter) return false;
+          const inInner = x > r.x0 + hw && x < r.x1 - hw && y > r.y0 + hw && y < r.y1 - hw;
+          return !inInner;
         }
       }
       const path = pathOf(el);
