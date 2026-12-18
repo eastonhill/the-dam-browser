@@ -10340,11 +10340,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     // href that parses, getters give '' (':' for the protocol) and setters
     // do nothing.
     const linkUrl = el => {
-      const href = el.getAttribute('href');
+      const href = dom.getAttrNS(el._id, null, 'href');
       if (href === null) return null;
       const doc = el.ownerDocument;
       const base = doc && doc !== documentObject ? doc.baseURI : host.base();
-      return host.parseUrl(href, base, doc ? doc.characterSet : null);
+      const cs = doc ? doc.characterSet : null;
+      const c = el._linkUrlCache;
+      if (c && c.href === href && c.base === base && c.cs === cs) return c.u;
+      const u = host.parseUrl(href, base, cs);
+      el._linkUrlCache = { href, base, cs, u };
+      return u;
     };
     for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
       for (const proto of prototypesOf(reflectTags.get('protocol'))) {
@@ -10361,7 +10366,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             const u = linkUrl(this);
             if (!u) return;
             const next = host.setUrlPart(u.href, part, String(v));
-            if (next) changeAttr(this, 'href', next.href);
+            if (next) {
+              changeAttr(this, 'href', next.href);
+              const doc = this.ownerDocument;
+              const base = doc && doc !== documentObject ? doc.baseURI : host.base();
+              this._linkUrlCache = { href: next.href, base, cs: doc ? doc.characterSet : null, u: next };
+            }
           },
         });
       }

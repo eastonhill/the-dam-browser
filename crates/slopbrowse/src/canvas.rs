@@ -4399,6 +4399,30 @@ impl Canvas2D {
                             }
                         }
                     }
+                    Composite::Lighter => {
+                        let sr8 = (src[0].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u8;
+                        let sg8 = (src[1].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u8;
+                        let sb8 = (src[2].clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u8;
+                        let sa8 = (sa * 255.0 + 0.5) as u8;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if rgba[idx + 3] == 255 {
+                                    rgba[idx] = rgba[idx].saturating_add(sr8);
+                                    rgba[idx + 1] = rgba[idx + 1].saturating_add(sg8);
+                                    rgba[idx + 2] = rgba[idx + 2].saturating_add(sb8);
+                                } else if rgba[idx + 3] == 0 {
+                                    rgba[idx] = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    rgba[idx + 1] = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    rgba[idx + 2] = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    rgba[idx + 3] = sa8;
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Lighter);
+                                }
+                            }
+                        }
+                    }
                     op => {
                         for py in iy0..iy1 {
                             let row = py * w * 4;
