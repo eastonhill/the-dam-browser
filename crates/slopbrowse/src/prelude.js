@@ -32393,7 +32393,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
     }
     static fromMatrix(other = {}) {
-      if (other instanceof DOMMatrixReadOnly) { const m = new this(); m._m = other._m.slice(); m.is2D = other.is2D; return m; }
+      if (other instanceof DOMMatrixReadOnly) {
+        const m = Object.create(this.prototype);
+        m._m = other._m.slice();
+        m.is2D = other.is2D;
+        return m;
+      }
       // Validate and fixup (Geometry 1 §6.1): an alias and its element must agree.
       for (const [x, y] of [['a', 'm11'], ['b', 'm12'], ['c', 'm21'], ['d', 'm22'], ['e', 'm41'], ['f', 'm42']]) {
         if (other[x] !== undefined && other[y] !== undefined && !Object.is(+other[x], +other[y]) && !(+other[x] === 0 && +other[y] === 0)) {
@@ -32416,13 +32421,37 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     get f() { return this._m[13]; } set f(v) { this._m[13] = +v; }
     get isIdentity() { return this._m.every((v, i) => v === IDENTITY[i]); }
     multiplySelf(other) {
-      const o = other instanceof DOMMatrix ? other : DOMMatrix.fromMatrix(other);
+      const o = other instanceof DOMMatrixReadOnly ? other : DOMMatrix.fromMatrix(other);
+      if (this.is2D && o.is2D) {
+        const m = this._m, n = o._m;
+        const a0 = m[0], b0 = m[1], c0 = m[4], d0 = m[5], e0 = m[12], f0 = m[13];
+        const a1 = n[0], b1 = n[1], c1 = n[4], d1 = n[5], e1 = n[12], f1 = n[13];
+        m[0] = a0 * a1 + c0 * b1;
+        m[1] = b0 * a1 + d0 * b1;
+        m[4] = a0 * c1 + c0 * d1;
+        m[5] = b0 * c1 + d0 * d1;
+        m[12] = a0 * e1 + c0 * f1 + e0;
+        m[13] = b0 * e1 + d0 * f1 + f0;
+        return this;
+      }
       this._m = multiplyArrays(this._m, o._m);
       this.is2D = this.is2D && o.is2D;
       return this;
     }
     preMultiplySelf(other) {
-      const o = other instanceof DOMMatrix ? other : DOMMatrix.fromMatrix(other);
+      const o = other instanceof DOMMatrixReadOnly ? other : DOMMatrix.fromMatrix(other);
+      if (this.is2D && o.is2D) {
+        const m = this._m, n = o._m;
+        const a0 = n[0], b0 = n[1], c0 = n[4], d0 = n[5], e0 = n[12], f0 = n[13];
+        const a1 = m[0], b1 = m[1], c1 = m[4], d1 = m[5], e1 = m[12], f1 = m[13];
+        m[0] = a0 * a1 + c0 * b1;
+        m[1] = b0 * a1 + d0 * b1;
+        m[4] = a0 * c1 + c0 * d1;
+        m[5] = b0 * c1 + d0 * d1;
+        m[12] = a0 * e1 + c0 * f1 + e0;
+        m[13] = b0 * e1 + d0 * f1 + f0;
+        return this;
+      }
       this._m = multiplyArrays(o._m, this._m);
       this.is2D = this.is2D && o.is2D;
       return this;
@@ -32463,7 +32492,19 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (ry === undefined && rz === undefined) { rz = rx; rx = 0; ry = 0; }
       ry = ry || 0; rz = rz || 0;
       const rad = Math.PI / 180;
-      if (rz) { const c = Math.cos(rz * rad), s = Math.sin(rz * rad); this._m = multiplyArrays(this._m, [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]); }
+      if (rz) {
+        const c = Math.cos(rz * rad), s = Math.sin(rz * rad);
+        if (this.is2D) {
+          const m = this._m;
+          const m0 = m[0], m1 = m[1], m4 = m[4], m5 = m[5];
+          m[0] = m0 * c + m4 * s;
+          m[1] = m1 * c + m5 * s;
+          m[4] = m4 * c - m0 * s;
+          m[5] = m5 * c - m1 * s;
+        } else {
+          this._m = multiplyArrays(this._m, [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        }
+      }
       if (ry) { const c = Math.cos(ry * rad), s = Math.sin(ry * rad); this._m = multiplyArrays(this._m, [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]); this.is2D = false; }
       if (rx) { const c = Math.cos(rx * rad), s = Math.sin(rx * rad); this._m = multiplyArrays(this._m, [1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]); this.is2D = false; }
       return this;
@@ -32500,9 +32541,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const deg = (x === 0 && y === 0) ? 0 : Math.atan2(y, x) * 180 / Math.PI;
       return this.rotateSelf(0, 0, deg);
     }
-    skewXSelf(sx = 0) { const t = IDENTITY.slice(); t[4] = Math.tan(sx * Math.PI / 180); this._m = multiplyArrays(this._m, t); return this; }
-    skewYSelf(sy = 0) { const t = IDENTITY.slice(); t[1] = Math.tan(sy * Math.PI / 180); this._m = multiplyArrays(this._m, t); return this; }
+    skewXSelf(sx = 0) {
+      const k = Math.tan(sx * Math.PI / 180);
+      if (this.is2D) { const m = this._m; m[4] += m[0] * k; m[5] += m[1] * k; return this; }
+      const t = IDENTITY.slice(); t[4] = k; this._m = multiplyArrays(this._m, t); return this;
+    }
+    skewYSelf(sy = 0) {
+      const k = Math.tan(sy * Math.PI / 180);
+      if (this.is2D) { const m = this._m; m[0] += m[4] * k; m[1] += m[5] * k; return this; }
+      const t = IDENTITY.slice(); t[1] = k; this._m = multiplyArrays(this._m, t); return this;
+    }
     invertSelf() {
+      if (this.is2D) {
+        const m = this._m;
+        const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13];
+        const det = a * d - b * c;
+        if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
+          this._m = new Array(16).fill(NaN);
+          this.is2D = false;
+          return this;
+        }
+        const invDet = 1 / det;
+        m[0] = d * invDet + 0;
+        m[1] = -b * invDet + 0;
+        m[4] = -c * invDet + 0;
+        m[5] = a * invDet + 0;
+        m[12] = (c * f - d * e) * invDet + 0;
+        m[13] = (b * e - a * f) * invDet + 0;
+        return this;
+      }
       // Gauss-Jordan on the row-major form.
       const n = 4, a = [], inv = [];
       for (let r = 0; r < n; r++) { a.push([]); inv.push([]); for (let c = 0; c < n; c++) { a[r].push(this._m[c * 4 + r]); inv[r].push(r === c ? 1 : 0); } }
