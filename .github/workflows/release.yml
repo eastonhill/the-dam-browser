@@ -78,8 +78,17 @@ jobs:
           per-user profile directory.
           EOF
           out=$(SLOP_PROFILE= SLOP_NO_BYTECODE_CACHE=1 "./dist/${PORTABLE}/slopbrowse" --dump about:settings)
-          echo "$out" | grep -F "${PORTABLE}/profile"
-          echo "$out" | grep -F "portabelt"
+          flat=$(printf '%s' "$out" | tr -d '\r\n')
+          if ! printf '%s' "$flat" | grep -Fq "${PORTABLE}/profile"; then
+            echo "Portable profile path missing in --dump about:settings:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$flat" | grep -Fq "portabelt"; then
+            echo "Portable mode label missing in --dump about:settings:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
           rm -rf "dist/${PORTABLE}/profile"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           tar -C dist -czf "dist/${PORTABLE}.tar.gz" "${PORTABLE}"
@@ -127,16 +136,19 @@ jobs:
         shell: pwsh
         run: |
           $ver = (.\target\release\slopbrowse.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "slopbrowse --version exited with $LASTEXITCODE" }
           Write-Output $ver
           if (-not $ver.Contains("${{ steps.meta.outputs.version }}")) { throw "Expected release version in --version: $ver" }
           if ($ver -match 'commit 1 \(') { throw "Unexpected shallow git commit count in --version: $ver" }
           $env:SLOP_NO_JS = "1"
           .\target\release\slopbrowse.exe --dump "data:text/html,<h1>ok</h1>"
+          if ($LASTEXITCODE -ne 0) { throw "SLOP_NO_JS smoke test exited with $LASTEXITCODE" }
           Remove-Item Env:SLOP_NO_JS -ErrorAction SilentlyContinue
           $env:SLOP_JIT_THRESHOLD = "1"
-          $out = .\target\release\slopbrowse.exe --dump "data:text/html,<p id=x></p><script>function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;}document.getElementById('x').textContent='jit:'+sum(2000);</script>"
+          $out = (.\target\release\slopbrowse.exe --dump "data:text/html,<p id=x></p><script>function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;}document.getElementById('x').textContent='jit:'+sum(2000);</script>" | Out-String)
+          $jitExit = $LASTEXITCODE
           Write-Output $out
-          if ($out -notmatch "jit:1999000") { throw "JS/JIT smoke test failed: $out" }
+          if ($jitExit -ne 0 -or $out -notmatch "jit:1999000") { throw "JS/JIT smoke test failed (exit $jitExit): $out" }
 
       - name: Package standard & portable zips + checksums
         shell: pwsh
@@ -157,10 +169,14 @@ jobs:
           "@ | Out-File -Encoding utf8 -FilePath "dist\$portable\portable.txt"
           Remove-Item Env:SLOP_PROFILE -ErrorAction SilentlyContinue
           $env:SLOP_NO_BYTECODE_CACHE = "1"
-          $pout = & ".\dist\$portable\slopbrowse.exe" --dump about:settings | Out-String
+          $pout = (& ".\dist\$portable\slopbrowse.exe" --dump about:settings | Out-String)
+          $pexit = $LASTEXITCODE
           Remove-Item Env:SLOP_NO_BYTECODE_CACHE -ErrorAction SilentlyContinue
-          if (-not ($pout -like "*$portable\profile*" -and $pout -like "*portabelt*")) {
-            throw "Portable mode smoke test failed: $pout"
+          $pflat = $pout -replace '[\r\n]+', ''
+          $hasProfile = $pflat.IndexOf("$portable\profile", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+          $hasPortable = $pflat.IndexOf("portabelt", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+          if ($pexit -ne 0 -or -not ($hasProfile -and $hasPortable)) {
+            throw "Portable mode smoke test failed (exit $pexit): $pout"
           }
           Remove-Item -Recurse -Force "dist\$portable\profile" -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip" -Force
