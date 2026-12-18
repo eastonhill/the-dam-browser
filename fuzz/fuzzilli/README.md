@@ -37,6 +37,17 @@ fuzz/fuzzilli/run.sh repro target/fuzzilli-storage/crashes/<file>.js
 both transcripts if they differ; `--no-diff` runs it once with the JIT;
 `--selftest` checks that a planted divergence is caught.
 
+In REPRL mode a divergence or a Rust panic is reported to Fuzzilli as a
+SIGABRT in the status word and the process carries on; real signals kill it.
+The process makes itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`): on
+Ubuntu the kernel pipes core dumps to apport, which takes 7–10 s per crash
+and turns every crash into a timeout, and RLIMIT_CORE cannot stop a piped
+dump.
+
+If Fuzzilli refuses to resume with "Unexpected /old_corpus directory found",
+an earlier run stopped during its corpus import: move the files from
+`old_corpus/` back into `corpus/` and remove the directory.
+
 Coverage comes from SanitizerCoverage (`-Cpasses=sancov-module`, edge guards)
 and `coverage.c`, after Fuzzilli's `Targets/coverage.c`.
 

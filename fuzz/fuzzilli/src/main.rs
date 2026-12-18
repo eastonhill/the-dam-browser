@@ -163,13 +163,14 @@ fn dump_script(names: &[u32]) -> String {
     } catch (e) { s += '!'; }
     return s;
   };
-  const out = [];
+  // A string, not an array: the program may have put setters on Array.prototype.
+  let out = '';
 "#,
     );
     for n in names {
-        s.push_str(&format!("  try {{ out.push('v{n}=' + desc(v{n})); }} catch (e) {{ out.push('v{n}=<unset>'); }}\n"));
+        s.push_str(&format!("  try {{ out += 'v{n}=' + desc(v{n}) + '\\n'; }} catch (e) {{ out += 'v{n}=<unset>\\n'; }}\n"));
     }
-    s.push_str("  return out.join('\\n');\n})()");
+    s.push_str("  return out;\n})()");
     s
 }
 
@@ -311,7 +312,22 @@ impl Harness {
     }
 }
 
+const SIGABRT: i32 = 6;
+unsafe extern "C" {
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+}
+
+/// No core dumps from this process. On Ubuntu the kernel pipes them to apport, which takes
+/// seconds per crash, longer than Fuzzilli's timeout, so crashes would show up as timeouts.
+/// RLIMIT_CORE cannot stop a piped dump (libreprl sets it to a hard 0; only 1 would), but the
+/// kernel never dumps a process that is not dumpable.
+fn disable_core_dumps() {
+    const PR_SET_DUMPABLE: i32 = 4;
+    unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
+}
+
 fn reprl(h: &mut Harness, diff: bool) {
+    disable_core_dumps();
     let mut ctrl_in = ManuallyDrop::new(unsafe { File::from_raw_fd(REPRL_CRFD) });
     let mut ctrl_out = ManuallyDrop::new(unsafe { File::from_raw_fd(REPRL_CWFD) });
     h.fuzzout = Some(ManuallyDrop::new(unsafe { File::from_raw_fd(REPRL_DWFD) }));
@@ -335,13 +351,27 @@ fn reprl(h: &mut Harness, diff: bool) {
         let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size) };
         let src = String::from_utf8_lossy(bytes).into_owned();
 
-        let (outcome, divergence) = h.execute(&src, diff, false);
-        if let Some(report) = divergence {
-            eprint!("{report}");
-            let _ = std::io::stderr().flush();
-            std::process::abort();
-        }
-        let status: u32 = if outcome.threw { 1 << 8 } else { 0 };
+        // A divergence or a Rust panic is reported to Fuzzilli as a crash by SIGABRT in the
+        // status word (REPRL's lower 8 bits), and the process carries on: every run has its own
+        // Runtime. A real signal kills the process as usual (without a core dump).
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.execute(&src, diff, false)));
+        let status: u32 = match result {
+            Ok((outcome, None)) => {
+                if outcome.threw {
+                    1 << 8
+                } else {
+                    0
+                }
+            }
+            Ok((_, Some(report))) => {
+                eprint!("{report}");
+                SIGABRT as u32
+            }
+            Err(_) => {
+                h.watchdog.disarm();
+                SIGABRT as u32
+            }
+        };
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         ctrl_out.write_all(&status.to_le_bytes()).expect("REPRL: write status");

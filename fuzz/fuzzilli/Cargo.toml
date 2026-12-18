@@ -13,7 +13,8 @@ slop_js = { path = "../../crates/slop_js" }
 
 [profile.release]
 debug = "line-tables-only"
-panic = "abort"
+# Unwind, so the REPRL loop can report a panic as a crash and keep its process.
+panic = "unwind"
 # Debug assertions catch engine invariants that a release build would let slide.
 debug-assertions = true
 # Off: much engine code wraps on purpose without wrapping_*; a panic there is noise.
