@@ -4295,6 +4295,113 @@ impl Canvas2D {
                 }
                 let Paint::Color(src) = brush.paint else { return false };
                 let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else {
+                    if self.state.clip.is_none()
+                        && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+                        && radii != [0.0; 4]
+                        && matches!(brush.op, Composite::Copy)
+                        && ax0 <= rx
+                        && ay0 <= ry
+                        && ax1 >= rx + rw
+                        && ay1 >= ry + rh
+                    {
+                        if !(rw > 0.0 && rh > 0.0) {
+                            return true;
+                        }
+                        self.ensure_cpu();
+                        self.cpu_dirty_for_gpu = true;
+                        self.gpu_clear_first = false;
+                        let (w, h) = (self.width(), self.height());
+                        let x0 = ((rx - 1.0).floor().max(0.0) as usize).min(w);
+                        let y0 = ((ry - 1.0).floor().max(0.0) as usize).min(h);
+                        let x1 = ((rx + rw + 1.0).ceil().max(0.0) as usize).min(w);
+                        let y1 = ((ry + rh + 1.0).ceil().max(0.0) as usize).min(h);
+                        if x1 <= x0 || y1 <= y0 {
+                            return true;
+                        }
+                        let rr = slop_svg::fit_radii(rw, rh, radii);
+                        let (hx, hy) = (rw * 0.5, rh * 0.5);
+                        let (cx, cy) = (rx + hx, ry + hy);
+                        let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+                        let sa8 = (sa * 255.0 + 0.5) as u8;
+                        let spx = if sa8 == 0 {
+                            [0, 0, 0, 0]
+                        } else {
+                            [
+                                (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                sa8,
+                            ]
+                        };
+                        let rgba = &mut self.image.rgba;
+                        let full_x0 = ((rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                        let full_x1 = ((rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
+                        let corner_x0 = ((rx + rr[0].max(rr[3]) + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                        let corner_x1 = ((rx + rw - rr[1].max(rr[2]) - 1.0).floor().max(0.0) as usize).clamp(corner_x0, x1);
+                        let mid_y_top = ry + rr[0].max(rr[1]) + 1.0;
+                        let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
+                        let inner_y_top = ry + 1.0;
+                        let inner_y_bot = ry + rh - 1.0;
+                        let copy_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32| {
+                            for px in rx0..rx1 {
+                                let x_rel = px as f32 + 0.5 - cx;
+                                let rad = if x_rel > 0.0 {
+                                    if y_rel < 0.0 { rr[1] } else { rr[2] }
+                                } else if y_rel < 0.0 {
+                                    rr[0]
+                                } else {
+                                    rr[3]
+                                };
+                                let qx = x_rel.abs() - hx + rad;
+                                let qy = y_rel.abs() - hy + rad;
+                                let out_d = if qx > 0.0 && qy > 0.0 {
+                                    (qx * qx + qy * qy).sqrt()
+                                } else {
+                                    qx.max(0.0).max(qy.max(0.0))
+                                };
+                                let d = qx.max(qy).min(0.0) + out_d - rad;
+                                let clip_cov = (0.5 - d).clamp(0.0, 1.0);
+                                if clip_cov > 0.0 {
+                                    let idx = row + px * 4;
+                                    if clip_cov >= 1.0 - 1e-6 {
+                                        rgba[idx..idx + 4].copy_from_slice(&spx);
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, clip_cov, Composite::Copy);
+                                    }
+                                }
+                            }
+                        };
+                        for py in y0..y1 {
+                            let pf_y = py as f32;
+                            let y_rel = pf_y + 0.5 - cy;
+                            let row = py * w * 4;
+                            if pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                                if full_x0 > x0 {
+                                    copy_sdf_range(rgba, row, x0, full_x0, y_rel);
+                                }
+                                for chunk in rgba[row + full_x0 * 4..row + full_x1 * 4].chunks_exact_mut(4) {
+                                    chunk.copy_from_slice(&spx);
+                                }
+                                if x1 > full_x1 {
+                                    copy_sdf_range(rgba, row, full_x1, x1, y_rel);
+                                }
+                            } else if pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                                if corner_x0 > x0 {
+                                    copy_sdf_range(rgba, row, x0, corner_x0, y_rel);
+                                }
+                                for chunk in rgba[row + corner_x0 * 4..row + corner_x1 * 4].chunks_exact_mut(4) {
+                                    chunk.copy_from_slice(&spx);
+                                }
+                                if x1 > corner_x1 {
+                                    copy_sdf_range(rgba, row, corner_x1, x1, y_rel);
+                                }
+                            } else {
+                                copy_sdf_range(rgba, row, x0, x1, y_rel);
+                            }
+                        }
+                        self.mark_dirty();
+                        return true;
+                    }
                     return false;
                 };
                 let (w, h) = (self.width(), self.height());
@@ -4436,6 +4543,133 @@ impl Canvas2D {
             }
             let Paint::Color(src) = brush.paint else { return false };
             let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else {
+                if self.state.clip.is_none()
+                    && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+                    && radii != [0.0; 4]
+                {
+                    if !(rw > 0.0 && rh > 0.0) {
+                        return true;
+                    }
+                    self.ensure_cpu();
+                    self.cpu_dirty_for_gpu = true;
+                    self.gpu_clear_first = false;
+                    let (w, h) = (self.width(), self.height());
+                    let x0 = ((ax0.max(rx - 1.0)).floor().max(0.0) as usize).min(w);
+                    let y0 = ((ay0.max(ry - 1.0)).floor().max(0.0) as usize).min(h);
+                    let x1 = ((ax1.min(rx + rw + 1.0)).ceil().max(0.0) as usize).min(w);
+                    let y1 = ((ay1.min(ry + rh + 1.0)).ceil().max(0.0) as usize).min(h);
+                    if x1 <= x0 || y1 <= y0 {
+                        return true;
+                    }
+                    let rr = slop_svg::fit_radii(rw, rh, radii);
+                    let (hx, hy) = (rw * 0.5, rh * 0.5);
+                    let (cx, cy) = (rx + hx, ry + hy);
+                    let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+                    let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let opaque = sa >= 1.0 - 1e-6;
+                    let op = brush.op;
+                    let rgba = &mut self.image.rgba;
+                    let full_x0 = (ax0.max(rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                    let full_x1 = (ax1.min(rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
+                    let corner_x0 = (ax0.max(rx + rr[0].max(rr[3]) + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                    let corner_x1 = (ax1.min(rx + rw - rr[1].max(rr[2]) - 1.0).floor().max(0.0) as usize).clamp(corner_x0, x1);
+                    let mid_y_top = ry + rr[0].max(rr[1]) + 1.0;
+                    let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
+                    let inner_y_top = ry + 1.0;
+                    let inner_y_bot = ry + rh - 1.0;
+                    let comp_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32, cy_cov: f32| {
+                        for px in rx0..rx1 {
+                            let pf_x = px as f32;
+                            let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
+                            if !(cx_cov > 0.0) {
+                                continue;
+                            }
+                            let x_rel = pf_x + 0.5 - cx;
+                            let rad = if x_rel > 0.0 {
+                                if y_rel < 0.0 { rr[1] } else { rr[2] }
+                            } else if y_rel < 0.0 {
+                                rr[0]
+                            } else {
+                                rr[3]
+                            };
+                            let qx = x_rel.abs() - hx + rad;
+                            let qy = y_rel.abs() - hy + rad;
+                            let out_d = if qx > 0.0 && qy > 0.0 {
+                                (qx * qx + qy * qy).sqrt()
+                            } else {
+                                qx.max(0.0).max(qy.max(0.0))
+                            };
+                            let d = qx.max(qy).min(0.0) + out_d - rad;
+                            let clip_cov = (0.5 - d).clamp(0.0, 1.0);
+                            if clip_cov > 0.0 {
+                                let idx = row + px * 4;
+                                composite(&mut rgba[idx..idx + 4], src, brush.alpha * cx_cov * cy_cov, clip_cov, op);
+                            }
+                        }
+                    };
+                    let comp_flat_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize| {
+                        match op {
+                            Composite::Xor if opaque => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx..idx + 4].fill(0);
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::DestinationOut if opaque => {
+                                rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
+                            }
+                            _ => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                }
+                            }
+                        }
+                    };
+                    for py in y0..y1 {
+                        let pf_y = py as f32;
+                        let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                        if !(cy_cov > 0.0) {
+                            continue;
+                        }
+                        let y_rel = pf_y + 0.5 - cy;
+                        let row = py * w * 4;
+                        let full_y = cy_cov >= 1.0 - 1e-6;
+                        if full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                            if full_x0 > x0 {
+                                comp_sdf_range(rgba, row, x0, full_x0, y_rel, cy_cov);
+                            }
+                            comp_flat_range(rgba, row, full_x0, full_x1);
+                            if x1 > full_x1 {
+                                comp_sdf_range(rgba, row, full_x1, x1, y_rel, cy_cov);
+                            }
+                        } else if full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                            if corner_x0 > x0 {
+                                comp_sdf_range(rgba, row, x0, corner_x0, y_rel, cy_cov);
+                            }
+                            comp_flat_range(rgba, row, corner_x0, corner_x1);
+                            if x1 > corner_x1 {
+                                comp_sdf_range(rgba, row, corner_x1, x1, y_rel, cy_cov);
+                            }
+                        } else {
+                            comp_sdf_range(rgba, row, x0, x1, y_rel, cy_cov);
+                        }
+                    }
+                    self.mark_dirty();
+                    return true;
+                }
                 return false;
             };
             self.ensure_cpu();
