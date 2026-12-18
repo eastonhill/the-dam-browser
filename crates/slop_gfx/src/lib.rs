@@ -53,6 +53,13 @@ impl Canvas {
         Canvas { width, height, pixels: vec![0; width * height], clip: whole, limit: whole }
     }
 
+    /// Build a canvas reusing an existing pixel buffer of length `width * height`.
+    pub fn from_pixels(width: usize, height: usize, pixels: Vec<u32>) -> Self {
+        debug_assert_eq!(pixels.len(), width * height);
+        let whole = (0, 0, width as i32, height as i32);
+        Canvas { width, height, pixels, clip: whole, limit: whole }
+    }
+
     /// Limit all drawing to a rectangle (intersected with the canvas);
     /// `None` removes the limit.
     pub fn set_clip(&mut self, rect: Option<(i32, i32, i32, i32)>) {
@@ -147,28 +154,119 @@ impl Canvas {
         let sx0 = (x0 as i32 - x) as usize;
         let len = x1 - x0;
         let alpha_u = alpha as u32;
+        let is_black = color == 0;
         let blend_span = |cov_slice: &[u8], dst_slice: &mut [u32]| {
+            let mut i = 0;
+            let n = cov_slice.len();
             if alpha == 255 {
-                for (&c, dst) in cov_slice.iter().zip(dst_slice.iter_mut()) {
-                    if c == 0 {
+                while i + 8 <= n {
+                    let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        i += 8;
                         continue;
                     }
+                    if word == u64::MAX {
+                        dst_slice[i..i + 8].fill(color);
+                        i += 8;
+                        continue;
+                    }
+                    for k in 0..8 {
+                        let c = cov_slice[i + k];
+                        if c == 0 {
+                            continue;
+                        }
+                        if c == 255 {
+                            dst_slice[i + k] = color;
+                            continue;
+                        }
+                        dst_slice[i + k] = blend_over(dst_slice[i + k], sr, sg, sb, c as u32);
+                    }
+                    i += 8;
+                }
+                while i < n {
+                    let c = cov_slice[i];
                     if c == 255 {
-                        *dst = color;
+                        dst_slice[i] = color;
+                    } else if c != 0 {
+                        dst_slice[i] = blend_over(dst_slice[i], sr, sg, sb, c as u32);
+                    }
+                    i += 1;
+                }
+            } else if is_black {
+                // Common case: black drop/box shadows (`rgba(0, 0, 0, a)`),
+                // where `sr == sg == sb == 0` so blending only scales dst by `255 - a`.
+                while i + 8 <= n {
+                    let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        i += 8;
                         continue;
                     }
-                    *dst = blend_over(*dst, sr, sg, sb, c as u32);
+                    for k in 0..8 {
+                        let c = cov_slice[i + k];
+                        if c == 0 {
+                            continue;
+                        }
+                        let a = div255(c as u32 * alpha_u);
+                        if a == 0 {
+                            continue;
+                        }
+                        let inv = 255 - a;
+                        let dst = dst_slice[i + k];
+                        let da = dst >> 24;
+                        let out_a = if da == 0 { 0 } else { div255(da * inv) };
+                        dst_slice[i + k] = (out_a << 24)
+                            | (div255(((dst >> 16) & 0xff) * inv) << 16)
+                            | (div255(((dst >> 8) & 0xff) * inv) << 8)
+                            | div255((dst & 0xff) * inv);
+                    }
+                    i += 8;
+                }
+                while i < n {
+                    let c = cov_slice[i];
+                    if c != 0 {
+                        let a = div255(c as u32 * alpha_u);
+                        if a != 0 {
+                            let inv = 255 - a;
+                            let dst = dst_slice[i];
+                            let da = dst >> 24;
+                            let out_a = if da == 0 { 0 } else { div255(da * inv) };
+                            dst_slice[i] = (out_a << 24)
+                                | (div255(((dst >> 16) & 0xff) * inv) << 16)
+                                | (div255(((dst >> 8) & 0xff) * inv) << 8)
+                                | div255((dst & 0xff) * inv);
+                        }
+                    }
+                    i += 1;
                 }
             } else {
-                for (&c, dst) in cov_slice.iter().zip(dst_slice.iter_mut()) {
-                    if c == 0 {
+                while i + 8 <= n {
+                    let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        i += 8;
                         continue;
                     }
-                    let a = div255(c as u32 * alpha_u);
-                    if a == 0 {
-                        continue;
+                    for k in 0..8 {
+                        let c = cov_slice[i + k];
+                        if c == 0 {
+                            continue;
+                        }
+                        let a = div255(c as u32 * alpha_u);
+                        if a == 0 {
+                            continue;
+                        }
+                        dst_slice[i + k] = blend_over(dst_slice[i + k], sr, sg, sb, a);
                     }
-                    *dst = blend_over(*dst, sr, sg, sb, a);
+                    i += 8;
+                }
+                while i < n {
+                    let c = cov_slice[i];
+                    if c != 0 {
+                        let a = div255(c as u32 * alpha_u);
+                        if a != 0 {
+                            dst_slice[i] = blend_over(dst_slice[i], sr, sg, sb, a);
+                        }
+                    }
+                    i += 1;
                 }
             }
         };
@@ -1061,4 +1159,51 @@ pub fn load_system_font(kind: FontKind) -> Option<Font> {
     };
     let bytes = cached_system_font_bytes()[idx].as_ref()?;
     Font::from_bytes(bytes.clone()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_coverage_u8_chunked_fast_paths_match_scalar_blend_over() {
+        let w = 23usize;
+        let h = 5usize;
+        let mut cov = vec![0u8; w * h];
+        // Mix of 8-byte zero runs, full-255 runs, partial coverage, and tail bytes.
+        for y in 0..h {
+            for x in 0..w {
+                cov[y * w + x] = match (x, y) {
+                    (0..=7, 0) => 0,
+                    (8..=15, 0) => 255,
+                    (16..=22, 0) => ((x * 37) % 256) as u8,
+                    _ => ((x * 29 + y * 53) % 256) as u8,
+                };
+            }
+        }
+        for (color, alpha) in [(rgb(0, 0, 0), 153), (rgb(0, 0, 0), 255), (rgb(40, 120, 220), 180), (rgb(40, 120, 220), 255)] {
+            let mut got = Canvas::new(w, h);
+            let mut expected = Canvas::new(w, h);
+            for (i, p) in got.pixels.iter_mut().enumerate() {
+                // Mix opaque pixels and translucent top-byte pixels.
+                *p = if i % 7 == 0 { 0x8020_4060 } else { rgb((i * 11) as u8, (i * 19) as u8, (i * 23) as u8) };
+            }
+            expected.pixels.copy_from_slice(&got.pixels);
+
+            got.blend_coverage_u8(&cov, w, h, 0, 0, color, alpha, None);
+
+            let (sr, sg, sb) = ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+            for (&c, dst) in cov.iter().zip(expected.pixels.iter_mut()) {
+                if c == 0 {
+                    continue;
+                }
+                let a = if alpha == 255 { c as u32 } else { div255(c as u32 * alpha as u32) };
+                if a == 0 {
+                    continue;
+                }
+                *dst = if a == 255 { color } else { blend_over(*dst, sr, sg, sb, a) };
+            }
+            assert_eq!(got.pixels, expected.pixels, "mismatch for color={color:#08x} alpha={alpha}");
+        }
+    }
 }
