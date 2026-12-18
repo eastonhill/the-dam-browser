@@ -9185,13 +9185,25 @@ impl Canvas2D {
                         let dt_dx = (a * d.x + b * d.y) * inv_len2;
                         let dt_dy = (c * d.x + dd * d.y) * inv_len2;
                         let t_origin = ((e - from.x) * d.x + (f - from.y) * d.y) * inv_len2;
+                        let alpha = brush.alpha;
+                        let mut lut = [[0u8; 4]; 256];
+                        for (i, slot) in lut.iter_mut().enumerate() {
+                            let col = stop_color(stops, i as f32 / 255.0);
+                            *slot = [
+                                (col[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (col[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (col[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                ((col[3] * alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            ];
+                        }
                         for my in 0..mh {
+                            let Some((sx0, sx1)) = self.scratch_mask.row_span(my) else { continue };
                             let y = by0 + my;
-                            let acc_row = self.scratch_mask.row_acc(my);
-                            let dst_row = &mut rgba[(y * w + bx0) * 4..(y * w + bx1) * 4];
-                            let mut t = t_origin + (bx0 as f32 + 0.5) * dt_dx + (y as f32 + 0.5) * dt_dy;
+                            let acc_row = &self.scratch_mask.row_acc(my)[sx0..sx1];
+                            let dst_row = &mut rgba[(y * w + bx0 + sx0) * 4..(y * w + bx0 + sx1) * 4];
+                            let mut t = t_origin + ((bx0 + sx0) as f32 + 0.5) * dt_dx + (y as f32 + 0.5) * dt_dy;
                             let mut sum = 0.0f32;
-                            for (mx, &da) in acc_row.iter().enumerate() {
+                            for (i, &da) in acc_row.iter().enumerate() {
                                 sum += da;
                                 if sum != 0.0 {
                                     let cov = cov_of(sum);
@@ -9199,28 +9211,57 @@ impl Canvas2D {
                                         let clip_cov = if no_clip {
                                             1.0
                                         } else if let Some(ref cm) = mask_clip {
-                                            cm[y * w + bx0 + mx]
+                                            cm[y * w + bx0 + sx0 + i]
                                         } else if let Some((crect, cradii)) = rect_clip {
-                                            Self::gpu_clip_cov_at(crect, cradii, bx0 + mx, y)
+                                            Self::gpu_clip_cov_at(crect, cradii, bx0 + sx0 + i, y)
                                         } else {
                                             1.0
                                         };
                                         if clip_cov > 0.0 {
-                                            let color = stop_color(stops, t);
-                                            let sa = (color[3] * cov * brush.alpha).clamp(0.0, 1.0) * clip_cov;
-                                            if sa > 0.0 {
-                                                let src_u8 = [
-                                                    (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                                    (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                                    (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                                ];
-                                                source_over_pixel_fast(&mut dst_row[mx * 4..mx * 4 + 4], color, src_u8, sa);
+                                            let s = lut[(t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize];
+                                            let eff_cov = cov * clip_cov;
+                                            let sa = if eff_cov >= 1.0 - 1e-6 {
+                                                s[3] as u32
+                                            } else {
+                                                (s[3] as f32 * eff_cov + 0.5) as u32
+                                            };
+                                            if sa > 0 {
+                                                let di = i * 4;
+                                                if sa >= 255 {
+                                                    dst_row[di] = s[0];
+                                                    dst_row[di + 1] = s[1];
+                                                    dst_row[di + 2] = s[2];
+                                                    dst_row[di + 3] = 255;
+                                                } else {
+                                                    let da8 = dst_row[di + 3] as u32;
+                                                    if da8 == 0 {
+                                                        dst_row[di] = s[0];
+                                                        dst_row[di + 1] = s[1];
+                                                        dst_row[di + 2] = s[2];
+                                                        dst_row[di + 3] = sa as u8;
+                                                    } else if da8 == 255 {
+                                                        let inv = 255 - sa;
+                                                        dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * inv + 127) / 255) as u8;
+                                                        dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * inv + 127) / 255) as u8;
+                                                        dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * inv + 127) / 255) as u8;
+                                                    } else {
+                                                        let inv = 255 - sa;
+                                                        let da_inv = (da8 * inv + 127) / 255;
+                                                        let out_a = sa + da_inv;
+                                                        let half = out_a >> 1;
+                                                        dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 3] = out_a.min(255) as u8;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 t += dt_dx;
                             }
+                            self.scratch_mask.clear_row(my);
                         }
                     }
                     self.mark_dirty();
