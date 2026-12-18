@@ -5723,6 +5723,22 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     getClientRects() {
       const out = [];
+      if (!this.collapsed && this._sc && this._ec && this._sc._id !== undefined && this._ec._id !== undefined
+          && this._sc.isConnected && host.textRects) {
+        let rootEl = this.commonAncestorContainer;
+        while (rootEl && rootEl.nodeType !== 1) rootEl = rootEl.parentNode;
+        const rootId = (rootEl && rootEl._id !== undefined) ? rootEl._id : (documentObject && documentObject.body ? documentObject.body._id : null);
+        if (rootId !== null) {
+          const flat = host.textRects(rootId, this._sc._id, this._so, this._ec._id, this._eo);
+          if (flat && flat.length >= 4) {
+            const sx = host.scrollX(), sy = host.scroll();
+            for (let i = 0; i + 3 < flat.length; i += 4) {
+              out.push(new DOMRect(flat[i] - sx, flat[i + 1] - sy, flat[i + 2], flat[i + 3]));
+            }
+            return rectList(out);
+          }
+        }
+      }
       const walk = n => { for (let c = n.firstChild; c; c = c.nextSibling) { if (c.nodeType === 1 && this._contains(c)) out.push(c.getBoundingClientRect()); else walk(c); } };
       walk(this.commonAncestorContainer);
       if (!out.length) { let e = this._sc; while (e && e.nodeType !== 1) e = e.parentNode; if (e && e.getBoundingClientRect) out.push(e.getBoundingClientRect()); }
