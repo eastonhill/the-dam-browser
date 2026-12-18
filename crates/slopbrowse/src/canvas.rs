@@ -4144,11 +4144,13 @@ impl Canvas2D {
     /// including solid-color rects with `shadowBlur`).
     fn try_cpu_fill_rect(&mut self, x: f32, y: f32, rw: f32, rh: f32, brush: &Brush) -> bool {
         let t = self.state.transform.0;
-        if t[1] != 0.0 || t[2] != 0.0 || !(t[0] > 0.0) || !(t[3] > 0.0) {
+        if t[1] != 0.0 || t[2] != 0.0 || t[0] == 0.0 || t[3] == 0.0 || !t[0].is_finite() || !t[3].is_finite() {
             return false;
         }
-        let (ax0, ax1) = if rw >= 0.0 { (x * t[0] + t[4], (x + rw) * t[0] + t[4]) } else { ((x + rw) * t[0] + t[4], x * t[0] + t[4]) };
-        let (ay0, ay1) = if rh >= 0.0 { (y * t[3] + t[5], (y + rh) * t[3] + t[5]) } else { ((y + rh) * t[3] + t[5], y * t[3] + t[5]) };
+        let (px0, px1) = (x * t[0] + t[4], (x + rw) * t[0] + t[4]);
+        let (py0, py1) = (y * t[3] + t[5], (y + rh) * t[3] + t[5]);
+        let (ax0, ax1) = (px0.min(px1), px0.max(px1));
+        let (ay0, ay1) = (py0.min(py1), py0.max(py1));
         if let Some(sh) = self.shadow {
             if self.filters.is_empty() && matches!(brush.op, Composite::SourceOver) && brush.alpha > 0.0 {
                 if let (Paint::Color(src), Some(clip_bounds)) = (&brush.paint, self.cpu_rect_clip_bounds()) {
