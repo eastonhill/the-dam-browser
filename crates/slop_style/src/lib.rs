@@ -35,7 +35,7 @@ pub use animation::{Animations, CompositorValues, ScriptAnimation, ScriptControl
 pub use background::{BgImage, BgLayer, BgSize, ColorInterpolation, ColorStop, Gradient, GradientAngle, RadialSize};
 pub use border_image::{BorderImage, BorderImageOutset, BorderImageRepeat, BorderImageWidth, BorderSlice};
 pub use grid::{GridLine, Track, TrackList, TrackSize};
-pub use values::{Color, Length, Lin};
+pub use values::{Color, Length, Lin, text_zoom, with_text_zoom};
 use values::{ColorValue, Ctx, keyword, parse_color, parse_length, parse_number, single};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12146,6 +12146,16 @@ where
     })
 }
 
+fn zoomed_initial<'a>(base: &'a ComputedStyle, tz: f32) -> std::borrow::Cow<'a, ComputedStyle> {
+    if (tz - 1.0).abs() <= 1e-6 {
+        std::borrow::Cow::Borrowed(base)
+    } else {
+        let mut s = base.clone();
+        s.font_size = 16.0 * tz;
+        std::borrow::Cow::Owned(s)
+    }
+}
+
 fn style_element_path_inner<F>(
     p: &Prepared,
     doc: &Document,
@@ -12161,12 +12171,14 @@ where
 {
     let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, registry, inline_attrs, .. } = p;
     scratch.ensure_len(doc.nodes.len());
+    let tz = values::text_zoom();
     let (_registry_guard, doc_initial) = registered_for(doc, registry, initial, env);
-    let initial = doc_initial.as_ref().unwrap_or(initial);
+    let initial = zoomed_initial(doc_initial.as_ref().unwrap_or(initial), tz);
+    let initial: &ComputedStyle = &initial;
     let mut ancestors = AncestorFilter::default();
     let mut effective_containers: Option<HashMap<NodeId, (f32, f32)>> = None;
-    let mut root_font = 16.0f32;
-    let mut root_font_size = 16.0f32;
+    let mut root_font = 16.0f32 * tz;
+    let mut root_font_size = 16.0f32 * tz;
     let doc_el = doc.document_element();
     values::set_root_line_height(0.0);
     values::set_root_font_units(0.0, 0.0);
@@ -12332,7 +12344,7 @@ where
         ancestors.push(doc, el, &index.doc);
 
         let parent_style = parent.as_deref().unwrap_or(initial);
-        let root_size = if is_root { 16.0 } else { root_font_size };
+        let root_size = if is_root { 16.0 * tz } else { root_font_size };
         let lang = el_data.attr("lang").or_else(|| el_data.attr("xml:lang"));
         let has_inert_attr = el_data.namespace == slop_html::Namespace::Html && el_data.attr("inert").is_some();
         let escapes_inert = doc.modal_dialogs.contains(&el)
@@ -12515,8 +12527,10 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
     let track_starting = *has_starting_style && timeline.is_some();
     let mut after_change_nodes: Vec<Option<Rc<ComputedStyle>>> = if track_starting { vec![None; doc.nodes.len()] } else { Vec::new() };
     let mut effective_containers: Option<HashMap<NodeId, (f32, f32)>> = None;
+    let tz = values::text_zoom();
     let (_registry_guard, doc_initial) = registered_for(doc, registry, initial, env);
-    let initial = doc_initial.as_ref().unwrap_or(initial);
+    let initial = zoomed_initial(doc_initial.as_ref().unwrap_or(initial), tz);
+    let initial: &ComputedStyle = &initial;
     let mut ancestors = AncestorFilter::default();
     let mut candidates: Vec<usize> = Vec::new();
     let mut map = StyleMap {
@@ -12528,7 +12542,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
     };
     let mut container_of: Vec<(f32, f32)> = vec![(env.width, env.height); doc.nodes.len()];
     let mut flat_parents: Vec<Option<NodeId>> = vec![None; doc.nodes.len()];
-    let mut root_font = 16.0f32;
+    let mut root_font = 16.0f32 * tz;
     let doc_el = doc.document_element();
     // Inside a `display: none` subtree: not rendered, so not animated.
     let mut hidden: Vec<bool> = vec![false; doc.nodes.len()];
@@ -12581,7 +12595,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
         }
     };
     let mut shared_parents: Vec<Option<Rc<ComputedStyle>>> = Vec::new();
-    let mut root_font_size = 16.0;
+    let mut root_font_size = 16.0 * tz;
     values::set_root_line_height(0.0);
     values::set_root_font_units(0.0, 0.0);
 
@@ -12986,7 +13000,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
 
         let parent_style = parent.as_deref().unwrap_or(&initial);
         let is_root = raw_parent == Some(Document::ROOT);
-        let root_size = if is_root { 16.0 } else { root_font_size };
+        let root_size = if is_root { 16.0 * tz } else { root_font_size };
         // Style sharing: an element with the same parent style, the same
         // matched rules, the same inline style attribute, and nothing else
         // of its own (presentational hints, pseudo-elements) gets the same
@@ -13584,7 +13598,7 @@ fn populate_scroll_markers(p: &Prepared, env: &MediaEnv, doc: &Document, map: &m
         .document_element()
         .and_then(|re| map.nodes.get(re)?.as_ref())
         .map(|rs| rs.font_size / rs.effective_zoom.max(1e-6))
-        .unwrap_or(16.0);
+        .unwrap_or(16.0 * values::text_zoom());
     let smg_rules: Vec<&FlatRule> = p
         .rules
         .iter()
@@ -13763,8 +13777,10 @@ fn restyle_subtrees_prepared(
     let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs } = p;
     map.counter_styles = counter_styles.clone();
     map.shadow_counter_styles = shadow_counter_styles.clone();
+    let tz = values::text_zoom();
     let (_registry_guard, doc_initial) = registered_for(doc, registry, initial, env);
-    let initial = doc_initial.as_ref().unwrap_or(initial);
+    let initial = zoomed_initial(doc_initial.as_ref().unwrap_or(initial), tz);
+    let initial: &ComputedStyle = &initial;
     let doc_el = doc.document_element();
     map.extend_len(doc.nodes.len());
     let mut layout_changed = false;
@@ -13821,7 +13837,7 @@ fn restyle_subtrees_prepared(
         work_queue.push_back(r);
     }
 
-    let root_font_size = doc_el.and_then(|h| map.nodes.get(h)).and_then(|s| s.as_ref()).map_or(16.0, |s| s.font_size / s.effective_zoom);
+    let root_font_size = doc_el.and_then(|h| map.nodes.get(h)).and_then(|s| s.as_ref()).map_or(16.0 * tz, |s| s.font_size / s.effective_zoom);
     values::set_root_line_height(map.root_line_height);
     let default_seen = (env.width, env.height);
     let empty_counters = Counters::default();
@@ -15003,9 +15019,10 @@ fn compute(
         ..pre_zoom_ctx
     };
     if let Some(raw) = spec.get("font-size") {
+        let tz = values::text_zoom();
         match global(raw) {
             Some(Global::Inherit | Global::Unset) => s.font_size = parent_font_zoomed,
-            Some(Global::Initial) => s.font_size = 16.0 * eff_zoom,
+            Some(Global::Initial) => s.font_size = 16.0 * eff_zoom * tz,
             None => {
                 if let Some(v) = compute_font_size(raw, parent_font_zoomed, &parent_ctx) {
                     s.font_size = v;
@@ -19915,8 +19932,9 @@ fn parse_shadows(v: &[CV], ctx: &Ctx, current: Color, allow_inset_and_spread: bo
 }
 
 fn compute_font_size(v: &[CV], parent: f32, ctx: &Ctx) -> Option<f32> {
+    let tz = values::text_zoom();
     if let Some(k) = keyword(v) {
-        let z = if ctx.zoom > 0.0 { ctx.zoom } else { 1.0 };
+        let z = if ctx.zoom > 0.0 { ctx.zoom } else { 1.0 } * tz;
         return Some(match k.as_str() {
             "xx-small" => 9.0 * z,
             "x-small" => 10.0 * z,
@@ -19931,8 +19949,11 @@ fn compute_font_size(v: &[CV], parent: f32, ctx: &Ctx) -> Option<f32> {
             _ => return None,
         });
     }
-    // em and % are relative to the parent's font size here.
-    let l = parse_length(v, &Ctx { font_size: parent, ..*ctx })?;
+    // em and % are relative to the parent's font size here; absolute and
+    // viewport/container units scale by browser text-only zoom (`tz`), while
+    // font-relative units (`em`/`rem`/`ch`/`ex`/`lh`/`%`) inherit it without
+    // double-scaling.
+    let l = values::with_font_size_scale(tz, || parse_length(v, &Ctx { font_size: parent, ..*ctx }))?;
     Some(l.resolve(parent).max(0.0))
 }
 
@@ -22556,5 +22577,112 @@ mod tests {
         assert_eq!(cssom::css_value(mk_s, "animation-duration").as_deref(), Some("1s"));
         assert_eq!(cssom::css_value(mk_s, "line-break").as_deref(), Some("anywhere"));
         assert_eq!(cssom::css_value(mk_s, "list-style").as_deref(), Some("outside none disc"));
+    }
+
+    #[test]
+    fn text_only_zoom_scales_fonts_without_scaling_non_font_boxes() {
+        let html = r#"<!doctype html>
+            <style>
+                #px { font-size: 14px; width: 200px; height: 100px; padding: 10px; border: 2px solid black; }
+                #pt { font-size: 12pt; }
+                #kw { font-size: medium; }
+                #kwl { font-size: large; }
+                #init { font-size: initial; }
+                #parent { font-size: 20px; }
+                #em { font-size: 1.5em; width: 10em; }
+                #pct { font-size: 150%; }
+                #larger { font-size: larger; }
+                #rem { font-size: 1.5rem; }
+                #calc { font-size: calc(12px + 0.5rem); }
+                #clamp { font-size: clamp(12px, 2vw, 24px); }
+                #zoomed { font-size: 10px; zoom: 2; }
+            </style>
+            <div id="def">Default</div>
+            <div id="px">Px</div>
+            <div id="pt">Pt</div>
+            <div id="kw">Kw</div>
+            <div id="kwl">Kwl</div>
+            <div id="init">Init</div>
+            <div id="parent">
+                <span id="em">Em</span>
+                <span id="pct">Pct</span>
+                <span id="larger">Larger</span>
+            </div>
+            <div id="rem">Rem</div>
+            <div id="calc">Calc</div>
+            <div id="clamp">Clamp</div>
+            <div id="zoomed">Zoomed</div>"#;
+        let doc = slop_html::parse(html);
+        let sheet = slop_css::parse_stylesheet(
+            &doc.descendants(Document::ROOT)
+                .filter_map(|n| doc.element(n).filter(|e| e.is_html("style")).map(|_| doc.text_content(n)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let author = vec![AuthorSheet::new(sheet, None, None)];
+        let env = MediaEnv { width: 1000.0, height: 800.0, device_pixel_ratio: 1.0 };
+        let id = |name: &str| doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(name)).unwrap();
+        let approx = |a: f32, b: f32, label: &str| {
+            assert!((a - b).abs() < 0.05, "{label}: got {a}, expected {b}");
+        };
+
+        assert_eq!(text_zoom(), 1.0);
+        let s1 = style_document(&doc, &author, &env);
+        let s15 = with_text_zoom(1.5, || {
+            assert!((text_zoom() - 1.5).abs() < 1e-6);
+            style_document(&doc, &author, &env)
+        });
+        assert_eq!(text_zoom(), 1.0, "with_text_zoom must restore previous factor");
+
+        // Invalid zoom factors fall back safely to 1.0.
+        with_text_zoom(f32::NAN, || assert_eq!(text_zoom(), 1.0));
+        with_text_zoom(0.0, || assert_eq!(text_zoom(), 1.0));
+        with_text_zoom(-2.0, || assert_eq!(text_zoom(), 1.0));
+
+        // Every font-size mode scales cleanly by 1.5x without double-scaling relatives.
+        approx(s15[id("def")].as_ref().unwrap().font_size, 24.0, "default 16px * 1.5");
+        approx(s15[id("px")].as_ref().unwrap().font_size, 21.0, "14px * 1.5");
+        approx(s15[id("pt")].as_ref().unwrap().font_size, 24.0, "12pt (16px) * 1.5");
+        approx(s15[id("kw")].as_ref().unwrap().font_size, 24.0, "medium (16px) * 1.5");
+        approx(s15[id("kwl")].as_ref().unwrap().font_size, 27.0, "large (18px) * 1.5");
+        approx(s15[id("init")].as_ref().unwrap().font_size, 24.0, "initial (16px) * 1.5");
+        approx(s15[id("parent")].as_ref().unwrap().font_size, 30.0, "20px * 1.5");
+        approx(s15[id("em")].as_ref().unwrap().font_size, 45.0, "1.5em of 30px (no double scale)");
+        approx(s15[id("pct")].as_ref().unwrap().font_size, 45.0, "150% of 30px (no double scale)");
+        approx(s15[id("larger")].as_ref().unwrap().font_size, 36.0, "larger of 30px (no double scale)");
+        approx(s15[id("rem")].as_ref().unwrap().font_size, 36.0, "1.5rem of 24px (no double scale)");
+        approx(s15[id("calc")].as_ref().unwrap().font_size, 30.0, "calc(12px*1.5 + 0.5*24px) = 30px");
+        approx(s15[id("clamp")].as_ref().unwrap().font_size, 30.0, "clamp(18px, 2vw*1.5=30px, 36px)");
+        approx(s15[id("zoomed")].as_ref().unwrap().font_size, 30.0, "10px * css zoom 2 * text zoom 1.5");
+
+        // Non-font px properties stay completely unscaled.
+        let px1 = s1[id("px")].as_ref().unwrap();
+        let px15 = s15[id("px")].as_ref().unwrap();
+        assert_eq!(px15.width, px1.width, "px width must stay unscaled under text-only zoom");
+        assert_eq!(px15.height, px1.height, "px height must stay unscaled under text-only zoom");
+        assert_eq!(px15.padding, px1.padding, "px padding must stay unscaled under text-only zoom");
+        assert_eq!(px15.border_width, px1.border_width, "px border-width must stay unscaled under text-only zoom");
+
+        // Font-relative em width scales naturally with text so em-sized boxes do not clip text.
+        match s15[id("em")].as_ref().unwrap().width {
+            Size::Len(Length::Lin(l)) => approx(l.px, 450.0, "10em width at 45px font-size"),
+            ref other => panic!("expected linear length for 10em width, got {other:?}"),
+        }
+
+        // `html { font-size: 62.5%; } body { font-size: 1.6rem; }` (common 10px/16px pattern)
+        let rem_doc = slop_html::parse("<style>html{font-size:62.5%;} body{font-size:1.6rem;}</style><body>hi</body>");
+        let rem_sheet = slop_css::parse_stylesheet("html{font-size:62.5%;} body{font-size:1.6rem;}");
+        let rem_author = vec![AuthorSheet::new(rem_sheet, None, None)];
+        let rem_s15 = with_text_zoom(1.5, || style_document(&rem_doc, &rem_author, &env));
+        let html_node = rem_doc.document_element().unwrap();
+        let body_node = rem_doc.descendants(Document::ROOT).find(|&n| rem_doc.element(n).is_some_and(|e| e.is_html("body"))).unwrap();
+        approx(rem_s15[html_node].as_ref().unwrap().font_size, 15.0, "62.5% of 24px = 15px");
+        approx(rem_s15[body_node].as_ref().unwrap().font_size, 24.0, "1.6rem of 15px = 24px");
+
+        // `style_element_path` (getComputedStyle fast path) matches `style_document`.
+        let prepared = PreparedSheets::new(Rc::new(author), &env, false, true);
+        let path_em = with_text_zoom(1.5, || prepared.style_element_path(&doc, id("em"), &HashMap::new(), |_| None));
+        let path_em_style = path_em.iter().find(|(n, _)| *n == id("em")).unwrap().1.clone();
+        approx(path_em_style.font_size, 45.0, "style_element_path matches style_document");
     }
 }

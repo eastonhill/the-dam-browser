@@ -1260,9 +1260,25 @@ fn cli_builtin_page(
     }
 }
 
+fn env_text_zoom() -> Option<f32> {
+    std::env::var("SLOP_TEXT_ZOOM")
+        .ok()
+        .and_then(|v| {
+            let trimmed = v.trim();
+            let pct = trimmed.ends_with('%');
+            trimmed.trim_end_matches('%').parse::<f32>().ok().map(|n| if pct { n / 100.0 } else { n })
+        })
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .map(|z| z.clamp(0.3, 5.0))
+}
+
 fn dump(target: &str, scripts: bool) -> i32 {
     let settings = settings::Settings::load();
     let theme = theme::Theme::for_mode(settings.theme);
+    let env_tz = env_text_zoom();
+    if let Some(tz) = env_tz {
+        script::set_text_zoom(tz);
+    }
     let fake_update = update::fake_release_from_env();
     let page = match cli_builtin_page(target, &settings, &theme, fake_update.as_ref()) {
         Some(page) => page,
@@ -1279,7 +1295,7 @@ fn dump(target: &str, scripts: bool) -> i32 {
     };
     let mut fonts = FontLibrary::new();
     register_fonts(&mut fonts, &page);
-    let layout = page.render(&mut fonts, 1000.0, 800.0, 1.0, None);
+    let layout = slop_style::with_text_zoom(env_tz.unwrap_or(1.0), || page.render(&mut fonts, 1000.0, 800.0, 1.0, None));
     println!("URL:   {}", page.url);
     if let Some(t) = &page.title {
         println!("Title: {t}");
@@ -1706,6 +1722,10 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     let theme = theme::Theme::for_mode(theme_mode);
     slop_css::media::set_prefers_dark(theme.is_dark);
     let metrics = theme::Metrics::for_density(settings.density);
+    let env_text_zoom = env_text_zoom();
+    if let Some(tz) = env_text_zoom {
+        script::set_text_zoom(tz);
+    }
     let fake_update = update::fake_release_from_env();
     // The browser's own pages, made from the profile as the window makes them.
     let builtin = cli_builtin_page(target.as_str(), &settings, &theme, fake_update.as_ref());
@@ -1726,13 +1746,14 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     let mut fonts = FontLibrary::new();
     register_fonts(&mut fonts, &page);
     let t = Instant::now();
-    let layout = page.render(&mut fonts, width as f32, viewport_h, 1.0, None);
+    let tz = env_text_zoom.unwrap_or(1.0);
+    let layout = slop_style::with_text_zoom(tz, || page.render(&mut fonts, width as f32, viewport_h, 1.0, None));
     let rendered = t.elapsed();
     // SLOP_BENCH=n: style and lay out n more times, for profiling and timing.
     if let Some(n) = std::env::var("SLOP_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
         let t = Instant::now();
         for _ in 0..n {
-            std::hint::black_box(page.render(&mut fonts, width as f32, viewport_h, 1.0, None));
+            std::hint::black_box(slop_style::with_text_zoom(tz, || page.render(&mut fonts, width as f32, viewport_h, 1.0, None)));
         }
         eprintln!("bench: {:.1} ms per style + layout ({n} runs)", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
     }
@@ -1828,7 +1849,8 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
             edit: None,
             bookmarked: page.url.scheme().starts_with("http").then_some(false),
             loading: false,
-            zoom: 1.0,
+            zoom: env_text_zoom.unwrap_or(1.0),
+            zoom_text_only: env_text_zoom.is_some() || settings.zoom_text_only,
             progress: None,
             info: &info,
             info_alert,
@@ -1851,7 +1873,9 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
         chrome::paint_toolbar(&mut canvas, &mut fonts, &mut cache, &state, 1.0, &mut geo);
         // SLOP_SHOW_MENU=1: with the browser menu open.
         if std::env::var_os("SLOP_SHOW_MENU").is_some() {
-            let commands = menu::app_commands(Some(false), 100, theme_mode, settings.density, settings.password_manager, fake_update.as_ref());
+            let menu_zoom_pct = (env_text_zoom.unwrap_or(1.0) * 100.0).round() as u32;
+            let menu_text_only = env_text_zoom.is_some() || settings.zoom_text_only;
+            let commands = menu::app_commands(Some(false), menu_zoom_pct, menu_text_only, theme_mode, settings.density, settings.password_manager, fake_update.as_ref());
             let m = menu::Menu::new(commands, (width as f32 - 4.0, metrics.total_height - 2.0), (width as f32, height as f32), 1.0);
             chrome::paint_menu(&mut canvas, &mut fonts, &mut cache, &m, Some(3), (0.0, 0.0), &theme, 1.0);
         }
@@ -5524,6 +5548,7 @@ struct PaintKey {
     size: (u32, u32),
     scale: u32,
     zoom: u32,
+    text_only_zoom: bool,
     scroll_y: u32,
     navigation: u64,
     tab: usize,
@@ -5773,6 +5798,8 @@ impl App {
         update::check_in_background(settings.check_updates, move |info| {
             let _ = update_proxy.send_event(UserEvent::UpdateAvailable(info));
         });
+        let initial_zoom = settings.zoom as f32 / 100.0;
+        script::set_text_zoom(if settings.zoom_text_only { initial_zoom } else { 1.0 });
         App {
             tabs: vec![Tab::new()],
             active: 0,
@@ -6004,15 +6031,55 @@ impl App {
         self.surface.as_ref().map_or(1.0, |s| s.window.scale_factor() as f32)
     }
 
-    /// Device pixels per CSS pixel on the page: the window's scale times the zoom.
+    /// Full-page visual zoom factor (`1.0` when text-only zoom is active).
+    fn visual_zoom(&self) -> f32 {
+        if self.settings.zoom_text_only { 1.0 } else { self.zoom }
+    }
+
+    /// Text-only zoom factor (`1.0` when full-page zoom is active).
+    fn text_zoom(&self) -> f32 {
+        if self.settings.zoom_text_only { self.zoom } else { 1.0 }
+    }
+
+    /// Device pixels per CSS pixel on the page: the window's scale times the full-page zoom.
     fn page_scale(&self) -> f32 {
-        self.scale() * self.zoom
+        self.scale() * self.visual_zoom()
     }
 
     fn set_zoom(&mut self, zoom: f32) {
         let zoom = (zoom * 10.0).round() / 10.0;
         self.zoom = zoom.clamp(0.3, 5.0);
+        script::set_device_pixel_ratio(self.page_scale());
+        script::set_text_zoom(self.text_zoom());
         self.sync_remote_viewport();
+        self.relayout();
+    }
+
+    /// Propagate a change to `settings.zoom_text_only` (or default zoom) to the
+    /// active tab, background tabs, script runtime, and remote renderers.
+    fn apply_zoom_mode_change(&mut self) {
+        script::set_device_pixel_ratio(self.page_scale());
+        script::set_text_zoom(self.text_zoom());
+        self.sync_remote_viewport();
+        let (w, h) = self.remote_viewport_px();
+        let scale = self.scale();
+        let text_only_zoom = self.settings.zoom_text_only;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i == self.active {
+                continue;
+            }
+            t.layout = None;
+            t.layout_dirty = LayoutDirty::Full;
+            if let Some(remote) = &t.remote {
+                let _ = remote.send(&slop_ipc::BrowserToRenderer::Resize {
+                    width_px: w,
+                    height_px: h,
+                    scale,
+                    zoom: t.zoom,
+                    text_only_zoom,
+                });
+            }
+        }
         self.relayout();
     }
 
@@ -6387,6 +6454,9 @@ impl App {
             next.last_active = Some(Instant::now());
         }
         self.swap_tab(i);
+        script::set_device_pixel_ratio(self.page_scale());
+        script::set_text_zoom(self.text_zoom());
+        self.sync_remote_viewport();
         self.smooth_scroll.cancel();
         self.tab_click.cancel();
         // Opportunistically hibernate long-idle background tabs.
@@ -7534,6 +7604,7 @@ impl App {
             menu::Command::NewTab,
             menu::Command::ReopenTab,
             menu::Command::Find,
+            menu::Command::ToggleTextOnlyZoom(self.settings.zoom_text_only),
             menu::Command::CycleTheme(self.settings.theme),
             menu::Command::ToggleDensity(self.settings.density),
             menu::Command::Console,
@@ -7842,6 +7913,7 @@ impl App {
             menu::app_commands(
                 bookmarked,
                 zoom_pct,
+                self.settings.zoom_text_only,
                 self.settings.theme,
                 self.settings.density,
                 self.settings.password_manager,
@@ -7866,7 +7938,7 @@ impl App {
             let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
         };
         match command {
-            C::Separator | C::ZoomRow(_) => {}
+            C::Separator | C::ZoomRow(_, _) => {}
             C::OpenLinkInNewTab(u) | C::OpenImageInNewTab(u) => self.open_tab(Some(u), false),
             C::PeekLink(u) => self.start_peek(u),
             C::OpenSelectedUrl(_, u) => self.open_tab(Some(u), true),
@@ -8055,6 +8127,16 @@ impl App {
             }
             C::ZoomIn => self.set_zoom(self.zoom * 1.1),
             C::ZoomOut => self.set_zoom(self.zoom / 1.1),
+            C::ToggleTextOnlyZoom(_) => {
+                self.settings.zoom_text_only = !self.settings.zoom_text_only;
+                self.settings.save();
+                self.apply_zoom_mode_change();
+                self.show_toast(if self.settings.zoom_text_only {
+                    "Zoomläge: endast text"
+                } else {
+                    "Zoomläge: hela sidan"
+                });
+            }
             C::CycleTheme(_) => {
                 self.settings.theme = self.settings.theme.next();
                 self.settings.save();
@@ -8220,12 +8302,18 @@ impl App {
             return f(self);
         }
         self.swap_tab(i);
+        script::set_device_pixel_ratio(self.page_scale());
+        script::set_text_zoom(self.text_zoom());
+        self.sync_remote_viewport();
         self.smooth_scroll.cancel();
         self.tab_click.cancel();
         self.background = true;
         f(self);
         self.background = false;
         self.swap_tab(i);
+        script::set_device_pixel_ratio(self.page_scale());
+        script::set_text_zoom(self.text_zoom());
+        self.sync_remote_viewport();
         self.smooth_scroll.cancel();
         self.tab_click.cancel();
     }
@@ -8869,7 +8957,7 @@ impl App {
                     }
                     Some(_) => {}
                     None => {
-                        let (zoom, blocking, old_theme, old_density) = (self.settings.zoom, self.settings.adblock, self.settings.theme, self.settings.density);
+                        let (zoom, old_text_only, blocking, old_theme, old_density) = (self.settings.zoom, self.settings.zoom_text_only, self.settings.adblock, self.settings.theme, self.settings.density);
                         self.settings.apply_form(query);
                         self.settings.save();
                         self.client.set_send_gpc(self.settings.send_gpc);
@@ -8899,9 +8987,15 @@ impl App {
                         // A new default zoom applies to the tabs still at the old one.
                         if self.settings.zoom != zoom {
                             let (old, new) = (zoom as f32 / 100.0, self.settings.zoom as f32 / 100.0);
+                            if (self.zoom - old).abs() < 0.01 {
+                                self.zoom = new;
+                            }
                             for t in self.tabs.iter_mut().filter(|t| (t.zoom - old).abs() < 0.01) {
                                 t.zoom = new;
                             }
+                        }
+                        if self.settings.zoom != zoom || self.settings.zoom_text_only != old_text_only {
+                            self.apply_zoom_mode_change();
                         }
                         self.settings_notice = Some("Inställningarna sparades.".into());
                     }
@@ -10479,6 +10573,7 @@ impl App {
                 height_px: h,
                 scale: self.scale(),
                 zoom: self.zoom,
+                text_only_zoom: self.settings.zoom_text_only,
             });
         }
     }
@@ -10566,6 +10661,7 @@ impl App {
                         height_px: h,
                         scale,
                         zoom,
+                        text_only_zoom: self.settings.zoom_text_only,
                         scripts_enabled: scripts,
                         session_id: self.session,
                     });
@@ -11190,7 +11286,8 @@ impl App {
             self.layout.as_ref()?.1.height
         };
         let (_, inset_b) = self.devtools_insets_px();
-        view::Scrollbar::new_from((self.canvas.height as f32 - inset_b).max(1.0), content_h * self.zoom, self.scroll_y * self.zoom, self.scale(), self.toolbar_height())
+        let vz = self.visual_zoom();
+        view::Scrollbar::new_from((self.canvas.height as f32 - inset_b).max(1.0), content_h * vz, self.scroll_y * vz, self.scale(), self.toolbar_height())
     }
 
     /// A press on the scrollbar: grab the thumb, or page towards a press on
@@ -12051,7 +12148,9 @@ impl App {
         let size = surface.window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         let scale = surface.window.scale_factor() as f32;
-        let page_scale = scale * self.zoom;
+        let visual_zoom = self.visual_zoom();
+        let text_zoom = self.text_zoom();
+        let page_scale = scale * visual_zoom;
         self.canvas.resize(width as usize, height as usize);
 
         let (vw, vh) = self.viewport_css();
@@ -12116,7 +12215,7 @@ impl App {
                                 })
                             })
                     });
-                    if touches_anim || slop_layout::with_font_units(&mut self.fonts, || p.restyle_subtrees_checked(&page.dom, styles, roots)).is_none() {
+                    if touches_anim || slop_style::with_text_zoom(text_zoom, || slop_layout::with_font_units(&mut self.fonts, || p.restyle_subtrees_checked(&page.dom, styles, roots))).is_none() {
                         kept = None;
                     }
                 }
@@ -12125,7 +12224,9 @@ impl App {
                     .as_ref()
                     .filter(|(old_key, _)| old_key.0 == key.0 && old_key.1 == key.1)
                     .and_then(|(_, old_layout)| old_layout.pick_scroll_anchor(self.scroll_y, vh));
-                let layout = page.render_with(&mut self.fonts, vw, vh, page_scale, self.focus, &self.element_scroll, kept, prepared);
+                let layout = slop_style::with_text_zoom(text_zoom, || {
+                    page.render_with(&mut self.fonts, vw, vh, page_scale, self.focus, &self.element_scroll, kept, prepared)
+                });
                 if let Some(delta) = scroll_anchor.and_then(|a| layout.scroll_anchor_delta(a)) {
                     let max_s = (layout.height - vh).max(0.0);
                     self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_s);
@@ -12183,7 +12284,7 @@ impl App {
         // Only videos moved on since the canvas was painted whole: repaint
         // their rectangles (everything there, in order, so what is drawn
         // over a video stays over it), not the page.
-        let paint_key = PaintKey { size: (width, height), scale: scale.to_bits(), zoom: self.zoom.to_bits(), scroll_y: self.scroll_y.to_bits(), navigation: self.navigation, tab: self.active };
+        let paint_key = PaintKey { size: (width, height), scale: scale.to_bits(), zoom: self.zoom.to_bits(), text_only_zoom: self.settings.zoom_text_only, scroll_y: self.scroll_y.to_bits(), navigation: self.navigation, tab: self.active };
         let edit_overlay = self.edit_overlay();
         self.fullscreen_fit = None;
         // GPU presentation path: render the page directly on the GPU, caching
@@ -12226,6 +12327,7 @@ impl App {
                 bookmarked: self.bookmarkable().map(|u| self.bookmarks.contains(&u)),
                 loading: self.loading,
                 zoom: self.zoom,
+                zoom_text_only: self.settings.zoom_text_only,
                 progress,
                 info: &info,
                 info_alert,
@@ -12348,7 +12450,7 @@ impl App {
                 let console_height = self.console_height;
                 let console_scroll = self.console_scroll;
                 let devtools = &mut self.devtools;
-                let page_scale_val = self.zoom * scale;
+                let page_scale_val = visual_zoom * scale;
                 let show_timings_card = self.show_timings;
                 let show_console = self.show_console;
                 let menu = &self.menu;
@@ -12457,9 +12559,9 @@ impl App {
             let (dt_inset_r, dt_inset_b) = self.devtools_insets_px();
             let active_bar = self.scrollbar_grab.is_some() || view::Scrollbar::hit_x(self.cursor.0, (self.canvas.width as f32 - dt_inset_r).max(1.0), scale) && self.cursor.1 > top_css * scale && self.cursor.1 < self.canvas.height as f32 - dt_inset_b;
             let scrollbar = if self.remote.is_some() {
-                (self.remote_doc_height > 0.0).then_some((self.remote_doc_height * self.zoom, self.scroll_y * self.zoom, active_bar))
+                (self.remote_doc_height > 0.0).then_some((self.remote_doc_height * visual_zoom, self.scroll_y * visual_zoom, active_bar))
             } else {
-                self.layout.as_ref().map(|(_, l)| (l.height * self.zoom, self.scroll_y * self.zoom, active_bar))
+                self.layout.as_ref().map(|(_, l)| (l.height * visual_zoom, self.scroll_y * visual_zoom, active_bar))
             };
             let pictures = match (&self.layout, &self.page) {
                 (Some((_, layout)), Some(page)) => Some(view::PageImages { styles: layout.styles.as_ref(), ..page.pictures() }),
@@ -12633,7 +12735,7 @@ impl App {
             }
             if self.remote_doc_height > 0.0 {
                 let active = self.scrollbar_grab.is_some() || view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, scale) && self.cursor.1 > top_css * scale;
-                chrome::paint_scrollbar(&mut self.canvas, &mut self.chrome_cache, self.remote_doc_height * self.zoom, self.scroll_y * self.zoom, scale, top_css, active, &theme);
+                chrome::paint_scrollbar(&mut self.canvas, &mut self.chrome_cache, self.remote_doc_height * visual_zoom, self.scroll_y * visual_zoom, scale, top_css, active, &theme);
             }
         } else if let (Some((_, layout)), Some(page)) = (&self.layout, &self.page) {
             let pictures = view::PageImages { styles: layout.styles.as_ref(), ..page.pictures() };
@@ -12649,10 +12751,10 @@ impl App {
                 view::paint_caret_at(&mut self.canvas, rect, color, self.scroll_y, scale, page_scale, top_css);
             }
             let active = self.scrollbar_grab.is_some() || view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, scale) && self.cursor.1 > top_css * scale;
-            chrome::paint_scrollbar(&mut self.canvas, &mut self.chrome_cache, layout.height * self.zoom, self.scroll_y * self.zoom, scale, top_css, active, &theme);
+            chrome::paint_scrollbar(&mut self.canvas, &mut self.chrome_cache, layout.height * visual_zoom, self.scroll_y * visual_zoom, scale, top_css, active, &theme);
             if !matches.is_empty() {
-                let match_ys: Vec<f32> = matches.iter().map(|&(_, y, _, _)| y * self.zoom).collect();
-                chrome::paint_scrollbar_ticks(&mut self.canvas, layout.height * self.zoom, self.scroll_y * self.zoom, scale, top_css, &match_ys, current, &theme);
+                let match_ys: Vec<f32> = matches.iter().map(|&(_, y, _, _)| y * visual_zoom).collect();
+                chrome::paint_scrollbar_ticks(&mut self.canvas, layout.height * visual_zoom, self.scroll_y * visual_zoom, scale, top_css, &match_ys, current, &theme);
             }
         }
         self.chrome_geo.console = None;
@@ -12732,6 +12834,7 @@ impl App {
             bookmarked: self.bookmarkable().map(|u| self.bookmarks.contains(&u)),
             loading: self.loading,
             zoom: self.zoom,
+            zoom_text_only: self.settings.zoom_text_only,
             progress,
             info: &info,
             info_alert,
@@ -13841,7 +13944,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(m) = &self.menu {
                     let hover = m.row_at(self.cursor, self.scale());
-                    let is_zoom_row = hover.is_some_and(|i| matches!(m.commands.get(i), Some(menu::Command::ZoomRow(_))));
+                    let is_zoom_row = hover.is_some_and(|i| matches!(m.commands.get(i), Some(menu::Command::ZoomRow(_, _))));
                     if hover != self.menu_hover || is_zoom_row {
                         self.menu_hover = hover;
                         self.request_redraw();
@@ -14004,7 +14107,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 menu::ZoomHit::In => self.set_zoom(self.zoom * 1.1),
                             }
                             let mut m = m;
-                            m.commands[i] = menu::Command::ZoomRow((self.zoom * 100.0).round() as u32);
+                            m.commands[i] = menu::Command::ZoomRow((self.zoom * 100.0).round() as u32, self.settings.zoom_text_only);
                             self.menu = Some(m);
                             return self.request_redraw();
                         }
@@ -16140,5 +16243,85 @@ mod tests {
         assert!(live.contains("(SlopBrowse)"), "unexpected build_info: {live}");
         assert!(live.contains(env!("SLOP_BUILD_VERSION")), "build_info missing SLOP_BUILD_VERSION: {live}");
         assert_eq!(update::current_version_tag(), env!("SLOP_BUILD_VERSION"));
+    }
+
+    #[test]
+    fn text_only_zoom_scales_layout_text_and_computed_style_while_keeping_box_dimensions() {
+        let html = r#"<!doctype html>
+            <style>
+                body { margin: 0; }
+                #box { width: 240px; height: 120px; }
+                #copy { font-size: 16px; }
+            </style>
+            <div id="box"></div>
+            <p id="copy">Readable text</p>
+            <script>
+                window.__probe = function() {
+                    var cs = getComputedStyle(document.getElementById('copy')).fontSize;
+                    var r = document.getElementById('box').getBoundingClientRect();
+                    return cs + '|' + Math.round(r.width) + 'x' + Math.round(r.height);
+                };
+            </script>"#;
+        let url = Url::parse("https://example.test/zoom").unwrap();
+        let page = Page::from_html(url.clone(), html);
+        let mut fonts = FontLibrary::new();
+        let l1 = slop_style::with_text_zoom(1.0, || page.render(&mut fonts, 800.0, 600.0, 1.0, None));
+        let l15 = slop_style::with_text_zoom(1.5, || page.render(&mut fonts, 800.0, 600.0, 1.0, None));
+
+        let text_size = |layout: &LayoutResult| -> f32 {
+            layout
+                .page_items()
+                .find_map(|item| match item {
+                    slop_layout::DisplayItem::Text { text, size, .. } if text.contains("Readable") => Some(*size),
+                    _ => None,
+                })
+                .expect("expected laid-out text item")
+        };
+        let box_size = |layout: &LayoutResult| -> (f32, f32) {
+            let node = page
+                .dom
+                .descendants(slop_html::Document::ROOT)
+                .find(|&n| page.dom.element(n).and_then(|e| e.attr("id")) == Some("box"))
+                .unwrap();
+            let b = layout.boxes.iter().find(|b| b.node == node).expect("expected #box");
+            (b.w, b.h)
+        };
+
+        assert!((text_size(&l1) - 16.0).abs() < 0.05, "unzoomed text should be 16px, got {}", text_size(&l1));
+        assert!((text_size(&l15) - 24.0).abs() < 0.05, "1.5x text zoom should lay out 24px text, got {}", text_size(&l15));
+        assert_eq!(box_size(&l1), (240.0, 120.0));
+        assert_eq!(box_size(&l15), (240.0, 120.0), "fixed px box must keep exact 240x120 dimensions under text-only zoom");
+
+        // Script runtime (`getComputedStyle` & `getBoundingClientRect`) tracks `script::set_text_zoom` dynamically.
+        let mut host = script::ScriptHost::new(page.dom.clone(), &url, &url, Arc::new(Client::new()), (800.0, 600.0));
+        host.set_sheets(page.sheets.clone());
+        let probe = "getComputedStyle(document.getElementById('copy')).fontSize + '|' + Math.round(document.getElementById('box').getBoundingClientRect().width) + 'x' + Math.round(document.getElementById('box').getBoundingClientRect().height)";
+        let prev = script::text_zoom();
+        script::set_text_zoom(1.0);
+        let r1 = host.eval_string(probe).unwrap();
+        script::set_text_zoom(1.5);
+        let r15 = host.eval_string(probe).unwrap();
+        script::set_text_zoom(prev);
+        assert_eq!(r1, "16px|240x120");
+        assert_eq!(r15, "24px|240x120");
+
+        // `about:settings` exposes the `zoom_text_only` selector with the active setting selected.
+        let theme = theme::Theme::for_mode(settings::ThemeMode::Dark);
+        let mut s = settings::Settings::default();
+        let p_off = pages::settings_page(&s, None, &theme);
+        assert!(p_off.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_off.dom.element(n).is_some_and(|e| e.is_html("select") && e.attr("name") == Some("zoom_text_only"))
+        }));
+        s.zoom_text_only = true;
+        let p_on = pages::settings_page(&s, None, &theme);
+        let has_selected_on = p_on.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_on.dom.element(n).is_some_and(|e| {
+                e.is_html("option")
+                    && e.attr("value") == Some("on")
+                    && e.attr("selected").is_some()
+                    && p_on.dom.text_content(n).contains("Endast text")
+            })
+        });
+        assert!(has_selected_on, "about:settings must mark zoom_text_only=on selected when enabled");
     }
 }

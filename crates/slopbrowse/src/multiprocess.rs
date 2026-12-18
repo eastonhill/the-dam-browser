@@ -1895,6 +1895,7 @@ struct RendererState {
     height_px: u32,
     scale: f32,
     zoom: f32,
+    text_only_zoom: bool,
     scripts_enabled: bool,
     session_id: u64,
     navigation_id: u64,
@@ -2258,6 +2259,7 @@ impl RendererState {
             height_px: 800,
             scale: 1.0,
             zoom: 1.0,
+            text_only_zoom: false,
             scripts_enabled: true,
             session_id: 1,
             navigation_id: 0,
@@ -2454,8 +2456,16 @@ impl RendererState {
         }
     }
 
+    fn visual_zoom(&self) -> f32 {
+        if self.text_only_zoom { 1.0 } else { self.zoom }
+    }
+
+    fn text_zoom(&self) -> f32 {
+        if self.text_only_zoom { self.zoom } else { 1.0 }
+    }
+
     fn page_scale(&self) -> f32 {
-        (self.scale * self.zoom).max(0.25)
+        (self.scale * self.visual_zoom()).max(0.25)
     }
 
     fn viewport_css(&self) -> (f32, f32) {
@@ -3118,13 +3128,15 @@ impl RendererState {
                             None
                         }
                     };
-                    let restyled = slop_layout::with_font_units(&mut self.fonts, || {
-                        let mut timeline = page.timeline.borrow_mut();
-                        let animations = timeline.as_mut().map(|(origin, animations)| {
-                            animations.now = origin.elapsed().as_secs_f64() * 1000.0;
-                            animations
-                        });
-                        p.restyle_subtrees_timed(&page.dom, styles, roots, &self.container_sizes.2, animations)
+                    let restyled = slop_style::with_text_zoom(self.text_zoom(), || {
+                        slop_layout::with_font_units(&mut self.fonts, || {
+                            let mut timeline = page.timeline.borrow_mut();
+                            let animations = timeline.as_mut().map(|(origin, animations)| {
+                                animations.now = origin.elapsed().as_secs_f64() * 1000.0;
+                                animations
+                            });
+                            p.restyle_subtrees_timed(&page.dom, styles, roots, &self.container_sizes.2, animations)
+                        })
                     });
                     match restyled {
                         None => {
@@ -3254,17 +3266,20 @@ impl RendererState {
                         .as_ref()
                         .and_then(|old_layout| old_layout.pick_scroll_anchor(self.scroll_y, vh));
                     let t_layout = Instant::now();
-                    let layout = page.render_with_containers(
-                        &mut self.fonts,
-                        vw,
-                        vh,
-                        page_scale,
-                        self.focus,
-                        &self.element_scroll,
-                        kept,
-                        prepared,
-                        Some(&mut self.container_sizes.2),
-                    );
+                    let text_zoom = self.text_zoom();
+                    let layout = slop_style::with_text_zoom(text_zoom, || {
+                        page.render_with_containers(
+                            &mut self.fonts,
+                            vw,
+                            vh,
+                            page_scale,
+                            self.focus,
+                            &self.element_scroll,
+                            kept,
+                            prepared,
+                            Some(&mut self.container_sizes.2),
+                        )
+                    });
                     if let Some(delta) = scroll_anchor.and_then(|a| layout.scroll_anchor_delta(a)) {
                         let max_s = (layout.height - vh).max(0.0);
                         self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_s);
@@ -3632,7 +3647,7 @@ impl RendererState {
                 .map(|(&fid, local)| (fid, local.node))
                 .collect();
             let mut oopif_layers = Vec::with_capacity(oopif_nodes.len());
-            let page_scale = self.scale * self.zoom;
+            let page_scale = self.page_scale();
             let vw_px = w as i32;
             let vh_px = h as i32;
             for (frame_id, node) in oopif_nodes {
@@ -6260,12 +6275,14 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
             match ev {
                 RendererWake::Disconnected => break 'renderer,
                 RendererWake::Browser(cmd) => match cmd {
-                    BrowserToRenderer::Init { width_px, height_px, scale, zoom, scripts_enabled, session_id } => {
+                    BrowserToRenderer::Init { width_px, height_px, scale, zoom, text_only_zoom, scripts_enabled, session_id } => {
                         state.width_px = width_px.max(1);
                         state.height_px = height_px.max(1);
                         state.scale = scale.max(0.5);
                         state.zoom = zoom.max(0.25);
+                        state.text_only_zoom = text_only_zoom;
                         crate::script::set_device_pixel_ratio(state.page_scale());
+                        crate::script::set_text_zoom(state.text_zoom());
                         state.scripts_enabled = scripts_enabled;
                         state.session_id = session_id;
                         state.invalidate_shm();
@@ -6273,19 +6290,28 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                     BrowserToRenderer::Navigate { navigation_id, url, reload, hard, post, initiator } => {
                         state.start_navigation(navigation_id, url, reload, hard, post, initiator);
                     }
-                    BrowserToRenderer::Resize { width_px, height_px, scale, zoom } => {
-                        let changed = state.width_px != width_px || state.height_px != height_px || (state.scale - scale).abs() > 1e-4 || (state.zoom - zoom).abs() > 1e-4;
+                    BrowserToRenderer::Resize { width_px, height_px, scale, zoom, text_only_zoom } => {
+                        let changed = state.width_px != width_px
+                            || state.height_px != height_px
+                            || (state.scale - scale).abs() > 1e-4
+                            || (state.zoom - zoom).abs() > 1e-4
+                            || state.text_only_zoom != text_only_zoom;
                         if changed {
+                            let old_vp = state.viewport_css();
                             state.width_px = width_px.max(1);
                             state.height_px = height_px.max(1);
                             state.scale = scale.max(0.5);
                             state.zoom = zoom.max(0.25);
+                            state.text_only_zoom = text_only_zoom;
                             crate::script::set_device_pixel_ratio(state.page_scale());
+                            crate::script::set_text_zoom(state.text_zoom());
                             state.invalidate_shm();
                             if state.live {
                                 let (vw, vh) = state.viewport_css();
-                                state.script_viewport = (vw, vh);
-                                let _ = state.send_page_event(PageEvent::Resized(vw, vh));
+                                if (vw - old_vp.0).abs() > 0.25 || (vh - old_vp.1).abs() > 0.25 {
+                                    state.script_viewport = (vw, vh);
+                                    let _ = state.send_page_event(PageEvent::Resized(vw, vh));
+                                }
                             }
                             state.last_scroll_input = None;
                             state.last_heavy_layout = None;
@@ -9222,6 +9248,7 @@ fn handle_broker_rpc(req_id: u64, req: BrokerRequest, ctx: Arc<BrokerContext>) {
                         height_px: height.max(1),
                         scale: 1.0,
                         zoom: 1.0,
+                        text_only_zoom: false,
                         scripts_enabled: scripts,
                         session_id: 1,
                     });
@@ -9290,6 +9317,7 @@ fn handle_broker_rpc(req_id: u64, req: BrokerRequest, ctx: Arc<BrokerContext>) {
                         height_px: height.clamp(1, MAX_OOPIF_DIM),
                         scale: 1.0,
                         zoom: 1.0,
+                        text_only_zoom: false,
                     }
                     .to_bytes(),
                 );
@@ -9638,6 +9666,7 @@ pub fn render_url_out_of_process(client: Arc<Client>, url: &Url, width: u32, hei
         height_px: height,
         scale: 1.0,
         zoom: 1.0,
+        text_only_zoom: false,
         scripts_enabled: scripts,
         session_id: 1,
     })
@@ -9722,6 +9751,7 @@ pub fn watch_out_of_process(client: Arc<Client>, url: &Url, seconds: u64, width:
         height_px: height,
         scale: 1.0,
         zoom: 1.0,
+        text_only_zoom: false,
         scripts_enabled: true,
         session_id: 1,
     })

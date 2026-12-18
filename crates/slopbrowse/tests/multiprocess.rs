@@ -126,6 +126,7 @@ fn renderer_process_broker_rpcs_shm_click_and_crash_isolation() {
             height_px: 200,
             scale: 1.0,
             zoom: 1.0,
+            text_only_zoom: false,
             scripts_enabled: true,
             session_id: 99,
         }
@@ -418,6 +419,7 @@ fn cross_site_iframe_spawns_oopif_and_renderer_has_no_direct_codec_or_gl_libs() 
             height_px: 200,
             scale: 1.0,
             zoom: 1.0,
+            text_only_zoom: false,
             scripts_enabled: true,
             session_id: 1,
         }
@@ -482,6 +484,7 @@ fn cross_site_iframe_spawns_oopif_and_renderer_has_no_direct_codec_or_gl_libs() 
                                 height_px: height,
                                 scale: 1.0,
                                 zoom: 1.0,
+                                text_only_zoom: false,
                                 scripts_enabled: scripts,
                                 session_id: 1,
                             }

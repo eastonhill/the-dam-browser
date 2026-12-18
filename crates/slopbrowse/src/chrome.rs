@@ -126,6 +126,7 @@ pub struct ChromeState<'a> {
     pub bookmarked: Option<bool>,
     pub loading: bool,
     pub zoom: f32,
+    pub zoom_text_only: bool,
     pub progress: Option<f32>,
     pub info: &'a str,
     pub info_alert: bool,
@@ -188,6 +189,7 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
     state.bookmarked.hash(&mut h);
     state.loading.hash(&mut h);
     state.zoom.to_bits().hash(&mut h);
+    state.zoom_text_only.hash(&mut h);
     if !state.gpu_loading_overlay {
         state.progress.map(f32::to_bits).hash(&mut h);
     }
@@ -435,7 +437,11 @@ pub fn tooltip_for(hover: ChromeHover, state: &ChromeState) -> Option<String> {
         } else {
             "Annonsblockerare aktiv — klicka för sidinformation".into()
         }),
-        ChromeHover::Zoom => Some(format!("Zoom {:.0} % — klicka för att återställa (Ctrl+0)", state.zoom * 100.0)),
+        ChromeHover::Zoom => Some(if state.zoom_text_only {
+            format!("Textzoom {:.0} % — klicka för att återställa (Ctrl+0)", state.zoom * 100.0)
+        } else {
+            format!("Zoom {:.0} % — klicka för att återställa (Ctrl+0)", state.zoom * 100.0)
+        }),
         ChromeHover::LoadInfo => Some("Klicka för att se sidans fel och blockerade förfrågningar".into()),
         ChromeHover::Bug => Some("Rapportera bugg (Ctrl+Skift+B)".into()),
         ChromeHover::Menu => Some(if state.update_available { "Meny — ny uppdatering finns".into() } else { "Meny".into() }),
@@ -928,7 +934,11 @@ pub fn paint_toolbar(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut C
 
     geo.zoom = None;
     if (state.zoom - 1.0).abs() > 0.001 && !editing {
-        let label = format!("{:.0} %", state.zoom * 100.0);
+        let label = if state.zoom_text_only {
+            format!("Aa {:.0} %", state.zoom * 100.0)
+        } else {
+            format!("{:.0} %", state.zoom * 100.0)
+        };
         let zsize = 11.5 * s;
         let zw = fonts.get(ui_bold).measure(&label, zsize) + 14.0 * s;
         let zr = Rect::new(inner_right - zw, inner_btn_y, zw, inner_btn_h);
@@ -1186,9 +1196,10 @@ pub fn paint_menu(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut Chro
             continue;
         }
 
-        if let Command::ZoomRow(pct) = *cmd {
+        if let Command::ZoomRow(pct, text_only) = *cmd {
             let baseline = top + row_h / 2.0 + size * 0.35;
-            fonts.get(ui).draw(canvas, "Zoom", menu.origin.0 + text_inset, baseline, size, theme.text);
+            let row_label = if text_only { "Textzoom" } else { "Zoom" };
+            fonts.get(ui).draw(canvas, row_label, menu.origin.0 + text_inset, baseline, size, theme.text);
             let zhit = menu.zoom_hit(i, cursor, scale);
             let right = menu.origin.0 + w - 10.0 * s;
             let in_r = Rect::new(right - 28.0 * s, top + 3.0 * s, 28.0 * s, row_h - 6.0 * s);
@@ -2030,6 +2041,7 @@ mod tests {
             bookmarked: Some(true),
             loading: true,
             zoom: 1.25,
+            zoom_text_only: false,
             progress: Some(0.5),
             info: "",
             info_alert: false,
@@ -2088,6 +2100,7 @@ mod tests {
                 bookmarked: Some(false),
                 loading: false,
                 zoom: 1.0,
+                zoom_text_only: false,
                 progress: None,
                 info: "",
                 info_alert: false,
@@ -2179,5 +2192,60 @@ mod tests {
             assert!(!rect_has_color(&c_preview, pinned_rect, theme.danger), "close-preview must not highlight pinned tab in danger color in {mode:?}");
             assert!(!rect_has_color(&c_preview, kept_rect, theme.danger), "close-preview must not highlight active kept tab in danger color in {mode:?}");
         }
+    }
+
+    #[test]
+    fn text_only_zoom_badge_has_distinct_hash_tooltip_width_and_pixels() {
+        let tabs = [TabView { title: "Docs", pinned: false, loading: false, audible: false, muted: false, duplicate: crate::tab_duplicates::DuplicateKind::None, favicon: None }];
+        let make = |text_only: bool| ChromeState {
+            tabs: &tabs,
+            active: 0,
+            dragging_tab: None,
+            spinner_frame: 0,
+            can_back: false,
+            can_forward: false,
+            address: "https://example.com/",
+            edit: None,
+            bookmarked: Some(false),
+            loading: false,
+            zoom: 1.4,
+            zoom_text_only: text_only,
+            progress: None,
+            info: "",
+            info_alert: false,
+            error_count: 0,
+            show_load_stats: false,
+            adblock_enabled: true,
+            adblock_paused: false,
+            adblock_blocked: 0,
+            is_web_page: true,
+            menu_open: false,
+            preview_close_duplicates: false,
+            update_available: false,
+            site_popover_open: false,
+            hover: ChromeHover::None,
+            pressed: None,
+            theme: Theme::for_mode(ThemeMode::Dark),
+            metrics: Metrics::for_density(Density::Normal),
+            gpu_loading_overlay: false,
+        };
+        let s_full = make(false);
+        let s_text = make(true);
+        assert_ne!(chrome_hash(&s_full, 1000, 1.0), chrome_hash(&s_text, 1000, 1.0));
+        assert_eq!(tooltip_for(ChromeHover::Zoom, &s_full).as_deref(), Some("Zoom 140 % — klicka för att återställa (Ctrl+0)"));
+        assert_eq!(tooltip_for(ChromeHover::Zoom, &s_text).as_deref(), Some("Textzoom 140 % — klicka för att återställa (Ctrl+0)"));
+
+        let mut fonts = FontLibrary::new();
+        let mut cache = ChromeCache::default();
+        let mut geo_full = ChromeGeometry::default();
+        let mut geo_text = ChromeGeometry::default();
+        let mut c_full = Canvas::new(900, 80);
+        let mut c_text = Canvas::new(900, 80);
+        paint_toolbar(&mut c_full, &mut fonts, &mut cache, &s_full, 1.0, &mut geo_full);
+        paint_toolbar(&mut c_text, &mut fonts, &mut cache, &s_text, 1.0, &mut geo_text);
+        let z_full = geo_full.zoom.expect("full zoom pill");
+        let z_text = geo_text.zoom.expect("text zoom pill");
+        assert!(z_text.w > z_full.w, "Aa 140 % text-zoom badge should be wider than 140 % ({} vs {})", z_text.w, z_full.w);
+        assert_ne!(c_full.pixels, c_text.pixels, "text-only zoom pill must render distinctly");
     }
 }

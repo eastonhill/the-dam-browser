@@ -1007,6 +1007,8 @@ impl App {
         info.push(("window_px", format!("{}x{}", self.canvas.width, self.canvas.height)));
         info.push(("scale_factor", scale.to_string()));
         info.push(("zoom", self.zoom.to_string()));
+        info.push(("zoom_mode", if self.settings.zoom_text_only { "text" } else { "full" }.into()));
+        info.push(("zoom_text_only", self.settings.zoom_text_only.to_string()));
         info.push(("toolbar_height_px", (view::TOOLBAR_HEIGHT * scale).to_string()));
         info.push(("viewport_css", format!("{vw}x{vh}")));
         info.push(("loaded_for_viewport_css", format!("{}x{}", self.load_viewport.0, self.load_viewport.1)));

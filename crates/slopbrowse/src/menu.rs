@@ -108,8 +108,10 @@ pub enum Command {
     /// Bookmark the page, or take the bookmark away.
     Bookmark(bool),
     Find,
-    /// Special inline row with `−`, `100%`, `+` controls.
-    ZoomRow(u32),
+    /// Special inline row with `−`, `100%`, `+` controls (`pct`, `text_only`).
+    ZoomRow(u32, bool),
+    /// Toggle text-only zoom mode (`current` value: when true, zoom scales text only).
+    ToggleTextOnlyZoom(bool),
     #[allow(dead_code)]
     ZoomIn,
     #[allow(dead_code)]
@@ -137,12 +139,12 @@ impl Command {
     }
 
     pub fn is_selectable(&self) -> bool {
-        !matches!(self, Command::Separator | Command::ZoomRow(_))
+        !matches!(self, Command::Separator | Command::ZoomRow(_, _))
     }
 
     pub fn icon(&self) -> Option<Icon> {
         match self {
-            Command::Separator | Command::ZoomRow(_) => None,
+            Command::Separator | Command::ZoomRow(_, _) => None,
             Command::OpenLinkInNewTab(_) | Command::PeekLink(_) | Command::OpenSelectedUrl(_, _) | Command::OpenImageInNewTab(_) | Command::DuplicateTab(_) => Some(Icon::External),
             Command::CopyLinkAddress(_)
             | Command::CopyCleanLink(_)
@@ -178,7 +180,7 @@ impl Command {
             Command::SwitchTab(_, _) | Command::NewTab | Command::ReopenTab | Command::NewContainerTab(_) | Command::CycleTabContainer => Some(Icon::Tab),
             Command::Bookmark(true) | Command::Page("about:bookmarks") => Some(Icon::StarFilled),
             Command::Bookmark(false) | Command::BookmarkAllTabs => Some(Icon::StarOutline),
-            Command::ZoomIn => Some(Icon::ZoomIn),
+            Command::ZoomIn | Command::ToggleTextOnlyZoom(_) => Some(Icon::ZoomIn),
             Command::ZoomOut => Some(Icon::ZoomOut),
             Command::CycleTheme(ThemeMode::Dark)
             | Command::ToggleSmartDarkMode
@@ -267,7 +269,10 @@ impl Command {
             Command::Bookmark(true) => "Ta bort bokmärke\tCtrl+D".into(),
             Command::Bookmark(false) => "Bokmärk sidan\tCtrl+D".into(),
             Command::Find => "Sök på sidan\tCtrl+F".into(),
-            Command::ZoomRow(pct) => format!("Zoom\t{pct} %"),
+            Command::ZoomRow(pct, true) => format!("Textzoom\t{pct} %"),
+            Command::ZoomRow(pct, false) => format!("Zoom\t{pct} %"),
+            Command::ToggleTextOnlyZoom(true) => "Zooma endast text\tPå".into(),
+            Command::ToggleTextOnlyZoom(false) => "Zooma endast text\tAv".into(),
             Command::ZoomIn => "Zooma in\tCtrl++".into(),
             Command::ZoomOut => "Zooma ut\tCtrl+−".into(),
             Command::CycleTheme(m) => format!("Tema: {}", m.name()),
@@ -403,6 +408,7 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
 pub fn app_commands(
     bookmarked: Option<bool>,
     zoom_pct: u32,
+    zoom_text_only: bool,
     theme: ThemeMode,
     density: Density,
     password_manager: bool,
@@ -432,7 +438,8 @@ pub fn app_commands(
     out.push(Command::BookmarkAllTabs);
     out.extend([
         Command::Separator,
-        Command::ZoomRow(zoom_pct),
+        Command::ZoomRow(zoom_pct, zoom_text_only),
+        Command::ToggleTextOnlyZoom(zoom_text_only),
         Command::Find,
         Command::ToggleReaderMode,
         Command::Separator,
@@ -516,7 +523,7 @@ impl Menu {
 
     /// Hit-test the three controls (`−`, `100%`, `+`) inside a `ZoomRow` at window point `p`.
     pub fn zoom_hit(&self, row: usize, p: (f32, f32), scale: f32) -> Option<ZoomHit> {
-        if !matches!(self.commands.get(row), Some(Command::ZoomRow(_))) {
+        if !matches!(self.commands.get(row), Some(Command::ZoomRow(_, _))) {
             return None;
         }
         let x = (p.0 - self.origin.0) / scale;
@@ -591,11 +598,20 @@ mod tests {
         let m = Menu::new(commands, (990.0, 790.0), (1000.0, 800.0), 1.0);
         assert!(m.origin.0 + WIDTH <= 1000.0);
         assert!(m.origin.1 + Menu::total_height(&m.commands) <= 800.0);
-        let app = app_commands(Some(true), 100, ThemeMode::Light, Density::Normal, true, None);
+        let app = app_commands(Some(true), 100, false, ThemeMode::Light, Density::Normal, true, None);
         assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)) && app.contains(&Command::BookmarkAllTabs) && app.contains(&Command::FillPassword));
-        assert!(!app_commands(None, 100, ThemeMode::Light, Density::Normal, true, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
-        assert!(app_commands(None, 100, ThemeMode::Light, Density::Normal, true, None).contains(&Command::BookmarkAllTabs));
-        let no_pw = app_commands(Some(false), 100, ThemeMode::Light, Density::Normal, false, None);
+        assert!(app.contains(&Command::ZoomRow(100, false)));
+        assert!(app.contains(&Command::ToggleTextOnlyZoom(false)));
+        assert_eq!(Command::ZoomRow(125, false).label(), "Zoom\t125 %");
+        assert_eq!(Command::ZoomRow(125, true).label(), "Textzoom\t125 %");
+        assert_eq!(Command::ToggleTextOnlyZoom(false).label(), "Zooma endast text\tAv");
+        assert_eq!(Command::ToggleTextOnlyZoom(true).label(), "Zooma endast text\tPå");
+        let app_text = app_commands(Some(true), 130, true, ThemeMode::Light, Density::Normal, true, None);
+        assert!(app_text.contains(&Command::ZoomRow(130, true)));
+        assert!(app_text.contains(&Command::ToggleTextOnlyZoom(true)));
+        assert!(!app_commands(None, 100, false, ThemeMode::Light, Density::Normal, true, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
+        assert!(app_commands(None, 100, false, ThemeMode::Light, Density::Normal, true, None).contains(&Command::BookmarkAllTabs));
+        let no_pw = app_commands(Some(false), 100, false, ThemeMode::Light, Density::Normal, false, None);
         assert!(!no_pw.contains(&Command::FillPassword));
         assert!(no_pw.contains(&Command::Page("about:passwords")));
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");

@@ -147,6 +147,8 @@ pub struct Settings {
     pub download_dir: Option<PathBuf>,
     /// Default page zoom, in percent.
     pub zoom: u32,
+    /// When true, zoom scales text only (keeping viewport, images, and fixed-px boxes at 100%).
+    pub zoom_text_only: bool,
     /// Mouse-wheel scroll step in CSS pixels per click (default 96 px).
     pub scroll_step: u32,
     /// Enable snappy smooth scroll interpolation (60/120 Hz).
@@ -193,6 +195,7 @@ impl Default for Settings {
             startup: Startup::Restore,
             download_dir: None,
             zoom: 100,
+            zoom_text_only: false,
             scroll_step: 96,
             smooth_scroll: true,
             ctrl_tab_mru: false,
@@ -247,9 +250,10 @@ impl Settings {
         let js_off = self.js_disabled.join(",");
         let img_off = self.images_disabled.join(",");
         format!(
-            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
+            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nzoom_text_only\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
             self.search.key(),
             self.zoom,
+            if self.zoom_text_only { "on" } else { "off" },
             self.scroll_step,
             if self.smooth_scroll { "on" } else { "off" },
             if self.ctrl_tab_mru { "on" } else { "off" },
@@ -341,6 +345,11 @@ impl Settings {
                     self.zoom = z;
                 }
             }
+            "zoom_text_only" => match value {
+                "on" => self.zoom_text_only = true,
+                "off" => self.zoom_text_only = false,
+                _ => {}
+            },
             "scroll_step" => {
                 if let Some(s) = value.parse().ok().filter(|s| SCROLL_STEPS.contains(s)) {
                     self.scroll_step = s;
@@ -438,6 +447,7 @@ mod tests {
             startup: Startup::NewTab,
             download_dir: Some(PathBuf::from("D:\\Filer")),
             zoom: 125,
+            zoom_text_only: true,
             scroll_step: 135,
             smooth_scroll: false,
             ctrl_tab_mru: true,
@@ -460,32 +470,36 @@ mod tests {
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(&Settings::default().serialize()), Settings::default());
         assert!(Settings::default().password_manager, "built-in password manager is enabled by default");
+        assert!(!Settings::default().zoom_text_only, "full-page zoom is the default");
         assert_eq!(Settings::default().theme, ThemeMode::Dark);
         assert_eq!(ThemeMode::from_key("warm"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_key("slate"), Some(ThemeMode::Slate));
-        assert_eq!(Settings::parse("zoom\t333\nsearch\tnope\npassword_manager\tmaybe\nwhat\tever\n"), Settings::default());
+        assert_eq!(Settings::parse("zoom\t333\nzoom_text_only\tmaybe\nsearch\tnope\npassword_manager\tmaybe\nwhat\tever\n"), Settings::default());
     }
 
     #[test]
     fn the_form_changes_what_it_sends() {
         let mut s = Settings::default();
-        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&adblock=off&ctrl_tab_mru=on&https_only=on&password_manager=off");
+        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&zoom_text_only=on&adblock=off&ctrl_tab_mru=on&https_only=on&password_manager=off");
         assert!(!s.adblock);
         assert!(s.ctrl_tab_mru);
         assert!(s.https_only);
         assert!(!s.password_manager);
+        assert!(s.zoom_text_only);
         assert_eq!(s.search, Search::Google);
         assert_eq!(s.startup, Startup::NewTab);
         assert_eq!(s.download_dir, Some(PathBuf::from("C:\\Users\\x\\Hämtat")));
         assert_eq!(s.zoom, 90);
-        s.apply_form("downloads=+&zoom=7&ctrl_tab_mru=off&https_only=off&password_manager=on");
+        s.apply_form("downloads=+&zoom=7&zoom_text_only=off&ctrl_tab_mru=off&https_only=off&password_manager=on");
         assert_eq!(s.download_dir, None, "an empty folder means the default");
         assert_eq!(s.zoom, 90);
+        assert!(!s.zoom_text_only);
         assert!(!s.ctrl_tab_mru);
         assert!(!s.https_only);
         assert!(s.password_manager);
-        s.apply_form("password_manager=invalid");
+        s.apply_form("password_manager=invalid&zoom_text_only=bogus");
         assert!(s.password_manager, "unknown password_manager value must be ignored");
+        assert!(!s.zoom_text_only, "unknown zoom_text_only value must be ignored");
         assert_eq!(form_pairs("a=1+2&b&c=%26"), [("a".into(), "1 2".into()), ("b".into(), String::new()), ("c".into(), "&".into())]);
     }
 }

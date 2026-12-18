@@ -37,6 +37,25 @@ pub fn device_pixel_ratio() -> f32 {
     f32::from_bits(DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Active text-only zoom factor (`1.0` when unzoomed or in full-page zoom mode),
+/// as `f32` bits. Kept in sync by the browser/renderer so `getComputedStyle` and
+/// script-triggered layout passes match the window's text zoom.
+static TEXT_ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+pub fn set_text_zoom(zoom: f32) {
+    let clamped = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    TEXT_ZOOM.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn text_zoom() -> f32 {
+    f32::from_bits(TEXT_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[inline]
+fn with_page_style_env<R>(fonts: &mut slop_gfx::FontLibrary, f: impl FnOnce() -> R) -> R {
+    slop_style::with_text_zoom(text_zoom(), || slop_layout::with_font_units(fonts, f))
+}
+
 /// The largest script a page may load.
 pub const MAX_SCRIPT_BYTES: usize = 24 * 1024 * 1024;
 /// How long one script, event dispatch or timer callback may run. Generous:
@@ -2097,6 +2116,8 @@ struct State {
     /// Full style map from the last `ensure_geometry`, kept across text-only
     /// and subtree-scoped DOM edits so forced reflows avoid restyling the whole document.
     last_styles: RefCell<Option<slop_style::StyleMap>>,
+    /// `text_zoom().to_bits()` observed during the last style/layout computation.
+    last_text_zoom: Cell<u32>,
     /// Which parts of `last_styles` need restyling before the next layout.
     style_dirty: RefCell<StyleDirty>,
     /// The content-box sizes of the query containers in the last forced
@@ -4114,6 +4135,7 @@ impl State {
     /// share for those has time left; neither the cooldown nor the budget
     /// holds it back.
     fn ensure_geometry_inner(&self, force_missing: bool, touched: bool) {
+        self.sync_text_zoom();
         // A long-running app (one that keeps building itself for many
         // seconds) keeps getting fresh answers, at a bounded share of its time.
         let budget = LAYOUT_BUDGET + self.started.elapsed().mul_f64(LAYOUT_SHARE);
@@ -4197,7 +4219,7 @@ impl State {
                 let prepared = self.prepared_sheets(&dom, &env);
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 slop_css::selector::with_match_context(target, is_xml, || {
-                    match slop_layout::with_font_units(fonts, || {
+                    match with_page_style_env(fonts, || {
                         prepared.restyle_subtrees_timed(&dom, &mut cached, &roots, &containers, anims_guard.as_mut())
                     }) {
                         Some(changed) => {
@@ -4210,7 +4232,7 @@ impl State {
                             if debug_restyle() {
                                 eprintln!("[restyle] geometry subtrees fallback to full");
                             }
-                            let fresh = slop_layout::with_font_units(fonts, || prepared.style(&dom, &containers, anims_guard.as_mut()));
+                            let fresh = with_page_style_env(fonts, || prepared.style(&dom, &containers, anims_guard.as_mut()));
                             if anims_guard.is_some() {
                                 self.headless_anim_version.set(self.main_version.get());
                             }
@@ -4222,7 +4244,7 @@ impl State {
             (StyleDirty::Full, Some(prev)) => {
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 let fresh = slop_css::selector::with_match_context(target, is_xml, || {
-                    slop_layout::with_font_units(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
+                    with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
                 });
                 if anims_guard.is_some() {
                     self.headless_anim_version.set(self.main_version.get());
@@ -4233,7 +4255,7 @@ impl State {
             _ => {
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 let fresh = slop_css::selector::with_match_context(target, is_xml, || {
-                    slop_layout::with_font_units(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
+                    with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, anims_guard.as_mut()))
                 });
                 if anims_guard.is_some() {
                     self.headless_anim_version.set(self.main_version.get());
@@ -4375,13 +4397,13 @@ impl State {
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 let prepared = self.prepared_sheets(&dom, &env);
                 let inc = slop_css::selector::with_match_context(target, is_xml, || {
-                    slop_layout::with_font_units(fonts, || prepared.restyle_subtrees_checked_with_containers(&dom, &mut styles, &changed, &containers))
+                    with_page_style_env(fonts, || prepared.restyle_subtrees_checked_with_containers(&dom, &mut styles, &changed, &containers))
                 });
                 let need_relayout = match inc {
                     Some(layout_changed) => layout_changed,
                     None => {
                         styles = slop_css::selector::with_match_context(target, is_xml, || {
-                            slop_layout::with_font_units(fonts, || prepared.style(&dom, &containers, None))
+                            with_page_style_env(fonts, || prepared.style(&dom, &containers, None))
                         });
                         true
                     }
@@ -4556,6 +4578,20 @@ impl State {
         self.layout_struct_dirty.set(true);
     }
 
+    fn sync_text_zoom(&self) {
+        let cur = text_zoom().to_bits();
+        if self.last_text_zoom.get() != cur {
+            self.last_text_zoom.set(cur);
+            self.styles.borrow_mut().clear();
+            *self.last_styles.borrow_mut() = None;
+            *self.style_dirty.borrow_mut() = StyleDirty::Full;
+            self.geometry_fresh.set(false);
+            self.layout_struct_dirty.set(true);
+            self.geometry.borrow_mut().clear();
+            *self.hit_layout.borrow_mut() = None;
+        }
+    }
+
     fn computed_style(&self, id: NodeId) -> Option<Rc<slop_style::ComputedStyle>> {
         self.computed_style_in(id, None)
     }
@@ -4682,7 +4718,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).view_transition_pseudo_style(
                         &dom,
                         id,
@@ -4707,7 +4743,7 @@ impl State {
             let mut fonts = self.fonts.borrow_mut();
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     let prepared = self.prepared_sheets(&dom, &env);
                     let map = styles.get_or_insert_with(|| prepared.style_elements(&dom, &[id]));
                     let root_font = dom
@@ -4736,7 +4772,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).backdrop_style(&dom, id, &el_style, root_font)
                 })
             });
@@ -4754,7 +4790,7 @@ impl State {
             let containers = self.container_sizes.borrow();
             let (target, is_xml) = match_context_for(self, &dom, id);
             let map = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, None))
+                with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, None))
             });
             *self.last_styles.borrow_mut() = Some(map);
         }
@@ -4777,7 +4813,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, "before", &el_style, root_font)
                 })
             });
@@ -4799,7 +4835,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, "after", &el_style, root_font)
                 })
             });
@@ -4821,7 +4857,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, "first-letter", &el_style, root_font)
                 })
             });
@@ -4843,7 +4879,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, "first-line", &el_style, root_font)
                 })
             });
@@ -4868,7 +4904,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, "marker", &el_style, root_font)
                 })
             });
@@ -4888,7 +4924,7 @@ impl State {
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let (target, is_xml) = match_context_for(self, &dom, id);
             let ps = slop_css::selector::with_match_context(target, is_xml, || {
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).pseudo_style(&dom, id, pname, &el_style, root_font)
                 })
             });
@@ -5205,21 +5241,21 @@ impl State {
                 match style_dirty {
                     StyleDirty::Clean => return (map, false),
                     StyleDirty::Subtrees(roots) => {
-                        if let Some(layout_changed) = slop_layout::with_font_units(fonts, || prepared.restyle_subtrees_checked(doc, &mut map, &roots)) {
+                        if let Some(layout_changed) = with_page_style_env(fonts, || prepared.restyle_subtrees_checked(doc, &mut map, &roots)) {
                             return (map, layout_changed);
                         }
-                        let new_map = slop_layout::with_font_units(fonts, || prepared.style_document(doc));
+                        let new_map = with_page_style_env(fonts, || prepared.style_document(doc));
                         let changed = !map.layout_eq(&new_map);
                         return (new_map, changed);
                     }
                     StyleDirty::Full => {
-                        let new_map = slop_layout::with_font_units(fonts, || prepared.style_document(doc));
+                        let new_map = with_page_style_env(fonts, || prepared.style_document(doc));
                         let changed = !map.layout_eq(&new_map);
                         return (new_map, changed);
                     }
                 }
             }
-            let new_map = slop_layout::with_font_units(fonts, || prepared.style_document(doc));
+            let new_map = with_page_style_env(fonts, || prepared.style_document(doc));
             let changed = prev_style_map.as_ref().is_none_or(|p| !p.layout_eq(&new_map));
             (new_map, changed)
         })
@@ -5588,6 +5624,7 @@ impl State {
     /// layout replaces): a style in a query container may then be one the
     /// container's last size gave.
     fn computed_style_with(&self, id: NodeId, sub_viewport: Option<(f32, f32)>, may_lay_out: bool) -> Option<Rc<slop_style::ComputedStyle>> {
+        self.sync_text_zoom();
         self.refresh_sheets();
         let dom = self.dom.borrow();
         dom.element(id)?;
@@ -5699,7 +5736,7 @@ impl State {
             let mut fonts = self.fonts.borrow_mut();
             let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
             let prepared = slop_style::PreparedSheets::new(Rc::new(sheets), &env, false, dom.scripting);
-            let map = slop_layout::with_font_units(fonts, || prepared.style_elements(&sub_doc, &[target_id]));
+            let map = with_page_style_env(fonts, || prepared.style_elements(&sub_doc, &[target_id]));
             return map.get(target_id).and_then(|s| s.clone());
         }
         // Styles in query containers depend on their laid-out sizes: only a
@@ -5792,7 +5829,7 @@ impl State {
                         let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                         let ok = if let Some(cached) = self.last_styles.borrow_mut().as_mut() {
                             slop_css::selector::with_match_context(target, is_xml, || {
-                                slop_layout::with_font_units(fonts, || {
+                                with_page_style_env(fonts, || {
                                     prepared.restyle_subtrees_timed(&dom, cached, &roots, &containers, anims_guard.as_mut())
                                 })
                             })
@@ -5871,7 +5908,7 @@ impl State {
             };
             let styled = slop_css::selector::with_match_context(target, is_xml, || {
                 let cache_ref = self.styles.borrow();
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).style_element_path(&dom, id, &containers, |n| {
                         cache_ref
                             .get(&n)
@@ -5909,13 +5946,13 @@ impl State {
                     anims.now = self.started.elapsed().as_secs_f64() * 1000.0;
                 }
                 let containers = self.container_sizes.borrow();
-                let map = slop_layout::with_font_units(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)));
+                let map = with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)));
                 self.headless_anim_version.set(self.main_version.get());
                 full_styled = true;
                 map
             } else {
                 let containers = self.container_sizes.borrow();
-                let map = slop_layout::with_font_units(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, None));
+                let map = with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, None));
                 self.whole_style.set(Some(started.elapsed()));
                 self.miss_time.set(Duration::ZERO);
                 full_styled = true;
@@ -5967,7 +6004,7 @@ impl State {
             let last_ref = self.last_styles.borrow();
             let styled = slop_css::selector::with_match_context(target, is_xml, || {
                 let cache_ref = self.styles.borrow();
-                slop_layout::with_font_units(fonts, || {
+                with_page_style_env(fonts, || {
                     self.prepared_sheets(&dom, &env).style_element_path(&dom, id, &containers, |n| {
                         cache_ref
                             .get(&n)
@@ -6589,6 +6626,7 @@ impl ScriptHost {
             headless_animations: RefCell::new(if std::env::var_os("SLOP_AUTOMATION").is_some() { Some(slop_style::Animations::new()) } else { None }),
             headless_anim_version: Cell::new(u64::MAX),
             last_styles: RefCell::new(None),
+            last_text_zoom: Cell::new(text_zoom().to_bits()),
             style_dirty: RefCell::new(StyleDirty::Full),
             container_sizes: RefCell::default(),
             uses_cq_sheets: Cell::new((0, false)),
@@ -8827,7 +8865,7 @@ impl ScriptHost {
                 anims.now = self.state.started.elapsed().as_secs_f64() * 1000.0;
                 let (target, is_xml) = match_context_for(&self.state, &dom, Document::ROOT);
                 let map = slop_css::selector::with_match_context(target, is_xml, || {
-                    slop_layout::with_font_units(fonts, || self.state.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)))
+                    with_page_style_env(fonts, || self.state.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)))
                 });
                 has_mandatory = map.iter().any(|s| s.as_ref().is_some_and(|st| st.snap.mandatory || st.snap.initial_target));
                 *self.state.last_styles.borrow_mut() = Some(map);

@@ -39,6 +39,7 @@ pub enum BrowserToRenderer {
         height_px: u32,
         scale: f32,
         zoom: f32,
+        text_only_zoom: bool,
         scripts_enabled: bool,
         session_id: u64,
     },
@@ -55,6 +56,7 @@ pub enum BrowserToRenderer {
         height_px: u32,
         scale: f32,
         zoom: f32,
+        text_only_zoom: bool,
     },
     ScrollTo {
         scroll_y: f32,
@@ -305,12 +307,13 @@ pub struct OopifLayer {
 impl Encode for BrowserToRenderer {
     fn encode(&self, enc: &mut Encoder) {
         match self {
-            Self::Init { width_px, height_px, scale, zoom, scripts_enabled, session_id } => {
+            Self::Init { width_px, height_px, scale, zoom, text_only_zoom, scripts_enabled, session_id } => {
                 enc.put_u8(0);
                 enc.put_u32(*width_px);
                 enc.put_u32(*height_px);
                 enc.put_f32(*scale);
                 enc.put_f32(*zoom);
+                enc.put_bool(*text_only_zoom);
                 enc.put_bool(*scripts_enabled);
                 enc.put_u64(*session_id);
             }
@@ -323,12 +326,13 @@ impl Encode for BrowserToRenderer {
                 post.encode(enc);
                 initiator.encode(enc);
             }
-            Self::Resize { width_px, height_px, scale, zoom } => {
+            Self::Resize { width_px, height_px, scale, zoom, text_only_zoom } => {
                 enc.put_u8(2);
                 enc.put_u32(*width_px);
                 enc.put_u32(*height_px);
                 enc.put_f32(*scale);
                 enc.put_f32(*zoom);
+                enc.put_bool(*text_only_zoom);
             }
             Self::ScrollTo { scroll_y } => {
                 enc.put_u8(3);
@@ -505,6 +509,7 @@ impl Decode for BrowserToRenderer {
                 height_px: dec.get_u32()?,
                 scale: dec.get_f32()?,
                 zoom: dec.get_f32()?,
+                text_only_zoom: dec.get_bool()?,
                 scripts_enabled: dec.get_bool()?,
                 session_id: dec.get_u64()?,
             }),
@@ -521,6 +526,7 @@ impl Decode for BrowserToRenderer {
                 height_px: dec.get_u32()?,
                 scale: dec.get_f32()?,
                 zoom: dec.get_f32()?,
+                text_only_zoom: dec.get_bool()?,
             }),
             3 => Ok(Self::ScrollTo { scroll_y: dec.get_f32()? }),
             4 => Ok(Self::ScrollBy {
@@ -2312,7 +2318,8 @@ mod tests {
     #[test]
     fn protocol_messages_round_trip() {
         let msgs = vec![
-            BrowserToRenderer::Init { width_px: 1280, height_px: 800, scale: 2.0, zoom: 1.25, scripts_enabled: true, session_id: 7 },
+            BrowserToRenderer::Init { width_px: 1280, height_px: 800, scale: 2.0, zoom: 1.25, text_only_zoom: true, scripts_enabled: true, session_id: 7 },
+            BrowserToRenderer::Resize { width_px: 1024, height_px: 768, scale: 1.5, zoom: 1.4, text_only_zoom: true },
             BrowserToRenderer::Navigate {
                 navigation_id: 42,
                 url: "https://example.com/a?b=1".into(),

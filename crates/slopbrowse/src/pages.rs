@@ -499,6 +499,13 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
         html.push_str(&format!("<option value={z}{sel}>{z} %</option>"));
     }
     html.push_str("</select></div></div>");
+    html.push_str(&format!(
+        "<div class=field><div class=field-title>Zoomläge</div>\
+         <select name=zoom_text_only><option value=off{}>Hela sidan (text, bilder och layout)</option><option value=on{}>Endast text (behåll sidlayout och bilder)</option></select>\
+         <p>Gäller <code>Ctrl++</code>, <code>Ctrl+-</code>, <code>Ctrl+0</code> och standardzoom. Kan även växlas direkt i menyn.</p></div>",
+        if !s.zoom_text_only { " selected" } else { "" },
+        if s.zoom_text_only { " selected" } else { "" },
+    ));
     html.push_str("<div class=cols><div class=field><div class=field-title>Scrollhastighet (mushjul per klick)</div><select name=scroll_step>");
     for step in settings::SCROLL_STEPS {
         let sel = if step == s.scroll_step { " selected" } else { "" };

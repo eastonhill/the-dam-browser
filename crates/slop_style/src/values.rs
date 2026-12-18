@@ -399,6 +399,51 @@ thread_local! {
     /// Current element's 1-based DOM `(sibling_index, sibling_count)` for CSS
     /// Values 5 `sibling-index()` / `sibling-count()` (`(0, 0)` when unavailable).
     static SIBLING_POS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Browser text-only zoom factor (1.0 when full-page zoom is active or unzoomed).
+    /// Scales default/absolute/viewport font sizes without scaling non-font CSS pixels.
+    static TEXT_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Temporary scale applied to non-font-relative length units while evaluating
+    /// `font-size` under text-only zoom (1.0 outside `compute_font_size`).
+    static FONT_SIZE_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Current browser text-only zoom factor on this thread (`1.0` by default).
+#[inline]
+pub fn text_zoom() -> f32 {
+    TEXT_ZOOM.with(|z| z.get())
+}
+
+/// Run `f` with browser text-only zoom set to `zoom` on the current thread,
+/// restoring the previous factor on return or unwind.
+pub fn with_text_zoom<R>(zoom: f32, f: impl FnOnce() -> R) -> R {
+    let clamped = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    struct Restore(f32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEXT_ZOOM.with(|z| z.set(self.0));
+        }
+    }
+    let prev = TEXT_ZOOM.with(|z| z.replace(clamped));
+    let _guard = Restore(prev);
+    f()
+}
+
+/// Run `f` with non-font-relative lengths scaled by `scale` (used only inside
+/// `compute_font_size` so `px`/`pt`/`vw`/`cqw` scale with text-only zoom while
+/// `em`/`rem`/`ch`/`ex`/`lh`/`%` do not double-scale).
+pub(crate) fn with_font_size_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    if (scale - 1.0).abs() <= 1e-6 || !scale.is_finite() || scale <= 0.0 {
+        return f();
+    }
+    struct Restore(f32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FONT_SIZE_SCALE.with(|s| s.set(self.0));
+        }
+    }
+    let prev = FONT_SIZE_SCALE.with(|s| s.replace(scale));
+    let _guard = Restore(prev);
+    f()
 }
 
 /// Set the root's line height for `rlh` (0 to forget it).
@@ -522,8 +567,10 @@ fn len(node: CalcNode) -> Q {
 fn unit_px(n: f32, unit: &str, ctx: &Ctx) -> Option<Lin> {
     let u = unit.to_ascii_lowercase();
     let z = if ctx.zoom > 0.0 { ctx.zoom } else { 1.0 };
+    let fs = FONT_SIZE_SCALE.with(|s| s.get());
+    let zf = z * fs;
     let px = match u.as_str() {
-        "px" => n * z,
+        "px" => n * zf,
         "em" => n * ctx.font_size,
         "rem" => n * ctx.root_font_size * z,
         "ch" if ctx.ch > 0.0 => n * ctx.ch,
@@ -549,24 +596,24 @@ fn unit_px(n: f32, unit: &str, ctx: &Ctx) -> Option<Lin> {
             r if r > 0.0 => r,
             _ => ctx.root_font_size * 1.2,
         },
-        "pt" => n * (96.0 / 72.0) * z,
-        "pc" => n * 16.0 * z,
-        "in" => n * 96.0 * z,
-        "cm" => n * (96.0 / 2.54) * z,
-        "mm" => n * (96.0 / 25.4) * z,
-        "q" => n * (96.0 / 101.6) * z,
-        "vw" | "svw" | "lvw" | "dvw" => n * ctx.viewport_width / 100.0 * z,
-        "vh" | "svh" | "lvh" | "dvh" => n * ctx.viewport_height / 100.0 * z,
-        "vi" | "svi" | "lvi" | "dvi" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.viewport_height } else { ctx.viewport_width } / 100.0 * z,
-        "vb" | "svb" | "lvb" | "dvb" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.viewport_width } else { ctx.viewport_height } / 100.0 * z,
-        "vmin" | "svmin" | "lvmin" | "dvmin" => n * ctx.viewport_width.min(ctx.viewport_height) / 100.0 * z,
-        "vmax" | "svmax" | "lvmax" | "dvmax" => n * ctx.viewport_width.max(ctx.viewport_height) / 100.0 * z,
-        "cqw" => n * ctx.container_width / 100.0,
-        "cqh" => n * ctx.container_height / 100.0,
-        "cqi" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.container_height } else { ctx.container_width } / 100.0,
-        "cqb" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.container_width } else { ctx.container_height } / 100.0,
-        "cqmin" => n * ctx.container_width.min(ctx.container_height) / 100.0,
-        "cqmax" => n * ctx.container_width.max(ctx.container_height) / 100.0,
+        "pt" => n * (96.0 / 72.0) * zf,
+        "pc" => n * 16.0 * zf,
+        "in" => n * 96.0 * zf,
+        "cm" => n * (96.0 / 2.54) * zf,
+        "mm" => n * (96.0 / 25.4) * zf,
+        "q" => n * (96.0 / 101.6) * zf,
+        "vw" | "svw" | "lvw" | "dvw" => n * ctx.viewport_width / 100.0 * zf,
+        "vh" | "svh" | "lvh" | "dvh" => n * ctx.viewport_height / 100.0 * zf,
+        "vi" | "svi" | "lvi" | "dvi" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.viewport_height } else { ctx.viewport_width } / 100.0 * zf,
+        "vb" | "svb" | "lvb" | "dvb" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.viewport_width } else { ctx.viewport_height } / 100.0 * zf,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => n * ctx.viewport_width.min(ctx.viewport_height) / 100.0 * zf,
+        "vmax" | "svmax" | "lvmax" | "dvmax" => n * ctx.viewport_width.max(ctx.viewport_height) / 100.0 * zf,
+        "cqw" => n * ctx.container_width / 100.0 * fs,
+        "cqh" => n * ctx.container_height / 100.0 * fs,
+        "cqi" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.container_height } else { ctx.container_width } / 100.0 * fs,
+        "cqb" => n * if ELEMENT_VERTICAL.with(|v| v.get()) { ctx.container_width } else { ctx.container_height } / 100.0 * fs,
+        "cqmin" => n * ctx.container_width.min(ctx.container_height) / 100.0 * fs,
+        "cqmax" => n * ctx.container_width.max(ctx.container_height) / 100.0 * fs,
         _ => return None,
     };
     Some(Lin { px, pct: 0.0, has_pct: false })
