@@ -5506,6 +5506,13 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         return fragment;
       }
       if (sc === ec && sc._id !== undefined) {
+        if (!extract && !hasCE && !hasExplicitNonces && !hasInputIndeterminate
+            && !elementNames.size && !cdataIds.size && !nodeDocs.size && !hasScopedCE
+            && !nodeReg.size && !hasCustomizedBuiltins && !elementIsValue.size && !dom.inTemplate(sc._id)) {
+          const res = dom.cloneRangeChildren(sc._id, so, eo, fragment._id);
+          if (res === -1) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
+          if (res === 1) return fragment;
+        }
         const ids = dom.children(sc._id);
         const end = Math.min(eo, ids.length);
         const contained = [];
@@ -8648,19 +8655,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         const b = svgDom.clientRect(this);
         if (b !== undefined) return b ? new DOMRect(b[0], b[1], b[2], b[3]) : new DOMRect(0, 0, 0, 0);
       }
-      const r = (host.boundingRect && host.boundingRect(this._id)) || host.rect(this._id);
-      if (!r) return new DOMRect(0, 0, 0, 0);
       const doc = this.ownerDocument;
-      let sx, sy;
+      let sx, sy, r;
       if (doc && doc !== documentObject) {
         const subEntry = frameDocEntry.get(doc);
         const st = subEntry && frameStates.get(subEntry.frame);
         sx = st ? (st.scrollX || 0) : 0;
         sy = st ? (st.scrollY || host.docScrollY(doc._id)) : host.docScrollY(doc._id);
+        r = (host.boundingRect && host.boundingRect(this._id)) || host.rect(this._id, sx, sy);
       } else {
+        r = (host.boundingRect && host.boundingRect(this._id)) || host.rect(this._id);
         sx = host.scrollX();
         sy = host.scroll();
       }
+      if (!r) return new DOMRect(0, 0, 0, 0);
       return new DOMRect(r[0] - sx, r[1] - sy, r[2], r[3]);
     }
     // One box per element (an inline element broken over lines still has one),

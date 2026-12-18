@@ -11248,6 +11248,50 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         Ok(Value::Number(cloned as f64))
     });
+    native!("cloneRangeChildren", 4, |rt, st, args| {
+        let src_id = node(rt, &st, args, 0)?;
+        let so = args.get(1).and_then(Value::as_number).map_or(0, |n| n.max(0.0) as usize);
+        let eo = args.get(2).and_then(Value::as_number).map_or(0, |n| n.max(0.0) as usize);
+        let dst_id = node(rt, &st, args, 3)?;
+        let mut dom = st.dom.borrow_mut();
+        let has_hidden = !st.hidden_nonces.borrow().is_empty();
+        let has_input = !dom.input_values.is_empty()
+            || !dom.input_checked.is_empty()
+            || !dom.indeterminate_nodes.is_empty();
+        let children: Vec<NodeId> = {
+            let ch = dom.children(src_id);
+            let end = eo.min(ch.len());
+            if so >= end {
+                return Ok(Value::Number(1.0));
+            }
+            ch[so..end].to_vec()
+        };
+        // Check for Doctype (HierarchyRequestError) or special nodes (<script>, nonce, input state).
+        let mut stack = children.clone();
+        while let Some(nid) = stack.pop() {
+            match &dom.nodes[nid].data {
+                NodeData::Doctype { .. } => return Ok(Value::Number(-1.0)),
+                NodeData::Element(e) => {
+                    if has_hidden
+                        || e.attr("nonce").is_some()
+                        || (e.namespace == Namespace::Html && (e.name == "script" || (has_input && e.name == "input")))
+                    {
+                        return Ok(Value::Number(0.0));
+                    }
+                }
+                _ => {}
+            }
+            if dom.shadow_root(nid).is_some() {
+                return Ok(Value::Number(0.0));
+            }
+            stack.extend_from_slice(dom.children(nid));
+        }
+        for cid in children {
+            let cloned = dom.clone_node(cid, true);
+            dom.insert_before(dst_id, cloned, None);
+        }
+        Ok(Value::Number(1.0))
+    });
     native!("cloneSpecials", 4, |rt, st, args| {
         let from_root = node(rt, &st, args, 0)?;
         let to_root = node(rt, &st, args, 1)?;
@@ -17522,7 +17566,17 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         if !State::in_main_doc(&st.dom.borrow(), id) {
             let Some(iframe_id) = st.inline_frame_for_node(id) else { return Ok(Value::Null) };
             st.ensure_inline_frame_layout(iframe_id);
-            let rect = st.inline_frames.borrow().get(&iframe_id).and_then(|f| f.geometry.get(&id).copied());
+            let rect = st.inline_frames.borrow().get(&iframe_id).and_then(|f| {
+                let mut r = f.geometry.get(&id).copied()?;
+                let sx = args.get(1).and_then(Value::as_number).map_or(0.0, |n| n as f32);
+                let sy = args.get(2).and_then(Value::as_number).map_or(f.scroll, |n| n as f32);
+                if let Some(layout) = f.layout.as_ref() {
+                    let (sdx, sdy) = layout.sticky_offset_for_node(id, sx, sy);
+                    r[0] += sdx;
+                    r[1] += sdy;
+                }
+                Some(r)
+            });
             return Ok(match rect {
                 Some([x, y, w, h]) => rt.new_array(vec![Value::Number(f64::from(x)), Value::Number(f64::from(y)), Value::Number(f64::from(w)), Value::Number(f64::from(h))]),
                 None => Value::Null,
