@@ -5600,20 +5600,53 @@ fn can_accept_submitted_credentials(
     multiprocess::site_lock_allows_origin(site_lock, reported_origin)
 }
 
+/// Verify whether submitted credentials may trigger a built-in save prompt.
+/// Refused whenever the built-in password manager is disabled or the origin
+/// does not match `committed_origin`, `current`, and `site_lock`.
+fn can_prompt_save_password(
+    password_manager_enabled: bool,
+    committed_origin: Option<&str>,
+    current: Option<&Url>,
+    site_lock: Option<&multiprocess::SiteKey>,
+    reported_origin: &str,
+) -> bool {
+    password_manager_enabled
+        && can_accept_submitted_credentials(committed_origin, current, site_lock, reported_origin)
+}
+
 /// Verify whether plaintext credentials for `requested_origin` may be sent to
-/// the active tab/renderer. Requires explicit user gesture (`user_initiated`)
-/// AND exact match against `committed_origin`, `current`, and `site_lock`.
+/// the active tab/renderer. Requires the built-in password manager to be enabled,
+/// explicit user gesture (`user_initiated`), AND exact match against
+/// `committed_origin`, `current`, and `site_lock`.
 fn can_autofill_origin(
+    password_manager_enabled: bool,
     committed_origin: Option<&str>,
     current: Option<&Url>,
     site_lock: Option<&multiprocess::SiteKey>,
     requested_origin: &str,
     user_initiated: bool,
 ) -> bool {
-    if !user_initiated {
+    if !password_manager_enabled || !user_initiated {
         return false;
     }
     can_accept_submitted_credentials(committed_origin, current, site_lock, requested_origin)
+}
+
+/// Whether an automatic login-form detection should display the passive
+/// "saved login available" toast hint.
+fn should_show_autofill_hint(
+    password_manager_enabled: bool,
+    committed_origin: Option<&str>,
+    current: Option<&Url>,
+    site_lock: Option<&multiprocess::SiteKey>,
+    origin: &str,
+    user_initiated: bool,
+    has_saved_for_origin: bool,
+) -> bool {
+    password_manager_enabled
+        && !user_initiated
+        && has_saved_for_origin
+        && can_accept_submitted_credentials(committed_origin, current, site_lock, origin)
 }
 
 /// Whether a web page (in-process OR out-of-process) is permitted by scheme
@@ -8951,7 +8984,7 @@ impl App {
                 }
             }
             PendingSecurityAction::SavePassword { origin, username, password } => {
-                if accepted {
+                if accepted && self.settings.password_manager {
                     let updated = self.passwords.has_username(&origin, &username);
                     self.passwords.save_credential(&origin, &username, &password);
                     self.passwords.save();
@@ -9247,21 +9280,22 @@ impl App {
         // user gesture (`overwrite == true`, e.g. `Ctrl+Shift+L` or menu click),
         // and always verify `committed_origin`, `current`, and `site_lock`.
         if !can_autofill_origin(
+            self.settings.password_manager,
             self.committed_origin.as_deref(),
             self.current.as_ref(),
             site_lock,
             origin,
             overwrite,
         ) {
-            if !overwrite
-                && can_accept_submitted_credentials(
-                    self.committed_origin.as_deref(),
-                    self.current.as_ref(),
-                    site_lock,
-                    origin,
-                )
-                && !self.passwords.for_origin(origin).is_empty()
-            {
+            if should_show_autofill_hint(
+                self.settings.password_manager,
+                self.committed_origin.as_deref(),
+                self.current.as_ref(),
+                site_lock,
+                origin,
+                overwrite,
+                !self.passwords.for_origin(origin).is_empty(),
+            ) {
                 self.show_toast("Sparad inloggning finns — tryck Ctrl+Skift+L för att fylla i");
             }
             return;
@@ -10856,7 +10890,15 @@ impl App {
                         site_lock,
                         &origin,
                     ) {
-                        self.prompt_save_password(origin, username, password);
+                        if can_prompt_save_password(
+                            self.settings.password_manager,
+                            self.committed_origin.as_deref(),
+                            self.current.as_ref(),
+                            site_lock,
+                            &origin,
+                        ) {
+                            self.prompt_save_password(origin, username, password);
+                        }
                     } else {
                         diag::event(
                             "ipc_policy_violation",
@@ -15725,6 +15767,7 @@ mod tests {
             "https://accounts.google.com"
         ));
         assert!(!can_autofill_origin(
+            true,
             committed_origin.as_deref(),
             Some(&evil_url),
             evil_lock.as_ref(),
@@ -15735,6 +15778,7 @@ mod tests {
         // 4. Even for the tab's OWN origin, unsolicited LoginFormDetected (user_initiated = false)
         // must NOT send plaintext passwords automatically; only explicit Ctrl+Shift+L (true) may fill.
         assert!(!can_autofill_origin(
+            true,
             committed_origin.as_deref(),
             Some(&evil_url),
             evil_lock.as_ref(),
@@ -15742,11 +15786,55 @@ mod tests {
             false
         ));
         assert!(can_autofill_origin(
+            true,
             committed_origin.as_deref(),
             Some(&evil_url),
             evil_lock.as_ref(),
             "https://evil.example",
             true
+        ));
+
+        // 5. When the built-in password manager is disabled in settings, ALL save prompts,
+        // autofill attempts (even explicit user gesture), and passive hints MUST be blocked.
+        assert!(can_prompt_save_password(
+            true,
+            committed_origin.as_deref(),
+            Some(&evil_url),
+            evil_lock.as_ref(),
+            "https://evil.example",
+        ));
+        assert!(!can_prompt_save_password(
+            false,
+            committed_origin.as_deref(),
+            Some(&evil_url),
+            evil_lock.as_ref(),
+            "https://evil.example",
+        ));
+        assert!(!can_autofill_origin(
+            false,
+            committed_origin.as_deref(),
+            Some(&evil_url),
+            evil_lock.as_ref(),
+            "https://evil.example",
+            true
+        ));
+        assert!(should_show_autofill_hint(
+            true,
+            committed_origin.as_deref(),
+            Some(&evil_url),
+            evil_lock.as_ref(),
+            "https://evil.example",
+            false,
+            true,
+        ));
+        assert!(!should_show_autofill_hint(
+            false,
+            committed_origin.as_deref(),
+            Some(&evil_url),
+            evil_lock.as_ref(),
+            "https://evil.example",
+            false,
+            true,
         ));
     }
 
@@ -15825,6 +15913,47 @@ mod tests {
         let sub = forms::submission(dom, &page.base, &page.url, add_form, None).expect("form submission");
         assert!(sub.post.is_some(), "POST body must carry form fields");
         assert!(sub.url.query().is_none(), "URL must NOT carry query params: {}", sub.url);
+    }
+
+    #[test]
+    fn settings_form_round_trips_password_manager_toggle() {
+        let theme = theme::Theme::for_mode(settings::ThemeMode::Dark);
+        let mut s = settings::Settings::default();
+        assert!(s.password_manager);
+
+        let submit_query = |settings: &settings::Settings| -> String {
+            let page = pages::settings_page(settings, None, &theme);
+            let form = page
+                .dom
+                .descendants(slop_html::Document::ROOT)
+                .find(|&n| {
+                    page.dom.element(n).is_some_and(|e| e.is_html("form"))
+                        && page
+                            .dom
+                            .descendants(n)
+                            .any(|c| page.dom.attribute(c, "name") == Some("password_manager"))
+                })
+                .expect("settings form must contain password_manager select");
+            forms::submission(&page.dom, &page.base, &page.url, form, None)
+                .expect("settings form submission")
+                .url
+                .query()
+                .expect("settings GET query")
+                .to_string()
+        };
+
+        let q_on = submit_query(&s);
+        assert!(q_on.contains("password_manager=on"), "{q_on}");
+
+        s.password_manager = false;
+        let q_off = submit_query(&s);
+        assert!(q_off.contains("password_manager=off"), "{q_off}");
+
+        let mut applied = settings::Settings::default();
+        applied.apply_form(&q_off);
+        assert!(!applied.password_manager);
+        applied.apply_form(&q_on);
+        assert!(applied.password_manager);
     }
 
     #[test]

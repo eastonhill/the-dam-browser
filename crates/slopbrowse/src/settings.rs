@@ -459,10 +459,11 @@ mod tests {
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(&Settings::default().serialize()), Settings::default());
+        assert!(Settings::default().password_manager, "built-in password manager is enabled by default");
         assert_eq!(Settings::default().theme, ThemeMode::Dark);
         assert_eq!(ThemeMode::from_key("warm"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_key("slate"), Some(ThemeMode::Slate));
-        assert_eq!(Settings::parse("zoom\t333\nsearch\tnope\nwhat\tever\n"), Settings::default());
+        assert_eq!(Settings::parse("zoom\t333\nsearch\tnope\npassword_manager\tmaybe\nwhat\tever\n"), Settings::default());
     }
 
     #[test]
@@ -483,6 +484,8 @@ mod tests {
         assert!(!s.ctrl_tab_mru);
         assert!(!s.https_only);
         assert!(s.password_manager);
+        s.apply_form("password_manager=invalid");
+        assert!(s.password_manager, "unknown password_manager value must be ignored");
         assert_eq!(form_pairs("a=1+2&b&c=%26"), [("a".into(), "1 2".into()), ("b".into(), String::new()), ("c".into(), "&".into())]);
     }
 }

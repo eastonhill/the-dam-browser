@@ -2459,7 +2459,7 @@ impl App {
             Query::Passwords => {
                 // Redacted metadata only — NEVER include plaintext passwords.
                 let entries = self.passwords.all();
-                let mut out = format!("{{\"count\":{},\"entries\":[", entries.len());
+                let mut out = format!("{{\"enabled\":{},\"count\":{},\"entries\":[", self.settings.password_manager, entries.len());
                 for (i, c) in entries.iter().enumerate() {
                     let _ = write!(
                         out,
