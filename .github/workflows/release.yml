@@ -68,6 +68,7 @@ jobs:
           mkdir -p "dist/${STAGE}" "dist/${PORTABLE}"
           cp target/release/slopbrowse "dist/${STAGE}/slopbrowse"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md icon.svg "dist/${STAGE}/"
+          cp packaging/linux/io.github.eastonhill.TheDamBrowser.desktop packaging/linux/io.github.eastonhill.TheDamBrowser.metainfo.xml "dist/${STAGE}/"
           chmod +x "dist/${STAGE}/slopbrowse"
           cp -a "dist/${STAGE}/." "dist/${PORTABLE}/"
           cat > "dist/${PORTABLE}/portable.txt" <<'EOF'
@@ -199,10 +200,33 @@ jobs:
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate & validate packaging manifests
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          DATE="$(date -u +%Y-%m-%d)"
+          LINUX_SHA="$(awk '{print $1}' "dist/the-dam-browser-${TAG}-linux-x86_64.tar.gz.sha256")"
+          WIN_SHA="$(awk '{print $1}' "dist/the-dam-browser-${TAG}-windows-x86_64.zip.sha256")"
+          WIN_PORT_SHA="$(awk '{print $1}' "dist/the-dam-browser-${TAG}-windows-x86_64-portable.zip.sha256")"
+          MANIFESTS="the-dam-browser-${TAG}-packaging-manifests"
+          python3 packaging/render_manifests.py render \
+            --tag "${TAG}" \
+            --date "${DATE}" \
+            --linux-sha256 "${LINUX_SHA}" \
+            --windows-sha256 "${WIN_SHA}" \
+            --windows-portable-sha256 "${WIN_PORT_SHA}" \
+            --out-dir "dist/${MANIFESTS}"
+          python3 packaging/render_manifests.py validate --root "dist/${MANIFESTS}"
+          tar -C dist -czf "dist/${MANIFESTS}.tar.gz" "${MANIFESTS}"
+          (cd dist && sha256sum "${MANIFESTS}.tar.gz" > "${MANIFESTS}.tar.gz.sha256")
+          rm -rf "dist/${MANIFESTS}"
 
       - name: Create or update GitHub Release
         env:

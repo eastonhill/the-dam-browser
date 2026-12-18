@@ -1,0 +1,23 @@
+pkgbase = the-dam-browser
+	pkgdesc = An independent web browser written from scratch in Rust
+	pkgver = 0.1.3preview
+	pkgrel = 1
+	url = https://github.com/eastonhill/the-dam-browser
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	depends = glibc
+	depends = gcc-libs
+	optdepends = wayland: native Wayland windowing support
+	optdepends = libx11: X11 windowing support
+	optdepends = libglvnd: OpenGL/EGL GPU compositing and WebGL
+	optdepends = libpulse: audio playback via PulseAudio or PipeWire
+	optdepends = ffmpeg: system H.264 and AAC video/audio decoding
+	provides = slopbrowse
+	conflicts = the-dam-browser-bin
+	conflicts = the-dam-browser-git
+	options = !lto
+	source = the-dam-browser-v0.1.3-preview.tar.gz::https://github.com/eastonhill/the-dam-browser/archive/refs/tags/v0.1.3-preview.tar.gz
+	sha256sums = d799f327cb78d96d7e04ad1325d27a962b48c09ff4d0c63424f7c7dc03fc974a
+
+pkgname = the-dam-browser

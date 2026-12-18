@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.eastonhill.TheDamBrowser</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>The Dam Browser</name>
+  <summary>Independent web browser built from scratch in Rust</summary>
+
+  <developer id="io.github.eastonhill">
+    <name>eastonhill</name>
+  </developer>
+
+  <description>
+    <p>
+      The Dam Browser (TDB) is an experimental, independent web browser powered by
+      the SlopBrowse Rust engine — built from scratch with zero Chromium, WebKit,
+      Gecko, Servo, or Ladybird code.
+    </p>
+    <p>
+      Key capabilities include:
+    </p>
+    <ul>
+      <li>Full modern networking stack: HTTP/1.1, HTTP/2, HTTP/3 over QUIC, and built-in ad and tracker blocking</li>
+      <li>Custom HTML5, CSS, layout, SVG, font, image, and media pipelines with OpenGL/GLES GPU compositing</li>
+      <li>ES2025/ES2026 JavaScript engine with two-tier x86-64 JIT and WebAssembly runtime</li>
+      <li>Per-site OS-sandboxed renderer processes using Landlock and seccomp-bpf on Linux</li>
+      <li>Optional vertical tabs, text-only zoom, HTTPS-Only mode, portable mode, and local full-text search</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.eastonhill.TheDamBrowser.desktop</launchable>
+
+  <url type="homepage">https://github.com/eastonhill/the-dam-browser</url>
+  <url type="bugtracker">https://github.com/eastonhill/the-dam-browser/issues</url>
+  <url type="vcs-browser">https://github.com/eastonhill/the-dam-browser</url>
+
+  <provides>
+    <binary>slopbrowse</binary>
+  </provides>
+
+  <categories>
+    <category>Network</category>
+    <category>WebBrowser</category>
+  </categories>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.3-preview" date="2026-12-18">
+      <url type="details">https://github.com/eastonhill/the-dam-browser/releases/tag/v0.1.3-preview</url>
+      <description>
+        <p>Preview release with portable archives, visual duplicate-tab indicators, HTTPS-Only mode, and release workflow improvements.</p>
+      </description>
+    </release>
+  </releases>
+</component>

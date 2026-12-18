@@ -14010,8 +14010,9 @@ impl ApplicationHandler<UserEvent> for App {
         let attributes = {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
-            let attributes = WindowAttributesExtX11::with_name(attributes, "slopbrowse", "slopbrowse");
-            WindowAttributesExtWayland::with_name(attributes, "slopbrowse", "slopbrowse")
+            let app_id = icons::linux_app_id();
+            let attributes = WindowAttributesExtX11::with_name(attributes, &app_id, &app_id);
+            WindowAttributesExtWayland::with_name(attributes, &app_id, &app_id)
         };
         let window = Rc::new(event_loop.create_window(attributes).expect("could not open a window"));
         window.set_ime_allowed(true);

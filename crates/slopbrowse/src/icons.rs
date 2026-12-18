@@ -54,16 +54,70 @@ pub fn app_window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(img.rgba, img.width, img.height).ok()
 }
 
+/// Window `app_id` / `WM_CLASS` on Linux: matches `$FLATPAK_ID` inside a
+/// Flatpak sandbox so desktop shells resolve the exported `.desktop` entry and
+/// icon, and falls back to `"slopbrowse"` everywhere else.
+pub fn linux_app_id_from(flatpak_id: Option<&str>) -> String {
+    flatpak_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("slopbrowse").to_string()
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_app_id() -> String {
+    let flatpak_id = std::env::var("FLATPAK_ID").ok();
+    linux_app_id_from(flatpak_id.as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_system_install_path(exe: &std::path::Path) -> bool {
+    exe.starts_with("/usr") || exe.starts_with("/opt") || exe.starts_with("/app")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_install_desktop_icon_with(
+    env_profile: Option<&std::ffi::OsStr>,
+    portable: bool,
+    flatpak_id: Option<&std::ffi::OsStr>,
+    exe: Option<&std::path::Path>,
+    system_desktop_exists: bool,
+) -> bool {
+    if env_profile.is_some_and(|v| !v.is_empty()) || portable {
+        return false;
+    }
+    if flatpak_id.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if system_desktop_exists && exe.is_some_and(is_system_install_path) {
+        return false;
+    }
+    true
+}
+
 /// On Linux desktops (GNOME/KDE/Wayland/X11), the dock/taskbar resolves the
 /// application icon from `~/.local/share/applications/slopbrowse.desktop` and
 /// `~/.local/share/icons/hicolor/scalable/apps/slopbrowse.svg` via `WM_CLASS`
-/// / `app_id`. Install them cleanly if missing or outdated.
+/// / `app_id`. Install them cleanly if missing or outdated, unless running
+/// with a custom profile, portable mode, Flatpak, or a system package that
+/// already provides a desktop entry.
 #[cfg(target_os = "linux")]
 pub fn ensure_desktop_icon() {
-    // The global launcher always starts the default profile. A window using
-    // an explicit profile or portable mode must not touch ~/.local/share or
-    // point the desktop launcher at a temporary/portable binary.
-    if std::env::var_os("SLOP_PROFILE").is_some_and(|v| !v.is_empty()) || crate::profile::is_portable() {
+    let env_profile = std::env::var_os("SLOP_PROFILE");
+    let flatpak_id = std::env::var_os("FLATPAK_ID");
+    let exe_path = std::env::current_exe().ok();
+    let system_desktop_exists = [
+        "/usr/share/applications/io.github.eastonhill.TheDamBrowser.desktop",
+        "/usr/share/applications/slopbrowse.desktop",
+        "/usr/local/share/applications/io.github.eastonhill.TheDamBrowser.desktop",
+        "/usr/local/share/applications/slopbrowse.desktop",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file());
+    if !should_install_desktop_icon_with(
+        env_profile.as_deref(),
+        crate::profile::is_portable(),
+        flatpak_id.as_deref(),
+        exe_path.as_deref(),
+        system_desktop_exists,
+    ) {
         return;
     }
     let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
@@ -77,16 +131,18 @@ pub fn ensure_desktop_icon() {
     if std::fs::read_to_string(&icon_path).ok().as_deref() != Some(APP_ICON_SVG) {
         let _ = crate::profile::write_atomic(&icon_path, APP_ICON_SVG);
     }
-    let exe = std::env::current_exe().ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_else(|| "slopbrowse".into());
+    let exe = exe_path.as_deref().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_else(|| "slopbrowse".into());
     let desktop = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=SlopBrowse\n\
-         Comment=A web browser written from scratch in Rust\n\
+         Name=The Dam Browser\n\
+         GenericName=Web Browser\n\
+         Comment=An independent web browser written from scratch in Rust\n\
          Exec=\"{exe}\" %u\n\
          Icon={}\n\
          Terminal=false\n\
          Categories=Network;WebBrowser;\n\
+         MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n\
          StartupWMClass=slopbrowse\n",
         icon_path.display()
     );
@@ -283,5 +339,38 @@ mod tests {
             assert!(m.iter().any(|&a| a > 128), "icon {icon:?} produced no opaque pixels");
         }
         assert!(app_window_icon().is_some(), "app icon renders to a valid winit Icon");
+    }
+
+    #[test]
+    fn linux_app_id_prefers_flatpak_id() {
+        assert_eq!(linux_app_id_from(None), "slopbrowse");
+        assert_eq!(linux_app_id_from(Some("")), "slopbrowse");
+        assert_eq!(linux_app_id_from(Some("   ")), "slopbrowse");
+        assert_eq!(
+            linux_app_id_from(Some("io.github.eastonhill.TheDamBrowser")),
+            "io.github.eastonhill.TheDamBrowser"
+        );
+    }
+
+    #[test]
+    fn desktop_icon_install_respects_flatpak_portable_profile_and_system_packages() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let local_exe = Path::new("/home/user/bin/slopbrowse");
+        let sys_exe = Path::new("/usr/bin/slopbrowse");
+
+        assert!(should_install_desktop_icon_with(None, false, None, Some(local_exe), false));
+        assert!(should_install_desktop_icon_with(None, false, None, Some(local_exe), true));
+        assert!(!should_install_desktop_icon_with(Some(OsStr::new("/tmp/p")), false, None, Some(local_exe), false));
+        assert!(!should_install_desktop_icon_with(None, true, None, Some(local_exe), false));
+        assert!(!should_install_desktop_icon_with(
+            None,
+            false,
+            Some(OsStr::new("io.github.eastonhill.TheDamBrowser")),
+            Some(local_exe),
+            false
+        ));
+        assert!(!should_install_desktop_icon_with(None, false, None, Some(sys_exe), true));
+        assert!(should_install_desktop_icon_with(None, false, None, Some(sys_exe), false));
     }
 }

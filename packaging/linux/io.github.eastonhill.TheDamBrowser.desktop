@@ -1,0 +1,19 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=The Dam Browser
+GenericName=Web Browser
+Comment=An independent web browser written from scratch in Rust
+Keywords=web;browser;internet;slopbrowse;tdb;
+Exec=slopbrowse %u
+Icon=io.github.eastonhill.TheDamBrowser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=slopbrowse
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=slopbrowse

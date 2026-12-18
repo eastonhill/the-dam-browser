@@ -52,3 +52,8 @@ jobs:
           settings::tests
           menu::tests
           chrome::tests
+          icons::tests
+
+      - name: Validate packaging manifests
+        if: runner.os == 'Linux'
+        run: python3 packaging/render_manifests.py validate

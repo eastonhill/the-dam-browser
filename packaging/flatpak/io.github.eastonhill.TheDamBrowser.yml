@@ -1,0 +1,52 @@
+# Flathub-ready source-build Flatpak manifest for The Dam Browser (TDB).
+#
+# Before running `flatpak-builder` offline (or submitting to Flathub), generate
+# `cargo-sources.json` alongside this manifest from the repository's Cargo.lock:
+#
+#   python3 flatpak-cargo-generator.py ../../Cargo.lock -o cargo-sources.json
+#
+# For a fast local build from the official prebuilt release tarball without
+# compiling Rust, use `io.github.eastonhill.TheDamBrowser.bin.yml` instead.
+id: io.github.eastonhill.TheDamBrowser
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: slopbrowse
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --own-name=io.github.eastonhill.TheDamBrowser.*
+
+modules:
+  - name: the-dam-browser
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/the-dam-browser/cargo
+        CARGO_PROFILE_RELEASE_DEBUG: '0'
+        CARGO_PROFILE_RELEASE_STRIP: symbols
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --frozen -p slopbrowse --bin slopbrowse
+      - install -Dm755 target/release/slopbrowse /app/bin/slopbrowse
+      - ln -sf slopbrowse /app/bin/the-dam-browser
+      - install -Dm644 icon.svg /app/share/icons/hicolor/scalable/apps/io.github.eastonhill.TheDamBrowser.svg
+      - sed 's/^StartupWMClass=slopbrowse$/StartupWMClass=io.github.eastonhill.TheDamBrowser/' packaging/linux/io.github.eastonhill.TheDamBrowser.desktop > /tmp/tdb.desktop
+      - install -Dm644 /tmp/tdb.desktop /app/share/applications/io.github.eastonhill.TheDamBrowser.desktop
+      - install -Dm644 packaging/linux/io.github.eastonhill.TheDamBrowser.metainfo.xml /app/share/metainfo/io.github.eastonhill.TheDamBrowser.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.eastonhill.TheDamBrowser/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/licenses/io.github.eastonhill.TheDamBrowser/THIRD_PARTY_NOTICES.md
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json

@@ -53,6 +53,10 @@ Pre-built binaries for **Linux (x86_64)** and **Windows (x86_64)** are published
 
 Place a `portable.txt` file next to the `slopbrowse` binary (already included in the `-portable` release archives) to store the entire browser profile (settings, bookmarks, history, cookies, cache, logs) in `./profile/` beside the binary instead of your OS user data folder (`%LOCALAPPDATA%\SlopBrowse` on Windows, `~/.local/share/slopbrowse` on Linux). Setting `SLOP_PROFILE` still overrides both.
 
+### Package managers (Linux & Windows)
+
+Ready-to-use manifests for **Arch Linux (AUR)**, **Flatpak / Flathub**, **Windows Winget**, and **Scoop** live in [`packaging/`](packaging/README.md) and are also stamped with release SHA-256 checksums on every GitHub Release (`*-packaging-manifests.tar.gz`).
+
 ### Build from source
 
 Requires a current stable Rust toolchain (edition 2024):
