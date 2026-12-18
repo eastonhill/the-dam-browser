@@ -4527,6 +4527,83 @@ impl Canvas2D {
                             }
                         }
                     }
+                    Composite::Overlay => {
+                        let s8 = [
+                            (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                        ];
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    for c in 0..3 {
+                                        let cb = rgba[idx + c] as u32;
+                                        let cs = s8[c];
+                                        rgba[idx + c] = if cb <= 127 {
+                                            ((2 * cb * cs + 127) / 255) as u8
+                                        } else {
+                                            (255 - (2 * (255 - cb) * (255 - cs) + 127) / 255) as u8
+                                        };
+                                    }
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Overlay);
+                                }
+                            }
+                        }
+                    }
+                    Composite::HardLight => {
+                        let s8 = [
+                            (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                        ];
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    for c in 0..3 {
+                                        let cb = rgba[idx + c] as u32;
+                                        let cs = s8[c];
+                                        rgba[idx + c] = if cs <= 127 {
+                                            ((2 * cb * cs + 127) / 255) as u8
+                                        } else {
+                                            (255 - (2 * (255 - cb) * (255 - cs) + 127) / 255) as u8
+                                        };
+                                    }
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::HardLight);
+                                }
+                            }
+                        }
+                    }
+                    Composite::Exclusion => {
+                        let s8 = [
+                            (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                            (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                        ];
+                        let opaque = sa >= 1.0 - 1e-6;
+                        for py in iy0..iy1 {
+                            let row = py * w * 4;
+                            for px in ix0..ix1 {
+                                let idx = row + px * 4;
+                                if opaque && rgba[idx + 3] == 255 {
+                                    for c in 0..3 {
+                                        let cb = rgba[idx + c] as u32;
+                                        let cs = s8[c];
+                                        rgba[idx + c] = ((cb + cs) - (2 * cb * cs + 127) / 255) as u8;
+                                    }
+                                } else {
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::Exclusion);
+                                }
+                            }
+                        }
+                    }
                     op => {
                         for py in iy0..iy1 {
                             let row = py * w * 4;
