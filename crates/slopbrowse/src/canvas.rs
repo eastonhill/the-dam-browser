@@ -4298,10 +4298,10 @@ impl Canvas2D {
                     if self.state.clip.is_none()
                         && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
                         && radii != [0.0; 4]
-                        && ax0 <= rx
-                        && ay0 <= ry
-                        && ax1 >= rx + rw
-                        && ay1 >= ry + rh
+                        && (ax0 - ax0.round()).abs() <= 1e-4
+                        && (ay0 - ay0.round()).abs() <= 1e-4
+                        && (ax1 - ax1.round()).abs() <= 1e-4
+                        && (ay1 - ay1.round()).abs() <= 1e-4
                     {
                         if !(rw > 0.0 && rh > 0.0) {
                             return true;
@@ -4317,6 +4317,10 @@ impl Canvas2D {
                         if x1 <= x0 || y1 <= y0 {
                             return true;
                         }
+                        let rect_x0 = (ax0.round().max(0.0) as usize).min(w);
+                        let rect_y0 = (ay0.round().max(0.0) as usize).min(h);
+                        let rect_x1 = (ax1.round().max(0.0) as usize).clamp(rect_x0, w);
+                        let rect_y1 = (ay1.round().max(0.0) as usize).clamp(rect_y0, h);
                         let rr = slop_svg::fit_radii(rw, rh, radii);
                         let (hx, hy) = (rw * 0.5, rh * 0.5);
                         let (cx, cy) = (rx + hx, ry + hy);
@@ -4342,7 +4346,7 @@ impl Canvas2D {
                         let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
                         let inner_y_top = ry + 1.0;
                         let inner_y_bot = ry + rh - 1.0;
-                        let unb_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32| {
+                        let unb_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32, in_y: bool| {
                             for px in rx0..rx1 {
                                 let x_rel = px as f32 + 0.5 - cx;
                                 let rad = if x_rel > 0.0 {
@@ -4363,11 +4367,12 @@ impl Canvas2D {
                                 let clip_cov = (0.5 - d).clamp(0.0, 1.0);
                                 if clip_cov > 0.0 {
                                     let idx = row + px * 4;
-                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, clip_cov, op);
+                                    let a = if in_y && px >= rect_x0 && px < rect_x1 { brush.alpha } else { 0.0 };
+                                    composite(&mut rgba[idx..idx + 4], src, a, clip_cov, op);
                                 }
                             }
                         };
-                        let unb_flat_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize| {
+                        let unb_flat_inside = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize| {
                             match op {
                                 Composite::Clear => {
                                     rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
@@ -4416,28 +4421,46 @@ impl Canvas2D {
                                 }
                             }
                         };
+                        let unb_flat_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, in_y: bool| {
+                            if !in_y {
+                                rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
+                                return;
+                            }
+                            let ix0 = rect_x0.clamp(rx0, rx1);
+                            let ix1 = rect_x1.clamp(ix0, rx1);
+                            if ix0 > rx0 {
+                                rgba[row + rx0 * 4..row + ix0 * 4].fill(0);
+                            }
+                            if ix1 > ix0 {
+                                unb_flat_inside(rgba, row, ix0, ix1);
+                            }
+                            if rx1 > ix1 {
+                                rgba[row + ix1 * 4..row + rx1 * 4].fill(0);
+                            }
+                        };
                         for py in y0..y1 {
                             let pf_y = py as f32;
                             let y_rel = pf_y + 0.5 - cy;
                             let row = py * w * 4;
+                            let in_y = py >= rect_y0 && py < rect_y1;
                             if pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
                                 if full_x0 > x0 {
-                                    unb_sdf_range(rgba, row, x0, full_x0, y_rel);
+                                    unb_sdf_range(rgba, row, x0, full_x0, y_rel, in_y);
                                 }
-                                unb_flat_range(rgba, row, full_x0, full_x1);
+                                unb_flat_range(rgba, row, full_x0, full_x1, in_y);
                                 if x1 > full_x1 {
-                                    unb_sdf_range(rgba, row, full_x1, x1, y_rel);
+                                    unb_sdf_range(rgba, row, full_x1, x1, y_rel, in_y);
                                 }
                             } else if pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
                                 if corner_x0 > x0 {
-                                    unb_sdf_range(rgba, row, x0, corner_x0, y_rel);
+                                    unb_sdf_range(rgba, row, x0, corner_x0, y_rel, in_y);
                                 }
-                                unb_flat_range(rgba, row, corner_x0, corner_x1);
+                                unb_flat_range(rgba, row, corner_x0, corner_x1, in_y);
                                 if x1 > corner_x1 {
-                                    unb_sdf_range(rgba, row, corner_x1, x1, y_rel);
+                                    unb_sdf_range(rgba, row, corner_x1, x1, y_rel, in_y);
                                 }
                             } else {
-                                unb_sdf_range(rgba, row, x0, x1, y_rel);
+                                unb_sdf_range(rgba, row, x0, x1, y_rel, in_y);
                             }
                         }
                         self.mark_dirty();
@@ -4670,6 +4693,99 @@ impl Canvas2D {
                             }
                             Composite::DestinationOut if opaque => {
                                 rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
+                            }
+                            Composite::Multiply if opaque => {
+                                let (sr, sg, sb) = (sr8 as u32, sg8 as u32, sb8 as u32);
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = ((rgba[idx] as u32 * sr + 127) / 255) as u8;
+                                        rgba[idx + 1] = ((rgba[idx + 1] as u32 * sg + 127) / 255) as u8;
+                                        rgba[idx + 2] = ((rgba[idx + 2] as u32 * sb + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Screen if opaque => {
+                                let (sr, sg, sb) = (sr8 as u32, sg8 as u32, sb8 as u32);
+                                let (isr, isg, isb) = (255 - sr, 255 - sg, 255 - sb);
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = (255 - ((255 - rgba[idx] as u32) * isr + 127) / 255) as u8;
+                                        rgba[idx + 1] = (255 - ((255 - rgba[idx + 1] as u32) * isg + 127) / 255) as u8;
+                                        rgba[idx + 2] = (255 - ((255 - rgba[idx + 2] as u32) * isb + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Darken if opaque => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = rgba[idx].min(sr8);
+                                        rgba[idx + 1] = rgba[idx + 1].min(sg8);
+                                        rgba[idx + 2] = rgba[idx + 2].min(sb8);
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Lighten if opaque => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = rgba[idx].max(sr8);
+                                        rgba[idx + 1] = rgba[idx + 1].max(sg8);
+                                        rgba[idx + 2] = rgba[idx + 2].max(sb8);
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
+                            }
+                            Composite::Lighter if opaque => {
+                                for px in rx0..rx1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx] = rgba[idx].saturating_add(sr8);
+                                        rgba[idx + 1] = rgba[idx + 1].saturating_add(sg8);
+                                        rgba[idx + 2] = rgba[idx + 2].saturating_add(sb8);
+                                    } else if da == 0 {
+                                        rgba[idx] = sr8;
+                                        rgba[idx + 1] = sg8;
+                                        rgba[idx + 2] = sb8;
+                                        rgba[idx + 3] = 255;
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                    }
+                                }
                             }
                             _ => {
                                 for px in rx0..rx1 {
