@@ -3244,15 +3244,42 @@ impl Canvas2D {
 
     /// `isPointInPath`: is the point (in canvas pixels) inside (or on) the current path?
     pub fn is_point_in_path(&self, x: f32, y: f32, rule: FillRule) -> bool {
-        let lines = geo::flatten(&self.path, TOLERANCE);
-        if point_on_edges(lines.iter().map(|l| l.points.as_slice()), x, y) {
-            return true;
+        if self.path.is_empty() {
+            return false;
         }
-        let (winding, crossings) = winding(lines.iter().map(|l| l.points.as_slice()), x, y);
-        match rule {
-            FillRule::NonZero => winding != 0,
-            FillRule::EvenOdd => crossings % 2 == 1,
+        thread_local! {
+            static FILL_HIT_CACHE: std::cell::RefCell<Option<(Vec<Seg>, Vec<Vec<Point>>, [f32; 4])>> =
+                const { std::cell::RefCell::new(None) };
         }
+        FILL_HIT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let hit = cache.as_ref().is_some_and(|(p, _, _)| p == &self.path);
+            if !hit {
+                let polys: Vec<Vec<Point>> = geo::flatten(&self.path, TOLERANCE).into_iter().map(|l| l.points).collect();
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for poly in &polys {
+                    for p in poly {
+                        x0 = x0.min(p.x);
+                        y0 = y0.min(p.y);
+                        x1 = x1.max(p.x);
+                        y1 = y1.max(p.y);
+                    }
+                }
+                *cache = Some((self.path.clone(), polys, [x0, y0, x1, y1]));
+            }
+            let (_, polys, [x0, y0, x1, y1]) = cache.as_ref().unwrap();
+            if x < *x0 - 1e-3 || x > *x1 + 1e-3 || y < *y0 - 1e-3 || y > *y1 + 1e-3 {
+                return false;
+            }
+            if point_on_edges(polys.iter().map(|l| l.as_slice()), x, y) {
+                return true;
+            }
+            let (w, crossings) = winding(polys.iter().map(|l| l.as_slice()), x, y);
+            match rule {
+                FillRule::NonZero => w != 0,
+                FillRule::EvenOdd => crossings % 2 == 1,
+            }
+        })
     }
 
     // ----- Drawing ----------------------------------------------------------------------
@@ -4163,8 +4190,68 @@ impl Canvas2D {
 
     /// `isPointInStroke`: would stroking the current path cover the point?
     pub fn is_point_in_stroke(&self, x: f32, y: f32, line: &LineStyle) -> bool {
-        let polygons = self.stroke_outline(&self.path, line);
-        point_on_edges(polygons.iter().map(|p| p.as_slice()), x, y) || winding(polygons.iter().map(|p| p.as_slice()), x, y).0 != 0
+        if self.path.is_empty() || !(line.width > 0.0) {
+            return false;
+        }
+        #[derive(PartialEq)]
+        struct StrokeHitKey {
+            path: Vec<Seg>,
+            transform: [u32; 6],
+            width: u32,
+            cap: Cap,
+            join: Join,
+            miter_limit: u32,
+            dash_offset: u32,
+            dash: Vec<u32>,
+        }
+        thread_local! {
+            static STROKE_HIT_CACHE: std::cell::RefCell<Option<(StrokeHitKey, Vec<Vec<Point>>, [f32; 4])>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let t = self.state.transform.0;
+        let t_bits = [t[0].to_bits(), t[1].to_bits(), t[2].to_bits(), t[3].to_bits(), t[4].to_bits(), t[5].to_bits()];
+        STROKE_HIT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let hit = cache.as_ref().is_some_and(|(k, _, _)| {
+                k.transform == t_bits
+                    && k.width == line.width.to_bits()
+                    && k.cap == line.cap
+                    && k.join == line.join
+                    && k.miter_limit == line.miter_limit.to_bits()
+                    && k.dash_offset == line.dash_offset.to_bits()
+                    && k.dash.len() == line.dash.len()
+                    && k.dash.iter().zip(line.dash.iter()).all(|(a, b)| *a == b.to_bits())
+                    && k.path == self.path
+            });
+            if !hit {
+                let polygons = self.stroke_outline(&self.path, line);
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for poly in &polygons {
+                    for p in poly {
+                        x0 = x0.min(p.x);
+                        y0 = y0.min(p.y);
+                        x1 = x1.max(p.x);
+                        y1 = y1.max(p.y);
+                    }
+                }
+                let key = StrokeHitKey {
+                    path: self.path.clone(),
+                    transform: t_bits,
+                    width: line.width.to_bits(),
+                    cap: line.cap,
+                    join: line.join,
+                    miter_limit: line.miter_limit.to_bits(),
+                    dash_offset: line.dash_offset.to_bits(),
+                    dash: line.dash.iter().map(|v| v.to_bits()).collect(),
+                };
+                *cache = Some((key, polygons, [x0, y0, x1, y1]));
+            }
+            let (_, polygons, [x0, y0, x1, y1]) = cache.as_ref().unwrap();
+            if x < *x0 - 1e-3 || x > *x1 + 1e-3 || y < *y0 - 1e-3 || y > *y1 + 1e-3 {
+                return false;
+            }
+            point_on_edges(polygons.iter().map(|p| p.as_slice()), x, y) || winding(polygons.iter().map(|p| p.as_slice()), x, y).0 != 0
+        })
     }
 
     fn rect_path(&self, x: f32, y: f32, w: f32, h: f32) -> Vec<Seg> {
