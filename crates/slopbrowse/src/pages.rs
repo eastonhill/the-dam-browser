@@ -111,8 +111,11 @@ pub fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks, t
     }
     if !bookmarks.all().is_empty() {
         html.push_str("<h2>Bokmärken</h2><div class=grid>");
-        for (url, title) in bookmarks.all() {
-            html.push_str(&tile_card(url, title, theme.is_dark));
+        let mut seen = std::collections::HashSet::new();
+        for b in bookmarks.all() {
+            if seen.insert(b.url.as_str()) {
+                html.push_str(&tile_card(&b.url, &b.title, theme.is_dark));
+            }
         }
         html.push_str("</div>");
     }
@@ -162,6 +165,10 @@ pub fn bookmarks_page(
         .brow .url{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
         .brow .del{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}\
         .addgrid{display:grid;grid-template-columns:1.4fr 1fr auto;gap:8px;align-items:end}\
+        .fhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:20px 0 10px}\
+        .fhead h2{margin:0}\
+        .facts{display:flex;gap:8px;flex-wrap:wrap}\
+        .facts a{font-size:12px;padding:5px 10px}\
         kbd{background:var(--card);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:12px;font-family:monospace;color:var(--text)}\
         </style>";
     let q_trimmed = query.trim();
@@ -170,9 +177,9 @@ pub fn bookmarks_page(
     let mut html = format!(
         "<!doctype html><title>Bokmärken</title>{css}{extra}<div class=wrap>\
          <div class=top>\
-           <div><h1>Bokmärken</h1><p>{total} sparade sidor. Tryck <kbd>Ctrl+D</kbd> för att bokmärka aktuell sida.</p></div>\
+           <div><h1>Bokmärken</h1><p>{total} sparade sidor. Tryck <kbd>Ctrl+D</kbd> för aktuell sida eller <kbd>Ctrl+Skift+D</kbd> för alla öppna flikar.</p></div>\
            <form class=searchform action=\"{BOOKMARKS}\">\
-             <input type=text name=q value=\"{qv}\" placeholder=\"Sök bokmärken …\">\
+             <input type=text name=q value=\"{qv}\" placeholder=\"Sök bokmärken eller mappar …\">\
              <button>Sök</button>\
            </form>\
          </div>",
@@ -195,44 +202,83 @@ pub fn bookmarks_page(
     ));
 
     // Filtered bookmark list
-    let filtered: Vec<&(String, String)> = bookmarks
+    let filtered: Vec<&profile::Bookmark> = bookmarks
         .all()
         .iter()
-        .filter(|(u, t)| {
+        .filter(|b| {
             q_lower.is_empty()
-                || q_lower
-                    .split_whitespace()
-                    .all(|w| u.to_lowercase().contains(w) || t.to_lowercase().contains(w))
+                || q_lower.split_whitespace().all(|w| {
+                    b.url.to_lowercase().contains(w)
+                        || b.title.to_lowercase().contains(w)
+                        || b.folder.to_lowercase().contains(w)
+                })
         })
         .collect();
-    html.push_str(&format!("<h2>Sparade bokmärken ({})</h2>", filtered.len()));
+    let push_row = |html: &mut String, b: &profile::Bookmark| {
+        let host = host_of(&b.url);
+        let shown_title = if b.title.trim().is_empty() { profile::typed_form(&b.url) } else { b.title.trim() };
+        let (bg, fg) = monogram_colors(host, theme.is_dark);
+        let letter = escape(&initial_of(host, shown_title));
+        let encoded_url = percent_encode_param(&b.url);
+        let remove_href = if b.folder.is_empty() {
+            format!("{BOOKMARKS}?remove={encoded_url}")
+        } else {
+            format!("{BOOKMARKS}?remove={encoded_url}&folder={}", percent_encode_param(&b.folder))
+        };
+        html.push_str(&format!(
+            "<div class=brow>\
+               <div class=badge style=\"background:{bg};color:{fg}\">{letter}</div>\
+               <div class=info>\
+                 <a class=title href=\"{href}\">{title}</a>\
+                 <div class=url>{shown}</div>\
+               </div>\
+               <a class=del href=\"{remove_href}\" title=\"Ta bort\">✕</a>\
+             </div>",
+            href = attr(&b.url),
+            title = escape(shown_title),
+            shown = escape(profile::typed_form(&b.url)),
+        ));
+    };
+
     if filtered.is_empty() {
+        html.push_str("<h2>Sparade bokmärken (0)</h2>");
         let msg = if bookmarks.all().is_empty() {
-            "Inga bokmärken ännu. Tryck Ctrl+D på en webbsida eller importera en bookmarks.html-fil ovan."
+            "Inga bokmärken ännu. Tryck Ctrl+D på en webbsida, Ctrl+Skift+D för alla flikar, eller importera en bookmarks.html-fil ovan."
         } else {
             "Inga bokmärken matchade sökningen."
         };
         html.push_str(&format!("<div class=card><p>{msg}</p></div>"));
     } else {
-        for (url, title) in &filtered {
-            let host = host_of(url);
-            let shown_title = if title.trim().is_empty() { profile::typed_form(url) } else { title.trim() };
-            let (bg, fg) = monogram_colors(host, theme.is_dark);
-            let letter = escape(&initial_of(host, shown_title));
-            let encoded_url = percent_encode_param(url);
+        let root_items: Vec<&profile::Bookmark> = filtered.iter().copied().filter(|b| b.folder.is_empty()).collect();
+        let mut folder_names: Vec<&str> = Vec::new();
+        for b in &filtered {
+            if !b.folder.is_empty() && !folder_names.contains(&b.folder.as_str()) {
+                folder_names.push(b.folder.as_str());
+            }
+        }
+        if !root_items.is_empty() || folder_names.is_empty() {
+            html.push_str(&format!("<h2>Sparade bokmärken ({})</h2>", root_items.len()));
+            for b in &root_items {
+                push_row(&mut html, b);
+            }
+        }
+        for folder in folder_names {
+            let items: Vec<&profile::Bookmark> = filtered.iter().copied().filter(|b| b.folder == folder).collect();
+            let encoded_folder = percent_encode_param(folder);
             html.push_str(&format!(
-                "<div class=brow>\
-                   <div class=badge style=\"background:{bg};color:{fg}\">{letter}</div>\
-                   <div class=info>\
-                     <a class=title href=\"{href}\">{title}</a>\
-                     <div class=url>{shown}</div>\
+                "<div class=fhead>\
+                   <h2>{fname} ({count})</h2>\
+                   <div class=facts>\
+                     <a class=btn-sec href=\"{BOOKMARKS}?open_folder={encoded_folder}\">Öppna alla ({count})</a>\
+                     <a class=btn-sec href=\"{BOOKMARKS}?remove_folder={encoded_folder}\">Ta bort mapp</a>\
                    </div>\
-                   <a class=del href=\"{BOOKMARKS}?remove={encoded_url}\" title=\"Ta bort\">✕</a>\
                  </div>",
-                href = attr(url),
-                title = escape(shown_title),
-                shown = escape(profile::typed_form(url)),
+                fname = escape(folder),
+                count = items.len(),
             ));
+            for b in &items {
+                push_row(&mut html, b);
+            }
         }
     }
 

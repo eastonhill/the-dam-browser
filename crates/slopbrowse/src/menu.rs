@@ -76,6 +76,8 @@ pub enum Command {
     SortTabsByDomain,
     /// Copy all open tabs as a Markdown bullet list.
     CopyAllTabsMarkdown,
+    /// Save all open web tabs into a dated bookmark folder (`Ctrl+Shift+D`).
+    BookmarkAllTabs,
     /// Switch directly to tab `0` (used by the tab switcher menu).
     SwitchTab(usize, String),
     /// Jump to entry `0` steps back (`1` = immediate previous) or forward.
@@ -174,7 +176,7 @@ impl Command {
             Command::StartLinkHints => Some(Icon::Search),
             Command::SwitchTab(_, _) | Command::NewTab | Command::ReopenTab | Command::NewContainerTab(_) | Command::CycleTabContainer => Some(Icon::Tab),
             Command::Bookmark(true) | Command::Page("about:bookmarks") => Some(Icon::StarFilled),
-            Command::Bookmark(false) => Some(Icon::StarOutline),
+            Command::Bookmark(false) | Command::BookmarkAllTabs => Some(Icon::StarOutline),
             Command::ZoomIn => Some(Icon::ZoomIn),
             Command::ZoomOut => Some(Icon::ZoomOut),
             Command::CycleTheme(ThemeMode::Dark)
@@ -247,6 +249,7 @@ impl Command {
             Command::TogglePip => "Bild-i-bild (PiP)\tAlt+P".into(),
             Command::SortTabsByDomain => "Sortera flikar efter domän".into(),
             Command::CopyAllTabsMarkdown => "Kopiera alla flikar (Markdown)".into(),
+            Command::BookmarkAllTabs => "Bokmärk alla flikar\tCtrl+Skift+D".into(),
             Command::SwitchTab(_, title) => title.clone(),
             Command::GoBackSteps(_, title) | Command::GoForwardSteps(_, title) => title.clone(),
             Command::NewTab => "Ny flik\tCtrl+T".into(),
@@ -387,6 +390,7 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
         out.push(Command::SortTabsByDomain);
     }
     out.push(Command::CopyAllTabsMarkdown);
+    out.push(Command::BookmarkAllTabs);
     if info.has_closed {
         out.push(Command::ReopenTab);
     }
@@ -415,6 +419,7 @@ pub fn app_commands(bookmarked: Option<bool>, zoom_pct: u32, theme: ThemeMode, d
     if let Some(marked) = bookmarked {
         out.push(Command::Bookmark(marked));
     }
+    out.push(Command::BookmarkAllTabs);
     out.extend([
         Command::Separator,
         Command::ZoomRow(zoom_pct),
@@ -577,14 +582,17 @@ mod tests {
         assert!(m.origin.0 + WIDTH <= 1000.0);
         assert!(m.origin.1 + Menu::total_height(&m.commands) <= 800.0);
         let app = app_commands(Some(true), 100, ThemeMode::Light, Density::Normal, None);
-        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)));
+        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)) && app.contains(&Command::BookmarkAllTabs));
         assert!(!app_commands(None, 100, ThemeMode::Light, Density::Normal, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
+        assert!(app_commands(None, 100, ThemeMode::Light, Density::Normal, None).contains(&Command::BookmarkAllTabs));
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");
         assert_eq!(Command::Page("about:bookmarks").label(), "Bokmärken\tCtrl+Skift+O");
+        assert_eq!(Command::BookmarkAllTabs.label(), "Bokmärk alla flikar\tCtrl+Skift+D");
         let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, has_duplicates: true, same_domain: Some(("sv.wikipedia.org".into(), 2)) });
         assert!(mid.contains(&Command::CloseTabsLeft(1)) && mid.contains(&Command::CloseTabsRight(1)));
         assert!(mid.contains(&Command::CloseDuplicateTabs));
         assert!(mid.contains(&Command::SortTabsByDomain));
+        assert!(mid.contains(&Command::CopyAllTabsMarkdown) && mid.contains(&Command::BookmarkAllTabs));
         assert!(mid.contains(&Command::ToggleMuteTab(1, false)));
         assert!(mid.contains(&Command::CloseSameDomainTabs(1, "sv.wikipedia.org".into(), 2)));
         assert!(!tab_commands(TabMenuInfo { tab: 0, pinned: false, muted: false, count: 3, has_closed: false, has_duplicates: false, same_domain: None }).contains(&Command::CloseTabsLeft(0)));

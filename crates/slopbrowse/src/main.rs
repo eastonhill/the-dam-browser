@@ -6965,6 +6965,42 @@ impl App {
         self.show_toast(format!("Kopierade {n} flikar som Markdown"));
     }
 
+    /// Ctrl+Shift+D: save all open web tabs into a dated bookmark folder.
+    fn bookmark_all_tabs(&mut self) -> String {
+        let mut open = Vec::new();
+        for i in 0..self.tabs.len() {
+            if let Some(url) = self.tab_url(i) {
+                if matches!(url.scheme(), "http" | "https") {
+                    open.push((url.to_string(), self.tab_title(i)));
+                }
+            }
+        }
+        let Some(summary) = self.bookmarks.bookmark_tabs_in_dated_folder(&open) else {
+            let msg = "Inga webbsidor att bokmärka".to_string();
+            self.show_toast(&msg);
+            return msg;
+        };
+        let msg = if summary.skipped_duplicates > 0 {
+            format!(
+                "Bokmärkte {} flikar i ”{}” ({} dubbletter hoppades över)",
+                summary.saved, summary.folder, summary.skipped_duplicates
+            )
+        } else {
+            format!("Bokmärkte {} flikar i ”{}”", summary.saved, summary.folder)
+        };
+        self.bookmarks_notice = Some(msg.clone());
+        self.show_toast(&msg);
+        if let Some(cur) = self.current.clone().filter(|u| matches!(u.to_string().as_str(), BOOKMARKS | NEW_TAB)) {
+            let y = self.scroll_y;
+            if let Some(page) = self.internal_page(&cur) {
+                self.show(page);
+                self.scroll_y = y;
+            }
+        }
+        self.request_redraw();
+        msg
+    }
+
     fn go_up_one_level(&mut self) {
         let Some(cur) = self.current.clone() else { return };
         if let Some(parent) = power::url_up_one_level(&cur) {
@@ -7367,6 +7403,7 @@ impl App {
             menu::Command::CopyCleanAddress,
             menu::Command::CopyAsMarkdown,
             menu::Command::CopyAllTabsMarkdown,
+            menu::Command::BookmarkAllTabs,
             menu::Command::UrlUpLevel,
             menu::Command::HardReload,
             menu::Command::ToggleReaderMode,
@@ -7429,13 +7466,18 @@ impl App {
             });
         }
         // 4. Bookmarks
-        for (url_str, title) in self.bookmarks.all() {
-            if let Ok(u) = Url::parse(url_str) {
+        for b in self.bookmarks.all() {
+            if let Ok(u) = Url::parse(&b.url) {
+                let subtitle = if b.folder.is_empty() {
+                    profile::typed_form(&b.url).to_string()
+                } else {
+                    format!("{} · {}", b.folder, profile::typed_form(&b.url))
+                };
                 items.push(power::PaletteItem {
                     kind: power::PaletteKind::Bookmark,
                     icon: icons::Icon::StarFilled,
-                    title: if title.trim().is_empty() { profile::typed_form(url_str).to_string() } else { title.clone() },
-                    subtitle: profile::typed_form(url_str).to_string(),
+                    title: if b.title.trim().is_empty() { profile::typed_form(&b.url).to_string() } else { b.title.clone() },
+                    subtitle,
                     shortcut: String::new(),
                     active: false,
                     action: power::PaletteAction::OpenUrl(u),
@@ -7805,6 +7847,9 @@ impl App {
             }
             C::SortTabsByDomain => self.sort_tabs_by_domain(),
             C::CopyAllTabsMarkdown => self.copy_all_tabs_markdown(),
+            C::BookmarkAllTabs => {
+                self.bookmark_all_tabs();
+            }
             C::SwitchTab(i, _) => self.switch_to(i),
             C::GoBackSteps(n, _) => self.go_history_steps(n, false),
             C::GoForwardSteps(n, _) => self.go_history_steps(n, true),
@@ -8417,9 +8462,34 @@ impl App {
                 if let Some(q) = field("q") {
                     self.bookmarks_query = q.to_string();
                 } else if let Some(remove) = field("remove") {
-                    if self.bookmarks.remove(remove) {
+                    let removed = match field("folder") {
+                        Some(folder) => self.bookmarks.remove_in_folder(remove, folder),
+                        None => self.bookmarks.remove_in_folder(remove, "") || self.bookmarks.remove(remove),
+                    };
+                    if removed {
                         self.bookmarks_notice = Some("Bokmärket togs bort.".into());
                         self.show_toast("Bokmärke borttaget");
+                    }
+                } else if let Some(folder) = field("open_folder") {
+                    let urls = self.bookmarks.folder_urls(folder);
+                    let mut opened = 0usize;
+                    for raw in urls {
+                        if let Ok(u) = Url::parse(&raw) {
+                            self.open_tab(Some(u), false);
+                            opened += 1;
+                        }
+                    }
+                    if opened > 0 {
+                        let msg = format!("Öppnade {opened} flikar från ”{folder}”.");
+                        self.bookmarks_notice = Some(msg.clone());
+                        self.show_toast(msg);
+                    }
+                } else if let Some(folder) = field("remove_folder") {
+                    let n = self.bookmarks.remove_folder(folder);
+                    if n > 0 {
+                        let msg = format!("Tog bort mappen ”{folder}” ({n} bokmärken).");
+                        self.bookmarks_notice = Some(msg.clone());
+                        self.show_toast(msg);
                     }
                 } else if let Some(raw_url) = field("add_url") {
                     let trimmed = raw_url.trim();
@@ -11483,7 +11553,11 @@ impl App {
             Key::Named(NamedKey::ArrowRight) if alt => return self.go_forward(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => return self.open_tab(None, true),
             Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("o") => return self.open_tab(Url::parse(BOOKMARKS).ok(), true),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => return self.toggle_bookmark(),
+            Key::Character(c) if ctrl && shift && !alt && c.eq_ignore_ascii_case("d") => {
+                self.bookmark_all_tabs();
+                return;
+            }
+            Key::Character(c) if ctrl && !shift && !alt && c.eq_ignore_ascii_case("d") => return self.toggle_bookmark(),
             Key::Character(c) if ctrl && !shift && !alt && c.eq_ignore_ascii_case("p") => return self.save_page_as_pdf(),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => return self.open_tab(Url::parse("about:history").ok(), true),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("j") => return self.open_tab(Url::parse(DOWNLOADS).ok(), true),
@@ -14283,21 +14357,38 @@ mod tests {
         assert!(bugreport::dom_markup(&revealed.dom).contains("TopSecret#99"));
 
         // The bookmarks page exposes one-click Netscape HTML import/export links,
-        // per-item delete links, query filtering, and one-shot notice banners.
+        // per-item delete links, dated folder sections (Ctrl+Shift+D) with
+        // open-all/remove-folder actions, query filtering, and one-shot notice banners.
         let mut bm = profile::Bookmarks::default();
         bm.add("https://rust-lang.org/", "Rust Language");
         bm.add("https://docs.rs/", "Docs.rs");
+        let snap = bm
+            .bookmark_tabs_in_dated_folder_at(
+                &[
+                    ("https://example.com/a".into(), "Tab Alpha".into()),
+                    ("https://example.com/b".into(), "Tab Beta".into()),
+                ],
+                1_797_595_200,
+            )
+            .unwrap();
+        assert_eq!(snap.folder, "Flikar 2026-12-18");
         let bm_page = pages::bookmarks_page(&bm, "", Some("Importerade 2 bokmärken."), &theme);
         let bm_html = bugreport::dom_markup(&bm_page.dom);
         assert!(bm_html.contains("Rust Language") && bm_html.contains("Docs.rs"));
+        assert!(bm_html.contains("Flikar 2026-12-18") && bm_html.contains("Tab Alpha") && bm_html.contains("Tab Beta"));
         assert!(bm_html.contains("Importerade 2 bokmärken."));
         let bm_links: Vec<&str> = bm_page.dom.descendants(slop_html::Document::ROOT).filter_map(|n| bm_page.dom.attribute(n, "href")).collect();
         assert!(bm_links.contains(&"about:bookmarks?import=1"), "{bm_links:?}");
         assert!(bm_links.contains(&"about:bookmarks?export=1"), "{bm_links:?}");
         assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?remove=")), "{bm_links:?}");
+        assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?open_folder=")), "{bm_links:?}");
+        assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?remove_folder=")), "{bm_links:?}");
         let bm_filtered = pages::bookmarks_page(&bm, "rust", None, &theme);
         let bm_filtered_html = bugreport::dom_markup(&bm_filtered.dom);
         assert!(bm_filtered_html.contains("Rust Language") && !bm_filtered_html.contains("Docs.rs"));
+        let bm_folder_filtered = pages::bookmarks_page(&bm, "2026-12-18", None, &theme);
+        let bm_folder_html = bugreport::dom_markup(&bm_folder_filtered.dom);
+        assert!(bm_folder_html.contains("Tab Alpha") && !bm_folder_html.contains("Docs.rs"));
     }
 
     #[test]

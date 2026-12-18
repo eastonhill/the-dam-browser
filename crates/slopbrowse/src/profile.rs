@@ -374,10 +374,57 @@ fn escape_html_attr(s: &str) -> String {
     out
 }
 
-/// Bookmarked pages (Ctrl+D), in the order they were added.
+/// Days since 1970-01-01 to a civil `(year, month, day)` date (Howard Hinnant's algorithm).
+fn civil_date(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u32, if mp < 10 { mp + 3 } else { mp - 9 } as u32);
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Default dated bookmark folder name for a snapshot of open tabs (UTC `YYYY-MM-DD`).
+pub fn dated_tabs_folder_name(timestamp: u64) -> String {
+    let (y, m, d) = civil_date((timestamp as i64).div_euclid(86_400));
+    format!("Flikar {y:04}-{m:02}-{d:02}")
+}
+
+/// A saved bookmark: address, title, and optional folder name (empty = top-level).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+    pub folder: String,
+}
+
+impl Bookmark {
+    pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
+        Self { url: url.into(), title: title.into(), folder: String::new() }
+    }
+
+    pub fn in_folder(url: impl Into<String>, title: impl Into<String>, folder: impl Into<String>) -> Self {
+        Self { url: url.into(), title: title.into(), folder: folder.into() }
+    }
+}
+
+/// Result of bookmarking all open tabs into a dated folder (`Ctrl+Shift+D`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkTabsSummary {
+    /// Folder name created for this snapshot (e.g. `"Flikar 2026-12-18"` or `"Flikar 2026-12-18 (2)"`).
+    pub folder: String,
+    /// Number of unique web tabs saved into the folder.
+    pub saved: usize,
+    /// Number of duplicate tab URLs skipped within this snapshot.
+    pub skipped_duplicates: usize,
+}
+
+/// Bookmarked pages (`Ctrl+D` / `Ctrl+Shift+D`), in the order they were added.
 #[derive(Default)]
 pub struct Bookmarks {
-    list: Vec<(String, String)>,
+    list: Vec<Bookmark>,
     path: Option<PathBuf>,
 }
 
@@ -395,17 +442,37 @@ impl Bookmarks {
         Bookmarks { list, path }
     }
 
-    fn defaults() -> Vec<(String, String)> {
-        DEFAULT_BOOKMARKS.iter().map(|(url, title)| (url.to_string(), title.to_string())).collect()
+    fn defaults() -> Vec<Bookmark> {
+        DEFAULT_BOOKMARKS.iter().map(|(url, title)| Bookmark::new(*url, *title)).collect()
     }
 
-    /// One bookmark per line: url, title.
-    fn parse(text: &str) -> Vec<(String, String)> {
-        text.lines().filter_map(|l| l.split_once('\t').or(Some((l, ""))).filter(|(u, _)| !u.is_empty())).map(|(u, t)| (u.to_string(), t.to_string())).collect()
+    /// One bookmark per line: `url\ttitle` (legacy/root) or `url\ttitle\tfolder`.
+    fn parse(text: &str) -> Vec<Bookmark> {
+        text.lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '\t');
+                let url = parts.next().unwrap_or("");
+                if url.is_empty() {
+                    return None;
+                }
+                let title = parts.next().unwrap_or("");
+                let folder = parts.next().unwrap_or("");
+                Some(Bookmark::in_folder(url, title, folder))
+            })
+            .collect()
     }
 
     fn serialize(&self) -> String {
-        self.list.iter().map(|(u, t)| format!("{}\t{}\n", clean(u), clean(t))).collect()
+        self.list
+            .iter()
+            .map(|b| {
+                if b.folder.is_empty() {
+                    format!("{}\t{}\n", clean(&b.url), clean(&b.title))
+                } else {
+                    format!("{}\t{}\t{}\n", clean(&b.url), clean(&b.title), clean(&b.folder))
+                }
+            })
+            .collect()
     }
 
     pub fn save(&self) {
@@ -415,23 +482,92 @@ impl Bookmarks {
     }
 
     pub fn contains(&self, url: &str) -> bool {
-        self.list.iter().any(|(u, _)| u == url)
+        self.list.iter().any(|b| b.url == url)
     }
 
-    /// Add `url` if not already bookmarked. Returns `true` if added.
+    /// Add `url` at top level if not already bookmarked. Returns `true` if added.
     pub fn add(&mut self, url: &str, title: &str) -> bool {
         if self.contains(url) {
             return false;
         }
-        self.list.push((url.to_string(), clean_bookmark_title(title)));
+        self.list.push(Bookmark::new(url, clean_bookmark_title(title)));
         self.save();
         true
     }
 
-    /// Remove `url` if bookmarked. Returns `true` if removed.
+    /// Add `url` inside `folder` (empty = top level) if `(url, folder)` is not
+    /// already present. Returns `true` if added.
+    #[allow(dead_code)]
+    pub fn add_in_folder(&mut self, url: &str, title: &str, folder: &str) -> bool {
+        let folder = clean_bookmark_title(folder);
+        if self.list.iter().any(|b| b.url == url && b.folder == folder) {
+            return false;
+        }
+        self.list.push(Bookmark::in_folder(url, clean_bookmark_title(title), folder));
+        self.save();
+        true
+    }
+
+    /// Pick a unique folder name based on `base` (`"Flikar 2026-12-18"`, then
+    /// `"Flikar 2026-12-18 (2)"`, etc. if that folder already exists).
+    fn unique_folder_name(&self, base: &str) -> String {
+        if !self.list.iter().any(|b| b.folder == base) {
+            return base.to_string();
+        }
+        for n in 2usize.. {
+            let candidate = format!("{base} ({n})");
+            if !self.list.iter().any(|b| b.folder == candidate) {
+                return candidate;
+            }
+        }
+        base.to_string()
+    }
+
+    /// Save all open web tabs (`http://`/`https://`) into a freshly named dated
+    /// bookmark folder (`Ctrl+Shift+D`). Returns `None` if no open tab is a
+    /// bookmarkable web URL.
+    pub fn bookmark_tabs_in_dated_folder(&mut self, tabs: &[(String, String)]) -> Option<BookmarkTabsSummary> {
+        self.bookmark_tabs_in_dated_folder_at(tabs, now())
+    }
+
+    /// Deterministic variant of [`Self::bookmark_tabs_in_dated_folder`] with an
+    /// explicit Unix timestamp for the folder's `YYYY-MM-DD` date.
+    pub fn bookmark_tabs_in_dated_folder_at(&mut self, tabs: &[(String, String)], timestamp: u64) -> Option<BookmarkTabsSummary> {
+        let mut seen = HashSet::new();
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut skipped_duplicates = 0usize;
+        for (raw_url, title) in tabs {
+            let Ok(parsed) = slop_url::Url::parse(raw_url.trim()) else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let normalized = parsed.to_string();
+            if seen.insert(normalized.clone()) {
+                let clean_title = clean_bookmark_title(title.strip_prefix("💤 ").unwrap_or(title));
+                items.push((normalized, clean_title));
+            } else {
+                skipped_duplicates += 1;
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let base = dated_tabs_folder_name(timestamp);
+        let folder = self.unique_folder_name(&base);
+        let saved = items.len();
+        for (url, title) in items {
+            self.list.push(Bookmark::in_folder(url, title, folder.clone()));
+        }
+        self.save();
+        Some(BookmarkTabsSummary { folder, saved, skipped_duplicates })
+    }
+
+    /// Remove all bookmarks matching `url`. Returns `true` if any were removed.
     pub fn remove(&mut self, url: &str) -> bool {
         let before = self.list.len();
-        self.list.retain(|(u, _)| u != url);
+        self.list.retain(|b| b.url != url);
         let removed = self.list.len() != before;
         if removed {
             self.save();
@@ -439,14 +575,56 @@ impl Bookmarks {
         removed
     }
 
+    /// Remove a bookmark matching both `url` and `folder`. Returns `true` if removed.
+    pub fn remove_in_folder(&mut self, url: &str, folder: &str) -> bool {
+        let before = self.list.len();
+        self.list.retain(|b| !(b.url == url && b.folder == folder));
+        let removed = self.list.len() != before;
+        if removed {
+            self.save();
+        }
+        removed
+    }
+
+    /// Remove an entire bookmark folder and all entries inside it. Returns the
+    /// number of bookmarks removed.
+    pub fn remove_folder(&mut self, folder: &str) -> usize {
+        if folder.is_empty() {
+            return 0;
+        }
+        let before = self.list.len();
+        self.list.retain(|b| b.folder != folder);
+        let removed = before - self.list.len();
+        if removed > 0 {
+            self.save();
+        }
+        removed
+    }
+
+    /// Distinct non-empty folder names, in the order they first appear.
+    pub fn folders(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for b in &self.list {
+            if !b.folder.is_empty() && !out.contains(&b.folder.as_str()) {
+                out.push(b.folder.as_str());
+            }
+        }
+        out
+    }
+
+    /// All URLs stored inside `folder`, in saved order.
+    pub fn folder_urls(&self, folder: &str) -> Vec<String> {
+        self.list.iter().filter(|b| b.folder == folder).map(|b| b.url.clone()).collect()
+    }
+
     /// Add `url` if it is not bookmarked, else remove it. Returns whether
     /// it is bookmarked now.
     pub fn toggle(&mut self, url: &str, title: &str) -> bool {
         let had = self.contains(url);
         if had {
-            self.list.retain(|(u, _)| u != url);
+            self.list.retain(|b| b.url != url);
         } else {
-            self.list.push((url.to_string(), clean(title.trim())));
+            self.list.push(Bookmark::new(url, clean(title.trim())));
         }
         self.save();
         !had
@@ -457,37 +635,118 @@ impl Bookmarks {
     /// in document order. Only `http://` and `https://` bookmarks are kept
     /// (filtering out Firefox `place:` queries, `javascript:` bookmarklets,
     /// `chrome://`, `about:`, and malformed URLs).
+    #[allow(dead_code)]
     pub fn parse_netscape_html(html: &str) -> Vec<(String, String)> {
+        Self::parse_netscape_html_with_folders(html)
+            .into_iter()
+            .map(|b| (b.url, b.title))
+            .collect()
+    }
+
+    /// Folder-aware variant of [`Self::parse_netscape_html`], preserving the
+    /// enclosing Netscape `<H3>` folder name (ignoring standard root containers
+    /// like `Bookmarks Bar` / `Bookmarks Menu` / `Other Bookmarks` when empty,
+    /// or joining nested custom folders).
+    pub fn parse_netscape_html_with_folders(html: &str) -> Vec<Bookmark> {
+        fn walk(
+            dom: &slop_html::Document,
+            node: slop_html::NodeId,
+            stack: &mut Vec<String>,
+            out: &mut Vec<Bookmark>,
+        ) {
+            let mut pending_folder: Option<String> = None;
+            for &c in dom.children(node) {
+                if let Some(el) = dom.element(c) {
+                    if el.is_html("h3") {
+                        let name = clean_bookmark_title(&dom.text_content(c));
+                        if !name.is_empty() {
+                            pending_folder = Some(name);
+                        }
+                    } else if el.is_html("a") {
+                        if let Some(raw_href) = dom.attribute(c, "href").map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Ok(parsed) = slop_url::Url::parse(raw_href) {
+                                if matches!(parsed.scheme(), "http" | "https") {
+                                    let title = clean_bookmark_title(&dom.text_content(c));
+                                    let folder = stack.last().cloned().unwrap_or_default();
+                                    out.push(Bookmark::in_folder(parsed.to_string(), title, folder));
+                                }
+                            }
+                        }
+                    } else if el.is_html("dl") {
+                        let pushed = pending_folder.take();
+                        if let Some(name) = pushed.clone() {
+                            stack.push(name);
+                        }
+                        walk(dom, c, stack, out);
+                        if pushed.is_some() {
+                            stack.pop();
+                        }
+                    } else {
+                        // Netscape HTML puts `<H3>` and sometimes `<DL>` inside `<DT>`.
+                        // Walk children while preserving pending_folder across sibling `<DT>`/`<DL>`.
+                        for &sc in dom.children(c) {
+                            if dom.element(sc).is_some_and(|e| e.is_html("h3")) {
+                                let name = clean_bookmark_title(&dom.text_content(sc));
+                                if !name.is_empty() {
+                                    pending_folder = Some(name);
+                                }
+                            } else if dom.element(sc).is_some_and(|e| e.is_html("dl")) {
+                                let pushed = pending_folder.take();
+                                if let Some(name) = pushed.clone() {
+                                    stack.push(name);
+                                }
+                                walk(dom, sc, stack, out);
+                                if pushed.is_some() {
+                                    stack.pop();
+                                }
+                            } else {
+                                walk_node(dom, sc, stack, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn walk_node(
+            dom: &slop_html::Document,
+            node: slop_html::NodeId,
+            stack: &mut Vec<String>,
+            out: &mut Vec<Bookmark>,
+        ) {
+            if let Some(el) = dom.element(node) {
+                if el.is_html("a") {
+                    if let Some(raw_href) = dom.attribute(node, "href").map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(parsed) = slop_url::Url::parse(raw_href) {
+                            if matches!(parsed.scheme(), "http" | "https") {
+                                let title = clean_bookmark_title(&dom.text_content(node));
+                                let folder = stack.last().cloned().unwrap_or_default();
+                                out.push(Bookmark::in_folder(parsed.to_string(), title, folder));
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            walk(dom, node, stack, out);
+        }
+
         let stripped = html.strip_prefix('\u{FEFF}').unwrap_or(html);
         let dom = slop_html::parse(stripped);
         let mut out = Vec::new();
-        for node in dom.descendants(slop_html::Document::ROOT) {
-            if !dom.element(node).is_some_and(|e| e.is_html("a")) {
-                continue;
-            }
-            let Some(raw_href) = dom.attribute(node, "href").map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Ok(parsed) = slop_url::Url::parse(raw_href) else {
-                continue;
-            };
-            if !matches!(parsed.scheme(), "http" | "https") {
-                continue;
-            }
-            let title = clean_bookmark_title(&dom.text_content(node));
-            out.push((parsed.to_string(), title));
-        }
+        let mut stack = Vec::new();
+        walk(&dom, slop_html::Document::ROOT, &mut stack, &mut out);
         out
     }
 
     /// Import bookmarks from a Netscape HTML document string, deduplicating
-    /// against existing bookmarks and duplicates inside the file.
+    /// against existing bookmarks and duplicates inside the file (by `(url, folder)`).
     pub fn import_netscape_html(&mut self, html: &str) -> ImportSummary {
-        let mut seen: HashSet<String> = self.list.iter().map(|(u, _)| u.clone()).collect();
+        let mut seen: HashSet<(String, String)> = self.list.iter().map(|b| (b.url.clone(), b.folder.clone())).collect();
         let mut summary = ImportSummary::default();
-        for (url, title) in Self::parse_netscape_html(html) {
-            if seen.insert(url.clone()) {
-                self.list.push((url, title));
+        for bm in Self::parse_netscape_html_with_folders(html) {
+            if seen.insert((bm.url.clone(), bm.folder.clone())) {
+                self.list.push(bm);
                 summary.added += 1;
             } else {
                 summary.skipped += 1;
@@ -514,7 +773,8 @@ impl Bookmarks {
         Ok(self.import_netscape_html(&html))
     }
 
-    /// Serialize all bookmarks to standard Netscape Bookmark File Format
+    /// Serialize all bookmarks (including folders as `<DT><H3>...</H3><DL><p>`)
+    /// to standard Netscape Bookmark File Format
     /// (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`), importable by Chrome, Firefox,
     /// Brave, Edge, and Safari.
     pub fn export_netscape_html(&self) -> String {
@@ -534,10 +794,22 @@ impl Bookmarks {
              <H1>Bookmarks</H1>\n\
              <DL><p>\n",
         );
-        for (url, title) in &self.list {
-            let href = escape_html_attr(url);
-            let label = escape_html_text(title);
+        for b in self.list.iter().filter(|b| b.folder.is_empty()) {
+            let href = escape_html_attr(&b.url);
+            let label = escape_html_text(&b.title);
             out.push_str(&format!("    <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\">{label}</A>\n"));
+        }
+        for folder in self.folders() {
+            let fname = escape_html_text(folder);
+            out.push_str(&format!(
+                "    <DT><H3 ADD_DATE=\"{timestamp}\" LAST_MODIFIED=\"{timestamp}\">{fname}</H3>\n    <DL><p>\n"
+            ));
+            for b in self.list.iter().filter(|b| b.folder == folder) {
+                let href = escape_html_attr(&b.url);
+                let label = escape_html_text(&b.title);
+                out.push_str(&format!("        <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\">{label}</A>\n"));
+            }
+            out.push_str("    </DL><p>\n");
         }
         out.push_str("</DL><p>\n");
         out
@@ -549,20 +821,35 @@ impl Bookmarks {
         write_atomic(path, &self.export_netscape_html())
     }
 
-    pub fn all(&self) -> &[(String, String)] {
+    pub fn all(&self) -> &[Bookmark] {
         &self.list
     }
 
-    /// Bookmarks whose address or title has every word of `input`.
+    /// Bookmarks whose address, title, or folder has every word of `input`.
     pub fn matching(&self, input: &str) -> Vec<Suggestion> {
         let query = input.trim().to_lowercase();
         if query.is_empty() {
             return Vec::new();
         }
+        let mut seen = HashSet::new();
         self.list
             .iter()
-            .filter(|(u, t)| query.split_whitespace().all(|w| u.to_lowercase().contains(w) || t.to_lowercase().contains(w)))
-            .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::Bookmark })
+            .filter(|b| {
+                query.split_whitespace().all(|w| {
+                    b.url.to_lowercase().contains(w)
+                        || b.title.to_lowercase().contains(w)
+                        || b.folder.to_lowercase().contains(w)
+                })
+            })
+            .filter(|b| seen.insert(b.url.as_str()))
+            .map(|b| Suggestion {
+                url: b.url.clone(),
+                title: b.title.clone(),
+                tab: None,
+                fill: None,
+                badge: (!b.folder.is_empty()).then(|| b.folder.clone()),
+                kind: SuggestionKind::Bookmark,
+            })
             .collect()
     }
 
@@ -570,11 +857,20 @@ impl Bookmarks {
     /// when `query` is empty, otherwise filters by every word of `query`).
     pub fn matching_scoped(&self, query: &str, n: usize) -> Vec<Suggestion> {
         if query.trim().is_empty() {
+            let mut seen = HashSet::new();
             return self
                 .list
                 .iter()
+                .filter(|b| seen.insert(b.url.as_str()))
                 .take(n)
-                .map(|(u, t)| Suggestion { url: u.clone(), title: t.clone(), tab: None, fill: None, badge: None, kind: SuggestionKind::Bookmark })
+                .map(|b| Suggestion {
+                    url: b.url.clone(),
+                    title: b.title.clone(),
+                    tab: None,
+                    fill: None,
+                    badge: (!b.folder.is_empty()).then(|| b.folder.clone()),
+                    kind: SuggestionKind::Bookmark,
+                })
                 .collect();
         }
         let mut out = self.matching(query);
@@ -745,10 +1041,10 @@ mod tests {
     fn default_bookmarks_are_well_formed() {
         let defaults = Bookmarks::defaults();
         assert!(defaults.is_empty());
-        for (url, title) in &defaults {
-            assert!(slop_url::Url::parse(url).is_ok_and(|u| u.scheme() == "https"), "{url}");
-            assert!(!title.is_empty() && !title.contains(['\t', '\n']), "{title}");
-            assert_eq!(defaults.iter().filter(|(u, _)| u == url).count(), 1, "{url} twice");
+        for b in &defaults {
+            assert!(slop_url::Url::parse(&b.url).is_ok_and(|u| u.scheme() == "https"), "{}", b.url);
+            assert!(!b.title.is_empty() && !b.title.contains(['\t', '\n']), "{}", b.title);
+            assert_eq!(defaults.iter().filter(|x| x.url == b.url).count(), 1, "{} twice", b.url);
         }
         // They survive being written and read back, as after the first change.
         let all = Bookmarks { list: defaults.clone(), path: None };
@@ -766,6 +1062,109 @@ mod tests {
         assert!(b.matching("").is_empty());
         assert!(!b.toggle("https://example.com/", ""));
         assert_eq!(b.all().len(), 1);
+    }
+
+    #[test]
+    fn bookmark_all_tabs_saves_dated_folder_and_deduplicates() {
+        // 2026-12-18T12:00:00Z
+        let ts: u64 = 1_797_595_200;
+        assert_eq!(dated_tabs_folder_name(ts), "Flikar 2026-12-18");
+
+        let mut b = Bookmarks::default();
+        // Existing top-level bookmark should NOT prevent saving the same URL into a dated folder snapshot.
+        assert!(b.add("https://rust-lang.org/", "Rust Top-Level"));
+
+        let tabs = vec![
+            ("about:newtab".to_string(), "Ny flik".to_string()),
+            ("https://rust-lang.org/".to_string(), "Rust Programming Language".to_string()),
+            ("https://docs.rs/slop".to_string(), "💤 Docs.rs\tSlop".to_string()),
+            ("https://rust-lang.org/".to_string(), "Duplicate Tab".to_string()),
+            ("file:///tmp/local.html".to_string(), "Local".to_string()),
+            ("http://example.com/path?a=1".to_string(), "Example".to_string()),
+        ];
+
+        let summary = b.bookmark_tabs_in_dated_folder_at(&tabs, ts).expect("should save web tabs");
+        assert_eq!(
+            summary,
+            BookmarkTabsSummary {
+                folder: "Flikar 2026-12-18".to_string(),
+                saved: 3,
+                skipped_duplicates: 1,
+            }
+        );
+        assert_eq!(b.folders(), vec!["Flikar 2026-12-18"]);
+        assert_eq!(
+            b.folder_urls("Flikar 2026-12-18"),
+            vec![
+                "https://rust-lang.org/".to_string(),
+                "https://docs.rs/slop".to_string(),
+                "http://example.com/path?a=1".to_string(),
+            ]
+        );
+        // Hibernated prefix and tabs are cleaned in the saved title.
+        assert_eq!(b.all()[2].title, "Docs.rs Slop");
+        assert_eq!(b.all()[2].folder, "Flikar 2026-12-18");
+
+        // Second snapshot on the same day gets a disambiguated folder name.
+        let summary2 = b
+            .bookmark_tabs_in_dated_folder_at(&[("https://example.org/".into(), "Org".into())], ts)
+            .expect("second snapshot");
+        assert_eq!(summary2.folder, "Flikar 2026-12-18 (2)");
+        assert_eq!(b.folders(), vec!["Flikar 2026-12-18", "Flikar 2026-12-18 (2)"]);
+
+        // Snapshot with only internal/non-http tabs returns None and adds nothing.
+        let before = b.all().len();
+        assert_eq!(
+            b.bookmark_tabs_in_dated_folder_at(&[("about:settings".into(), "Inställningar".into())], ts),
+            None
+        );
+        assert_eq!(b.all().len(), before);
+
+        // TSV round-trip preserves both 2-column (root) and 3-column (foldered) lines.
+        let tsv = b.serialize();
+        assert!(tsv.contains("https://rust-lang.org/\tRust Top-Level\n"));
+        assert!(tsv.contains("https://docs.rs/slop\tDocs.rs Slop\tFlikar 2026-12-18\n"));
+        assert_eq!(Bookmarks::parse(&tsv), b.list);
+
+        // Searching matches folder name and sets folder badge; deduplicates URLs.
+        let by_folder = b.matching("2026-12-18");
+        assert_eq!(by_folder.len(), 4);
+        assert_eq!(by_folder[0].badge.as_deref(), Some("Flikar 2026-12-18"));
+
+        // Removing a single item in a folder keeps the top-level bookmark intact.
+        assert!(b.remove_in_folder("https://rust-lang.org/", "Flikar 2026-12-18"));
+        assert!(b.contains("https://rust-lang.org/"));
+        assert_eq!(b.folder_urls("Flikar 2026-12-18").len(), 2);
+
+        // Removing an entire folder deletes only its entries.
+        assert_eq!(b.remove_folder("Flikar 2026-12-18"), 2);
+        assert_eq!(b.folders(), vec!["Flikar 2026-12-18 (2)"]);
+        assert!(b.contains("https://rust-lang.org/"));
+    }
+
+    #[test]
+    fn netscape_html_round_trips_dated_folders() {
+        let ts: u64 = 1_797_595_200;
+        let mut src = Bookmarks::default();
+        src.add("https://top.example/", "Top Level");
+        src.bookmark_tabs_in_dated_folder_at(
+            &[
+                ("https://alpha.example/".into(), "Alpha".into()),
+                ("https://beta.example/".into(), "Beta & Gamma".into()),
+            ],
+            ts,
+        )
+        .unwrap();
+
+        let html = src.export_netscape_html_at(ts);
+        assert!(html.contains("<H3 ADD_DATE=\"1797595200\" LAST_MODIFIED=\"1797595200\">Flikar 2026-12-18</H3>"));
+        assert!(html.contains("HREF=\"https://alpha.example/\""));
+        assert!(html.contains("Beta &amp; Gamma"));
+
+        let mut dst = Bookmarks::default();
+        let summary = dst.import_netscape_html(&html);
+        assert_eq!(summary, ImportSummary { added: 3, skipped: 0 });
+        assert_eq!(dst.all(), src.all());
     }
 
     #[test]
@@ -829,9 +1228,9 @@ mod tests {
         let summary = dst.import_netscape_html(&html);
         assert_eq!(summary, ImportSummary { added: 2, skipped: 1 });
         assert_eq!(dst.all().len(), 3);
-        assert_eq!(dst.all()[0], ("https://rust-lang.org/".to_string(), "Existing Title".to_string()));
-        assert_eq!(dst.all()[1], ("https://example.com/?x=1&y=2".to_string(), "Quote \"Title\" åäö".to_string()));
-        assert_eq!(dst.all()[2], ("https://bare.example/".to_string(), "".to_string()));
+        assert_eq!(dst.all()[0], Bookmark::new("https://rust-lang.org/", "Existing Title"));
+        assert_eq!(dst.all()[1], Bookmark::new("https://example.com/?x=1&y=2", "Quote \"Title\" åäö"));
+        assert_eq!(dst.all()[2], Bookmark::new("https://bare.example/", ""));
 
         // Re-importing the exact same HTML adds 0 and skips all 3.
         assert_eq!(dst.import_netscape_html(&html), ImportSummary { added: 0, skipped: 3 });

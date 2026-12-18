@@ -1056,7 +1056,12 @@ impl crate::App {
                             let _ = reply.send(done("F12 toggled devtools".into()));
                             return self.request_redraw();
                         }
-                        "d" | "D" if ctrl && !alt => {
+                        "d" | "D" if ctrl && shift && !alt => {
+                            let msg = self.bookmark_all_tabs();
+                            let _ = reply.send(done(format!("Ctrl+Shift+D: {msg}")));
+                            return self.request_redraw();
+                        }
+                        "d" | "D" if ctrl && !shift && !alt => {
                             self.toggle_bookmark();
                             let _ = reply.send(done("Ctrl+D toggled bookmark".into()));
                             return self.request_redraw();
