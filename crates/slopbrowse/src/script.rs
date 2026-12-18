@@ -11292,6 +11292,50 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         Ok(Value::Number(1.0))
     });
+    native!("moveRangeChildren", 4, |rt, st, args| {
+        let src_id = node(rt, &st, args, 0)?;
+        let so = args.get(1).and_then(Value::as_number).map_or(0, |n| n.max(0.0) as usize);
+        let eo = args.get(2).and_then(Value::as_number).map_or(0, |n| n.max(0.0) as usize);
+        let dst_id = node(rt, &st, args, 3)?;
+        let mut dom = st.dom.borrow_mut();
+        let children: Vec<NodeId> = {
+            let ch = dom.children(src_id);
+            let end = eo.min(ch.len());
+            if so >= end {
+                return Ok(Value::Number(1.0));
+            }
+            ch[so..end].to_vec()
+        };
+        // Bail out to slow path for Doctype (-1) or special nodes (0) that trigger hooks/media/sheets.
+        for &cid in &children {
+            match &dom.nodes[cid].data {
+                NodeData::Doctype { .. } => return Ok(Value::Number(-1.0)),
+                NodeData::Element(e) => {
+                    if e.namespace == Namespace::Html
+                        && matches!(
+                            e.name.as_str(),
+                            "style" | "link" | "script" | "base" | "iframe" | "audio" | "video" | "source" | "track" | "details" | "select" | "option" | "optgroup"
+                        )
+                    {
+                        return Ok(Value::Number(0.0));
+                    }
+                }
+                _ => {}
+            }
+            if has_style_or_link(&dom, cid) {
+                return Ok(Value::Number(0.0));
+            }
+        }
+        let connected = State::in_main_doc(&dom, src_id);
+        for cid in children {
+            dom.insert_before(dst_id, cid, None);
+        }
+        st.bump_style_rev(&dom, src_id);
+        if connected {
+            st.touch();
+        }
+        Ok(Value::Number(1.0))
+    });
     native!("cloneSpecials", 4, |rt, st, args| {
         let from_root = node(rt, &st, args, 0)?;
         let to_root = node(rt, &st, args, 1)?;

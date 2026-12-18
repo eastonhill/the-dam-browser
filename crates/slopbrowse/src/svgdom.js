@@ -2565,6 +2565,14 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       }
       return null;
     }
+    // Cache for <use> target local bounds (keyed by target element + domVersion + optionsKey).
+    const useTargetCache = new WeakMap();
+    function transformBoxAxisAligned(b, m) {
+      if (!b) return null;
+      const x0 = m[0] * b[0] + m[4], x1 = m[0] * b[2] + m[4];
+      const y0 = m[3] * b[1] + m[5], y1 = m[3] * b[3] + m[5];
+      return [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+    }
     // The element's box in its own user space after m, or null when it contributes nothing.
     function boxOf(el, m, options, top) {
       const name = el.localName;
@@ -2572,7 +2580,41 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (!displayed(el) || !conditionsHold(el)) return null;
       let result = null;
       switch (name) {
-        case 'path': case 'rect': case 'circle': case 'ellipse': case 'line': case 'polyline': case 'polygon': {
+        case 'rect': case 'circle': case 'ellipse': {
+          if (options.fill && !options.stroke && (!m || (Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9))) {
+            if (name === 'rect') {
+              const x = lengthOf(el, 'x', 'x') || 0, y = lengthOf(el, 'y', 'y') || 0;
+              const w = lengthOf(el, 'width', 'x') || 0, h = lengthOf(el, 'height', 'y') || 0;
+              if (!(w > 0 && h > 0)) return null;
+              result = m ? transformBoxAxisAligned([x, y, x + w, y + h], m) : [x, y, x + w, y + h];
+              break;
+            }
+            const cx = lengthOf(el, 'cx', 'x') || 0, cy = lengthOf(el, 'cy', 'y') || 0;
+            let rx, ry;
+            if (name === 'circle') rx = ry = lengthOf(el, 'r', 'other') || 0;
+            else {
+              rx = lengthOf(el, 'rx', 'x'); ry = lengthOf(el, 'ry', 'y');
+              if (rx !== null && rx < 0) rx = null;
+              if (ry !== null && ry < 0) ry = null;
+              if (rx === null) rx = ry; if (ry === null) ry = rx;
+              rx = rx || 0; ry = ry || 0;
+            }
+            if (!(rx > 0 && ry > 0)) return null;
+            const lb = [cx - rx, cy - ry, cx + rx, cy + ry];
+            result = m ? transformBoxAxisAligned(lb, m) : lb;
+            break;
+          }
+          const path = pathOf(el);
+          if (!options.fill && !options.stroke) return null;
+          let b = options.fill ? path.bounds(m) : null;
+          if (options.stroke && !path.empty) {
+            const paint = prop(el, 'stroke');
+            if (paint && paint !== 'none') b = union(b, strokeBounds(el, path, m));
+          }
+          result = b;
+          break;
+        }
+        case 'path': case 'line': case 'polyline': case 'polygon': {
           const path = pathOf(el);
           if (!options.fill && !options.stroke) return null;
           let b = options.fill ? path.bounds(m) : null;
@@ -2593,7 +2635,16 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           const href = getAttr(el, 'href');
           const target = href && href[0] === '#' && el.ownerDocument ? el.ownerDocument.getElementById(href.slice(1)) : null;
           if (!target || target === el || target.contains(el)) return null;
-          if (!displayed(target)) return null;
+          const ver = domVersion ? domVersion() : -1;
+          const optKey = (options.fill ? 1 : 0) | (options.stroke ? 2 : 0) | (options.markers ? 4 : 0) | (options.clipped ? 8 : 0);
+          let cached = ver >= 0 ? useTargetCache.get(target) : null;
+          if (!cached || cached.ver !== ver) {
+            const disp = displayed(target);
+            const ownT = disp ? ownTransform(target) : null;
+            cached = { ver, disp, ownT, boxes: new Map() };
+            if (ver >= 0) useTargetCache.set(target, cached);
+          }
+          if (!cached.disp) return null;
           const t = mul(m || [1, 0, 0, 1, 0, 0], [1, 0, 0, 1, lengthAttr(el, 'x', 'x', '0'), lengthAttr(el, 'y', 'y', '0')]);
           if (target.localName === 'symbol' || target.localName === 'svg') {
             const vp = viewportSize(el);
@@ -2602,9 +2653,29 @@ Object.defineProperty(globalThis, '__svgDomModule', {
             const h = useH !== null ? useH : (lengthOf(target, 'height', 'y') ?? vp[1]);
             if (!(w > 0 && h > 0)) return null;
             const vbM = viewBoxTransform(target, w, h);
-            result = childrenBox(target, mul(mul(t, ownTransform(target)), vbM), options);
+            const fullM = mul(mul(t, cached.ownT), vbM);
+            if (ver >= 0 && Math.abs(fullM[1]) < 1e-9 && Math.abs(fullM[2]) < 1e-9) {
+              let localBox = cached.boxes.get(optKey);
+              if (localBox === undefined) {
+                localBox = childrenBox(target, [1, 0, 0, 1, 0, 0], options);
+                cached.boxes.set(optKey, localBox);
+              }
+              result = transformBoxAxisAligned(localBox, fullM);
+            } else {
+              result = childrenBox(target, fullM, options);
+            }
           } else {
-            result = boxOf(target, mul(t, ownTransform(target)), options, true);
+            const fullM = mul(t, cached.ownT);
+            if (ver >= 0 && Math.abs(fullM[1]) < 1e-9 && Math.abs(fullM[2]) < 1e-9) {
+              let localBox = cached.boxes.get(optKey);
+              if (localBox === undefined) {
+                localBox = boxOf(target, [1, 0, 0, 1, 0, 0], options, true);
+                cached.boxes.set(optKey, localBox);
+              }
+              result = transformBoxAxisAligned(localBox, fullM);
+            } else {
+              result = boxOf(target, fullM, options, true);
+            }
           }
           break;
         }

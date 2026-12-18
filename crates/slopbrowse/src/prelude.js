@@ -2124,7 +2124,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (!(child instanceof Node)) throw new TypeError('parameter is not of type Node');
     const parentDoc = ownerDocOfId(parentId);
     const wasConnected = child.nodeType !== 11 && child.isConnected;
-    if (!domSlowNoDocs && !fullscreenEl && !nodeIterators.size && !hasPendingScripts) {
+    if (!(domSlowNoDocs & ~hasRanges) && !hasActiveSelection && !fullscreenEl && !nodeIterators.size && !hasPendingScripts) {
       const pw = wrappers[parentId];
       const pk = pw && pw._kind !== undefined ? pw._kind : dom.kind(parentId);
       if (pk !== 1 && pk !== 9 && pk !== 11) throw new DOMException('This node type does not support children.', 'HierarchyRequestError');
@@ -2144,7 +2144,21 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           }
         }
         const oldParentId = ck !== 11 ? dom.parent(cid) : null;
+        let rangeInsertIdx = -1;
+        if (liveRanges.size) {
+          let rRef = refId;
+          if (rRef === cid) rRef = oldParentId === parentId ? dom.sibling(cid, 1) : null;
+          if (ck === 11) rangesReplaceAll(cid);
+          else if (oldParentId != null) rangesBeforeRemove(cid);
+          if (rRef == null) {
+            rangeInsertIdx = dom.children(parentId).length - (oldParentId === parentId ? 1 : 0);
+          } else {
+            const ri = dom.index(rRef);
+            rangeInsertIdx = (oldParentId === parentId && dom.index(cid) < ri) ? ri - 1 : ri;
+          }
+        }
         const hooks = dom.insertBefore(parentId, cid, refId);
+        if (rangeInsertIdx >= 0) rangesAfterInsert(parentId, rangeInsertIdx, movedIds.length);
         if (oldParentId != null) mediaChildrenChanged(oldParentId);
         mediaChildrenChanged(parentId);
         if (hooks === null) return;
@@ -5512,6 +5526,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           const res = dom.cloneRangeChildren(sc._id, so, eo, fragment._id);
           if (res === -1) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
           if (res === 1) return fragment;
+        }
+        if (extract && liveRanges.size <= 1 && !hasActiveSelection && !(domSlowNoDocs & ~hasRanges)
+            && !fullscreenEl && !hasPendingScripts && !nodeDocs.size && !dom.inTemplate(sc._id)) {
+          const res = dom.moveRangeChildren(sc._id, so, eo, fragment._id);
+          if (res === -1) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
+          if (res === 1) {
+            if (focusedElement && !focusedElement.isConnected) clearFocusForFixup();
+            this._eo = so;
+            return fragment;
+          }
         }
         const ids = dom.children(sc._id);
         const end = Math.min(eo, ids.length);
