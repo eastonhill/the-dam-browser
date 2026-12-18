@@ -1193,6 +1193,103 @@ impl Runtime {
             _ => None,
         }
     }
+    /// Encodes UTF-16 `units` as UTF-8 directly into a `Uint8Array` view `v`,
+    /// returning `(read_code_units, written_bytes)` per WHATWG Encoding §8.5
+    /// `TextEncoder.prototype.encodeInto`. Returns `None` if `v` is not a `Uint8Array`.
+    pub fn uint8_array_write_utf8(&mut self, v: &Value, units: &[u16]) -> Option<(usize, usize)> {
+        let o = v.as_object()?;
+        let (kind, buf, off, _) = self.typed_info(o)?;
+        if !matches!(kind, crate::heap::TaKind::U8) {
+            return None;
+        }
+        let Some(cap) = self.typed_view_len(o) else {
+            return Some((0, 0));
+        };
+        if cap == 0 || units.is_empty() {
+            return Some((0, 0));
+        }
+        let mut read = 0usize;
+        let mut written = 0usize;
+        let mut encode_into = |dst: &mut [u8]| {
+            let n = units.len();
+            let mut i = 0usize;
+            while i < n {
+                let c = units[i] as u32;
+                if c < 0x80 {
+                    if written + 1 > cap {
+                        break;
+                    }
+                    dst[written] = c as u8;
+                    written += 1;
+                    read += 1;
+                } else if c < 0x800 {
+                    if written + 2 > cap {
+                        break;
+                    }
+                    dst[written] = (0xC0 | (c >> 6)) as u8;
+                    dst[written + 1] = (0x80 | (c & 0x3F)) as u8;
+                    written += 2;
+                    read += 1;
+                } else if (0xD800..=0xDBFF).contains(&c) {
+                    let c2 = if i + 1 < n { units[i + 1] as u32 } else { 0 };
+                    if (0xDC00..=0xDFFF).contains(&c2) {
+                        if written + 4 > cap {
+                            break;
+                        }
+                        let cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+                        dst[written] = (0xF0 | (cp >> 18)) as u8;
+                        dst[written + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                        dst[written + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                        dst[written + 3] = (0x80 | (cp & 0x3F)) as u8;
+                        written += 4;
+                        read += 2;
+                        i += 1;
+                    } else {
+                        if written + 3 > cap {
+                            break;
+                        }
+                        dst[written] = 0xEF;
+                        dst[written + 1] = 0xBF;
+                        dst[written + 2] = 0xBD;
+                        written += 3;
+                        read += 1;
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&c) {
+                    if written + 3 > cap {
+                        break;
+                    }
+                    dst[written] = 0xEF;
+                    dst[written + 1] = 0xBF;
+                    dst[written + 2] = 0xBD;
+                    written += 3;
+                    read += 1;
+                } else {
+                    if written + 3 > cap {
+                        break;
+                    }
+                    dst[written] = (0xE0 | (c >> 12)) as u8;
+                    dst[written + 1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+                    dst[written + 2] = (0x80 | (c & 0x3F)) as u8;
+                    written += 3;
+                    read += 1;
+                }
+                i += 1;
+            }
+        };
+        if let Kind::ArrayBuffer(b) = &mut self.heap.get_mut(buf).kind {
+            if b.detached {
+                return Some((0, 0));
+            }
+            if !b.is_shared() && off + cap <= b.bytes.len() {
+                encode_into(&mut b.bytes[off..off + cap]);
+            } else {
+                let mut tmp = vec![0u8; cap];
+                encode_into(&mut tmp);
+                b.write(off, &tmp[..written]);
+            }
+        }
+        Some((read, written))
+    }
     /// A new `Uint8Array` over a fresh ArrayBuffer holding `bytes`. Throws
     /// (a RangeError) when the allocation is over the engine's limits.
     pub fn new_uint8_array(&mut self, bytes: Vec<u8>) -> Result<Value, Value> {

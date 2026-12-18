@@ -14476,6 +14476,29 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         };
         rt.new_uint8_array(s.into_bytes())
     });
+    native!("utf8EncodeInto", 2, |rt, _st, args| {
+        let Some(dest) = args.get(1) else {
+            return Ok(Value::Null);
+        };
+        let res = match args.first() {
+            Some(Value::String(js)) => rt.uint8_array_write_utf8(dest, js.as_slice()),
+            Some(Value::Undefined) | None => rt.uint8_array_write_utf8(dest, &[]),
+            Some(v) => {
+                let s = rt.to_string(v);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                rt.uint8_array_write_utf8(dest, &units)
+            }
+        };
+        match res {
+            Some((read, written)) => {
+                let obj = rt.new_object();
+                let _ = rt.set(&obj, "read", Value::Number(read as f64));
+                let _ = rt.set(&obj, "written", Value::Number(written as f64));
+                Ok(obj)
+            }
+            None => Ok(Value::Null),
+        }
+    });
     // resolve(url[, utf8]): against the document's base URL, the query in
     // the document's encoding, or in UTF-8 (the Fetch API's URL parsing).
     native!("resolve", 1, |rt, st, args| {

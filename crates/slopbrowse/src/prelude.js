@@ -30749,6 +30749,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     encode(input) { return utf8Encode(input === undefined ? '' : input); }
     encodeInto(source, destination) {
       if (arguments.length < 2) throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': 2 arguments required.");
+      if (host && typeof host.utf8EncodeInto === 'function') {
+        const res = host.utf8EncodeInto(source === undefined ? '' : String(source), destination);
+        if (res !== null) return res;
+        throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
+      }
       if (!ArrayBuffer.isView(destination) || Object.prototype.toString.call(destination) !== '[object Uint8Array]') {
         throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
       }
@@ -30818,6 +30823,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     get ignoreBOM() { return this._ignoreBOM; }
     decode(input, options) {
       const stream = !!(options && options.stream);
+      if (!stream && !this._pending && this._name === 'utf-8' && input != null) {
+        const res = host.utf8Decode(input, this._fatal, false);
+        if (res === undefined) {
+          this._pending = null;
+          this._bomSeen = false;
+          throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid for encoding utf-8");
+        }
+        if (res !== null) {
+          let str = res[0];
+          if (str && !this._bomSeen && !this._ignoreBOM && str.charCodeAt(0) === 0xFEFF) str = str.slice(1);
+          this._bomSeen = false;
+          return str;
+        }
+      }
       let bytes = input == null ? new Uint8Array(0) : bytesOf(input);
       if (this._pending) { const joined = new Uint8Array(this._pending.length + bytes.length); joined.set(this._pending); joined.set(bytes, this._pending.length); bytes = joined; this._pending = null; }
       const stripBom = str => {
