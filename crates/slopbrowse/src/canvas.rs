@@ -4287,7 +4287,152 @@ impl Canvas2D {
                     | Composite::DestinationAtop
                     | Composite::Copy
             ) {
-                return false;
+                // Unbounded Porter-Duff fast path for integer-aligned solid Paint::Color
+                // with an integer-aligned rect clip: clears exterior clip strips and applies
+                // 8-bit integer ops on the interior without allocating a full-canvas Mask.
+                if matches!(brush.op, Composite::DestinationAtop) {
+                    return false;
+                }
+                let Paint::Color(src) = brush.paint else { return false };
+                let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else {
+                    return false;
+                };
+                let (w, h) = (self.width(), self.height());
+                let cl_x0 = clip_x0.max(0.0).min(w as f32);
+                let cl_y0 = clip_y0.max(0.0).min(h as f32);
+                let cl_x1 = clip_x1.max(0.0).min(w as f32);
+                let cl_y1 = clip_y1.max(0.0).min(h as f32);
+                let cx0 = ax0.max(cl_x0).min(cl_x1);
+                let cy0 = ay0.max(cl_y0).min(cl_y1);
+                let cx1 = ax1.max(cl_x0).min(cl_x1);
+                let cy1 = ay1.max(cl_y0).min(cl_y1);
+                // Require integer-aligned clip and shape bounds so coverage is strictly 0 or 1.
+                if (cl_x0 - cl_x0.round()).abs() > 1e-4
+                    || (cl_y0 - cl_y0.round()).abs() > 1e-4
+                    || (cl_x1 - cl_x1.round()).abs() > 1e-4
+                    || (cl_y1 - cl_y1.round()).abs() > 1e-4
+                    || (cx0 - cx0.round()).abs() > 1e-4
+                    || (cy0 - cy0.round()).abs() > 1e-4
+                    || (cx1 - cx1.round()).abs() > 1e-4
+                    || (cy1 - cy1.round()).abs() > 1e-4
+                {
+                    return false;
+                }
+                let lx0 = cl_x0.round() as usize;
+                let ly0 = cl_y0.round() as usize;
+                let lx1 = cl_x1.round() as usize;
+                let ly1 = cl_y1.round() as usize;
+                if lx1 <= lx0 || ly1 <= ly0 {
+                    return true;
+                }
+                self.ensure_cpu();
+                self.cpu_dirty_for_gpu = true;
+                self.gpu_clear_first = false;
+                let rgba = &mut self.image.rgba;
+                let ix0 = (cx0.round() as usize).clamp(lx0, lx1);
+                let iy0 = (cy0.round() as usize).clamp(ly0, ly1);
+                let ix1 = (cx1.round() as usize).clamp(ix0, lx1);
+                let iy1 = (cy1.round() as usize).clamp(iy0, ly1);
+                // Clear pixels outside the shape within the clip rect.
+                for py in ly0..iy0 {
+                    rgba[(py * w + lx0) * 4..(py * w + lx1) * 4].fill(0);
+                }
+                for py in iy1..ly1 {
+                    rgba[(py * w + lx0) * 4..(py * w + lx1) * 4].fill(0);
+                }
+                if lx0 < ix0 || ix1 < lx1 {
+                    for py in iy0..iy1 {
+                        if lx0 < ix0 {
+                            rgba[(py * w + lx0) * 4..(py * w + ix0) * 4].fill(0);
+                        }
+                        if ix1 < lx1 {
+                            rgba[(py * w + ix1) * 4..(py * w + lx1) * 4].fill(0);
+                        }
+                    }
+                }
+                if ix0 < ix1 && iy0 < iy1 {
+                    let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+                    let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let sa8 = (sa * 255.0 + 0.5) as u8;
+                    let spx = if sa8 == 0 { [0, 0, 0, 0] } else { [sr8, sg8, sb8, sa8] };
+                    match brush.op {
+                        Composite::Clear => {
+                            for py in iy0..iy1 {
+                                rgba[(py * w + ix0) * 4..(py * w + ix1) * 4].fill(0);
+                            }
+                        }
+                        Composite::Copy => {
+                            let px32 = u32::from_ne_bytes(spx);
+                            for py in iy0..iy1 {
+                                let slice = &mut rgba[(py * w + ix0) * 4..(py * w + ix1) * 4];
+                                let (pre, mid, suf) = unsafe { slice.align_to_mut::<u32>() };
+                                if pre.is_empty() && suf.is_empty() {
+                                    mid.fill(px32);
+                                } else {
+                                    for d in slice.chunks_exact_mut(4) {
+                                        d.copy_from_slice(&spx);
+                                    }
+                                }
+                            }
+                        }
+                        Composite::SourceIn => {
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                for px in ix0..ix1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx..idx + 4].copy_from_slice(&spx);
+                                    } else if da != 0 {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::SourceIn);
+                                    }
+                                }
+                            }
+                        }
+                        Composite::SourceOut => {
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                for px in ix0..ix1 {
+                                    let idx = row + px * 4;
+                                    let da = rgba[idx + 3];
+                                    if da == 255 {
+                                        rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                                    } else if da == 0 {
+                                        rgba[idx..idx + 4].copy_from_slice(&spx);
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, Composite::SourceOut);
+                                    }
+                                }
+                            }
+                        }
+                        Composite::DestinationIn => {
+                            if sa < 1.0 - 1e-6 {
+                                let sa_u = sa8 as u32;
+                                for py in iy0..iy1 {
+                                    let row = py * w * 4;
+                                    for px in ix0..ix1 {
+                                        let idx = row + px * 4;
+                                        let da = rgba[idx + 3] as u32;
+                                        if da > 0 {
+                                            let na = ((da * sa_u + 127) / 255) as u8;
+                                            rgba[idx + 3] = na;
+                                            if na == 0 {
+                                                rgba[idx] = 0;
+                                                rgba[idx + 1] = 0;
+                                                rgba[idx + 2] = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                self.mark_dirty();
+                return true;
             }
             let Paint::Color(src) = brush.paint else { return false };
             let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else {
