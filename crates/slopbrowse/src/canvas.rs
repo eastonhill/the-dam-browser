@@ -6631,6 +6631,191 @@ impl Canvas2D {
                             blend_img_row(y, fx0, fx1);
                         }
                     }
+                } else if *repeat == (true, true) && clamp.is_none() {
+                    // Affine repeating pattern fast path (e.g. CanvasPattern.setTransform with
+                    // rotation/scale): 8-bit fixed-point bilinear/nearest sampling over the
+                    // integer interior with power-of-two bitmask wrapping and 8-bit SourceOver.
+                    let ix0 = (cx0.ceil() as usize).clamp(fx0, fx1);
+                    let iy0 = (cy0.ceil() as usize).clamp(fy0, fy1);
+                    let ix1 = (cx1.floor() as usize).clamp(ix0, fx1);
+                    let iy1 = (cy1.floor() as usize).clamp(iy0, fy1);
+                    let src = &image.rgba;
+                    let stride = iw * 4;
+                    let pow2_x = iw.is_power_of_two();
+                    let pow2_y = ih.is_power_of_two();
+                    let mask_x = iw.wrapping_sub(1);
+                    let mask_y = ih.wrapping_sub(1);
+                    let iw_i = iw as isize;
+                    let ih_i = ih as isize;
+                    let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    let full_alpha = alpha_u32 >= 255;
+                    if iy1 > iy0 && ix1 > ix0 && alpha_u32 > 0 {
+                        if !*smooth {
+                            for y in iy0..iy1 {
+                                let py = y as f32 + 0.5;
+                                let dst_row = y * w * 4;
+                                let mut px = (ix0 as f32 + 0.5) * cm[0] + py * cm[2] + cm[4];
+                                let mut ppy = (ix0 as f32 + 0.5) * cm[1] + py * cm[3] + cm[5];
+                                for x in ix0..ix1 {
+                                    let sx_i = px.floor() as isize;
+                                    let sy_i = ppy.floor() as isize;
+                                    let sx = if pow2_x { (sx_i as usize) & mask_x } else { sx_i.rem_euclid(iw_i) as usize };
+                                    let sy = if pow2_y { (sy_i as usize) & mask_y } else { sy_i.rem_euclid(ih_i) as usize };
+                                    let sp = &src[sy * stride + sx * 4..sy * stride + sx * 4 + 4];
+                                    let sa8 = if full_alpha { sp[3] as u32 } else { (sp[3] as u32 * alpha_u32 + 127) / 255 };
+                                    let di = dst_row + x * 4;
+                                    if sa8 >= 255 {
+                                        rgba[di..di + 4].copy_from_slice(sp);
+                                    } else if sa8 > 0 {
+                                        let da8 = rgba[di + 3] as u32;
+                                        if da8 == 0 {
+                                            rgba[di] = sp[0];
+                                            rgba[di + 1] = sp[1];
+                                            rgba[di + 2] = sp[2];
+                                            rgba[di + 3] = sa8 as u8;
+                                        } else if da8 == 255 {
+                                            let inv = 255 - sa8;
+                                            rgba[di] = ((sp[0] as u32 * sa8 + rgba[di] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 1] = ((sp[1] as u32 * sa8 + rgba[di + 1] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 2] = ((sp[2] as u32 * sa8 + rgba[di + 2] as u32 * inv + 127) / 255) as u8;
+                                        } else {
+                                            let inv = 255 - sa8;
+                                            let da_inv = (da8 * inv + 127) / 255;
+                                            let out_a = sa8 + da_inv;
+                                            rgba[di] = ((sp[0] as u32 * sa8 + rgba[di] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 1] = ((sp[1] as u32 * sa8 + rgba[di + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 2] = ((sp[2] as u32 * sa8 + rgba[di + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 3] = out_a.min(255) as u8;
+                                        }
+                                    }
+                                    px += cm[0];
+                                    ppy += cm[1];
+                                }
+                            }
+                        } else {
+                            for y in iy0..iy1 {
+                                let py = y as f32 + 0.5;
+                                let dst_row = y * w * 4;
+                                let mut px = (ix0 as f32 + 0.5) * cm[0] + py * cm[2] + cm[4];
+                                let mut ppy = (ix0 as f32 + 0.5) * cm[1] + py * cm[3] + cm[5];
+                                for x in ix0..ix1 {
+                                    let ux = px - 0.5;
+                                    let uy = ppy - 0.5;
+                                    let fx_fl = ux.floor();
+                                    let fy_fl = uy.floor();
+                                    let fx = ((ux - fx_fl) * 256.0 + 0.5) as u32;
+                                    let fy = ((uy - fy_fl) * 256.0 + 0.5) as u32;
+                                    let ifx = 256 - fx;
+                                    let ify = 256 - fy;
+                                    let x0_i = fx_fl as isize;
+                                    let y0_i = fy_fl as isize;
+                                    let (x0, x1) = if pow2_x {
+                                        ((x0_i as usize) & mask_x, ((x0_i + 1) as usize) & mask_x)
+                                    } else {
+                                        let a = x0_i.rem_euclid(iw_i) as usize;
+                                        (a, if a + 1 == iw { 0 } else { a + 1 })
+                                    };
+                                    let (y0, y1) = if pow2_y {
+                                        ((y0_i as usize) & mask_y, ((y0_i + 1) as usize) & mask_y)
+                                    } else {
+                                        let a = y0_i.rem_euclid(ih_i) as usize;
+                                        (a, if a + 1 == ih { 0 } else { a + 1 })
+                                    };
+                                    let r0 = y0 * stride;
+                                    let r1 = y1 * stride;
+                                    let p00 = r0 + x0 * 4;
+                                    let p10 = r0 + x1 * 4;
+                                    let p01 = r1 + x0 * 4;
+                                    let p11 = r1 + x1 * 4;
+                                    let w00 = (ifx * ify) >> 8;
+                                    let w10 = (fx * ify) >> 8;
+                                    let w01 = (ifx * fy) >> 8;
+                                    let w11 = (fx * fy) >> 8;
+                                    let a00 = src[p00 + 3] as u32;
+                                    let a10 = src[p10 + 3] as u32;
+                                    let a01 = src[p01 + 3] as u32;
+                                    let a11 = src[p11 + 3] as u32;
+                                    let di = dst_row + x * 4;
+                                    if full_alpha && (a00 & a10 & a01 & a11) == 255 {
+                                        rgba[di] = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        rgba[di + 1] = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        rgba[di + 2] = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255) as u8;
+                                        rgba[di + 3] = 255;
+                                    } else {
+                                        let raw_a = ((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 128) >> 8).min(255);
+                                        let sa8 = if full_alpha { raw_a } else { (raw_a * alpha_u32 + 127) / 255 };
+                                        if sa8 > 0 {
+                                            let sr = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255);
+                                            let sg = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255);
+                                            let sb = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255);
+                                            let da8 = rgba[di + 3] as u32;
+                                            if da8 == 0 {
+                                                rgba[di] = sr as u8;
+                                                rgba[di + 1] = sg as u8;
+                                                rgba[di + 2] = sb as u8;
+                                                rgba[di + 3] = sa8 as u8;
+                                            } else if da8 == 255 {
+                                                let inv = 255 - sa8;
+                                                rgba[di] = ((sr * sa8 + rgba[di] as u32 * inv + 127) / 255) as u8;
+                                                rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * inv + 127) / 255) as u8;
+                                                rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * inv + 127) / 255) as u8;
+                                            } else {
+                                                let inv = 255 - sa8;
+                                                let da_inv = (da8 * inv + 127) / 255;
+                                                let out_a = sa8 + da_inv;
+                                                rgba[di] = ((sr * sa8 + rgba[di] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                                rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                                rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                                rgba[di + 3] = out_a.min(255) as u8;
+                                            }
+                                        }
+                                    }
+                                    px += cm[0];
+                                    ppy += cm[1];
+                                }
+                            }
+                        }
+                    }
+                    // Handle fractional edge rows/columns via generic sampler.
+                    let mut blend_pat_edge = |y: usize, x_start: usize, x_end: usize| {
+                        let yf = y as f32;
+                        let cov_y = (cy1.min(yf + 1.0) - cy0.max(yf)).clamp(0.0, 1.0);
+                        if cov_y <= 0.0 {
+                            return;
+                        }
+                        let py = yf + 0.5;
+                        let row = y * w * 4;
+                        let mut px = (x_start as f32 + 0.5) * cm[0] + py * cm[2] + cm[4];
+                        let mut ppy = (x_start as f32 + 0.5) * cm[1] + py * cm[3] + cm[5];
+                        for x in x_start..x_end {
+                            let xf = x as f32;
+                            let cov_x = (cx1.min(xf + 1.0) - cx0.max(xf)).clamp(0.0, 1.0);
+                            let cov = cov_x * cov_y;
+                            if cov > 0.0 {
+                                let color = sample_image(image, pt(px, ppy), *repeat, *smooth, *clamp);
+                                let sa = (color[3] * alpha * cov).clamp(0.0, 1.0);
+                                if sa > 0.0 {
+                                    let src_u8 = [
+                                        (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                        (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                        (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    ];
+                                    let i = row + x * 4;
+                                    source_over_pixel_fast(&mut rgba[i..i + 4], color, src_u8, sa);
+                                }
+                            }
+                            px += cm[0];
+                            ppy += cm[1];
+                        }
+                    };
+                    if iy1 > iy0 && ix1 > ix0 {
+                        if fy0 < iy0 { blend_pat_edge(fy0, fx0, fx1); }
+                        if fy1 > iy1 { blend_pat_edge(iy1, fx0, fx1); }
+                        if fx0 < ix0 { for y in iy0..iy1 { blend_pat_edge(y, fx0, ix0); } }
+                        if fx1 > ix1 { for y in iy0..iy1 { blend_pat_edge(y, ix1, fx1); } }
+                    } else {
+                        for y in fy0..fy1 { blend_pat_edge(y, fx0, fx1); }
+                    }
                 } else {
                     for y in fy0..fy1 {
                         let yf = y as f32;
