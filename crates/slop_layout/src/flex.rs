@@ -654,7 +654,7 @@ impl<'b> Engine<'_, 'b> {
         } else {
             cw
         };
-        let placed = self.column_pass(items, s, cx, cy, measure_cw, ch, None, None, definite);
+        let placed = self.column_pass(items, s, cx, cy, measure_cw, ch, None, None, definite, None);
         let mut flex = self.column_flex_items(&placed, s, measure_cw, ch);
         // The hypothetical cross size: the item's width, shrunk to fit.
         let widths: Vec<f32> = items
@@ -757,7 +757,7 @@ impl<'b> Engine<'_, 'b> {
                 line_items.reverse();
                 forced.reverse();
             }
-            let mut placed = self.column_pass(&line_items, s, cx, cy, cw, ch, Some(&forced), Some((line_x, w)), definite);
+            let mut placed = self.column_pass(&line_items, s, cx, cy, cw, ch, Some(&forced), Some((line_x, w)), definite, None);
             let gaps = row_gap * placed.len().saturating_sub(1) as f32;
             let total = placed.iter().map(|p| p.mt + p.r.height + p.mb).sum::<f32>() + gaps;
             let lead_y = self.justify_column(&mut placed, s, used_h - total);
@@ -1107,7 +1107,7 @@ impl<'b> Engine<'_, 'b> {
     /// `line` is the x and width of the flex line in a multi-line column;
     /// otherwise the line is the container's width.
     #[allow(clippy::too_many_arguments)]
-    fn column_pass(&mut self, items: &[&'b BlockBox], s: &ComputedStyle, cx: f32, cy: f32, cw: f32, ch: Option<f32>, forced: Option<&[Option<f32>]>, line: Option<(f32, f32)>, has_avail_h: bool) -> Vec<Placed<'b>> {
+    fn column_pass(&mut self, items: &[&'b BlockBox], s: &ComputedStyle, cx: f32, cy: f32, cw: f32, ch: Option<f32>, forced: Option<&[Option<f32>]>, line: Option<(f32, f32)>, has_avail_h: bool, skip: Option<&[bool]>) -> Vec<Placed<'b>> {
         let (lx, lw) = line.unwrap_or((cx, cw));
         let row_gap = s.row_gap.resolve(ch.unwrap_or(0.0));
         let mut placed: Vec<Placed<'b>> = Vec::with_capacity(items.len());
@@ -1124,6 +1124,13 @@ impl<'b> Engine<'_, 'b> {
             let (st, is_rep) = item_style(item);
             let mt = if trim_bs && i == 0 { 0.0 } else { margin(&st.margin[0], cw) };
             let mb = if trim_be && i + 1 == items.len() { 0.0 } else { margin(&st.margin[2], cw) };
+            if skip.is_some_and(|sk| sk[i]) {
+                let mark = self.mark();
+                let item_y0 = y;
+                y += mt + mb;
+                placed.push(Placed { item, r: BlockResult::default(), start: mark, end: mark, mt, mb, main_start: item_y0, main_end: y });
+                continue;
+            }
             let (ml, mr) = (margin(&st.margin[3], cw), margin(&st.margin[1], cw));
             let align = cross_align(s, st).logical(s.direction.is_rtl(), st.direction.is_rtl());
             let auto_cross = st.margin[1].is_auto() || st.margin[3].is_auto();
@@ -1379,8 +1386,43 @@ impl<'b> Engine<'_, 'b> {
         let ch = avail_h.filter(|_| definite);
         let row_gap = s.row_gap.resolve(ch.unwrap_or(0.0));
         let gaps = row_gap * items.len().saturating_sub(1) as f32;
+        // In a definite-height column flex container, items with a definite
+        // `flex-basis` and non-content `min-height`/`max-height` (e.g.
+        // `flex: 1; min-height: 0` or `flex: 1; overflow-y: auto` SPA shells)
+        // never consult their content height during flexible sizing — skip
+        // laying them out on pass 1 so large subtrees are only laid out once.
+        let skip_pass1: Option<Vec<bool>> = if ch.is_some() {
+            let mut flags: Vec<bool> = Vec::new();
+            for (i, &item) in items.iter().enumerate() {
+                let (st, is_rep) = item_style(item);
+                let skippable = !is_rep
+                    && item.style.orthogonal == 0
+                    && !matches!(item.kind, Kind::Table { .. })
+                    && st.aspect_ratio.is_none()
+                    && replaced_ratio(item).is_none()
+                    && matches!(&st.flex_basis, Size::Len(_))
+                    && (!st.min_height_auto || st.overflow_sc_y)
+                    && st.min_height_intrinsic == 0
+                    && !matches!(st.max_height_intrinsic, 1..=3);
+                if skippable {
+                    if flags.is_empty() {
+                        flags.resize(items.len(), false);
+                    }
+                    flags[i] = true;
+                }
+            }
+            (!flags.is_empty()).then_some(flags)
+        } else {
+            None
+        };
         let begin = self.mark();
-        let mut placed = self.column_pass(items, s, cx, cy, cw, ch, None, None, avail_h.is_some());
+        if skip_pass1.is_some() {
+            self.measuring += 1;
+        }
+        let mut placed = self.column_pass(items, s, cx, cy, cw, ch, None, None, avail_h.is_some(), skip_pass1.as_deref());
+        if skip_pass1.is_some() {
+            self.measuring -= 1;
+        }
 
         // Fast path: auto-height column with no max-height where every item has
         // auto flex-basis and no height clamping — flexible resolution is a no-op.
@@ -1430,11 +1472,18 @@ impl<'b> Engine<'_, 'b> {
             (p.r.height - f.size).abs() > 0.5
                 || (f.size > 0.0 && definite_post_flex(p) && has_percent_height_descendant(p.item))
         };
-        if placed.iter().zip(&flex).any(|(p, f)| needs_relayout(p, f)) {
-            let forced: Vec<Option<f32>> = placed.iter().zip(&flex).map(|(p, f)| needs_relayout(p, f).then_some(f.size)).collect();
-            if forced.iter().any(Option::is_some) {
+        if skip_pass1.is_some() || placed.iter().zip(&flex).any(|(p, f)| needs_relayout(p, f)) {
+            let forced: Vec<Option<f32>> = placed
+                .iter()
+                .zip(&flex)
+                .enumerate()
+                .map(|(i, (p, f))| {
+                    (skip_pass1.as_deref().is_some_and(|sk| sk[i]) || needs_relayout(p, f)).then_some(f.size)
+                })
+                .collect();
+            if skip_pass1.is_some() || forced.iter().any(Option::is_some) {
                 self.rewind(begin);
-                placed = self.column_pass(items, s, cx, cy, cw, ch, Some(&forced), None, avail_h.is_some());
+                placed = self.column_pass(items, s, cx, cy, cw, ch, Some(&forced), None, avail_h.is_some(), None);
             }
         }
 
@@ -1495,16 +1544,27 @@ impl<'b> Engine<'_, 'b> {
                 }
                 th
             });
-            let outer_ich = std::mem::replace(&mut self.inline_ch, def_ch);
-            let outer_afh = std::mem::replace(&mut self.abs_forced_h, stretched_item_h);
-            let (mut imin, mut imax) = self.intrinsic(item);
-            self.abs_forced_h = outer_afh;
-            self.inline_ch = outer_ich;
+            let basis_known = matches!(&st.flex_basis, Size::Len(_))
+                || (!st.flex_basis_content && st.flex_basis_intrinsic == 0 && st.width.resolve(cw).is_some());
+            let min_known = !matches!(item.kind, Kind::Table { .. })
+                && st.min_width_intrinsic == 0
+                && (!st.min_width_auto || st.overflow_sc_x);
+            let max_known = st.max_width_intrinsic == 0;
+            let (mut imin, mut imax) = if basis_known && min_known && max_known {
+                (0.0, 0.0)
+            } else {
+                let outer_ich = std::mem::replace(&mut self.inline_ch, def_ch);
+                let outer_afh = std::mem::replace(&mut self.abs_forced_h, stretched_item_h);
+                let res = self.intrinsic(item);
+                self.abs_forced_h = outer_afh;
+                self.inline_ch = outer_ich;
+                res
+            };
             // `intrinsic()` resolves percentage padding against 0; when the item
             // has `width: auto` (including `display: grid` / `display: flex` items),
             // add the resolved percentage padding delta so the used flex base size
             // includes percentage padding (CSS Flexbox 1 §9.2 step 3E).
-            if !is_rep && item.style.orthogonal == 0 && st.width.is_auto() {
+            if !(basis_known && min_known && max_known) && !is_rep && item.style.orthogonal == 0 && st.width.is_auto() {
                 let hb0 = st.padding[1].resolve(0.0) + st.padding[3].resolve(0.0) + st.border_width[1] + st.border_width[3];
                 let pct_pad = (hb - hb0).max(0.0);
                 if pct_pad > 0.0 {

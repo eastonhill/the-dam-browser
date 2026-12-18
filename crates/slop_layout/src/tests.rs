@@ -4804,3 +4804,40 @@ fn stretched_flex_overflow_auto_registers_scroller() {
     assert_eq!(r.scrollers.get(&l), Some(&ScrollOffset::new(0.0, 100.0)), "stretched #l must register vertical scroller (300 - 200 = 100)");
     assert_eq!(r.scrollers.get(&right), Some(&ScrollOffset::new(0.0, 100.0)), "stretched #r must register vertical scroller (300 - 200 = 100)");
 }
+
+#[test]
+fn multiline_ascii_fast_path_and_flex_column_skip_pass1() {
+    // Multi-line ASCII paragraph with hyphens breaks identically via the fast path
+    // and the general path (forced by an empty sibling span).
+    let text = "Post #42: Testing smooth 60fps scrolling performance on large DOM feeds with multi-line text content and overflow-y:auto.";
+    let (_, fast) = render(&format!("<style>body{{margin:0}}p{{width:210px;font-size:13px;line-height:1.45}}</style><p>{text}</p>"), 400.0);
+    let (_, general) = render(&format!("<style>body{{margin:0}}p{{width:210px;font-size:13px;line-height:1.45}}</style><p>{text}<span></span></p>"), 400.0);
+    let fast_lines: Vec<(&str, i32, i32)> = fast.items.iter().filter_map(|i| match i {
+        DisplayItem::Text { text, x, baseline, .. } => Some((text.as_str(), x.round() as i32, baseline.round() as i32)),
+        _ => None,
+    }).collect();
+    let gen_lines: Vec<(&str, i32, i32)> = general.items.iter().filter_map(|i| match i {
+        DisplayItem::Text { text, x, baseline, .. } => Some((text.as_str(), x.round() as i32, baseline.round() as i32)),
+        _ => None,
+    }).collect();
+    assert!(fast_lines.len() >= 3, "expected wrapped multi-line paragraph, got {fast_lines:?}");
+    assert_eq!(fast_lines, gen_lines, "multi-line ASCII fast path must match general path");
+
+    // Definite-height column flex with flex:1; min-height:0 skips pass-1 layout
+    // of the big child while preserving exact final geometry and scroller extents.
+    let (doc, r) = render(
+        "<style>html,body{height:400px;margin:0;display:flex;flex-direction:column}header{height:50px}\
+         #shell{flex:1;min-height:0;display:flex}#side{width:100px}#main{flex:1;overflow-y:auto}\
+         .row{height:80px}</style>\
+         <header>H</header><div id=shell><aside id=side>S</aside><main id=main>\
+         <div class=row>1</div><div class=row>2</div><div class=row>3</div><div class=row>4</div><div class=row>5</div><div class=row>6</div>\
+         </main></div>",
+        600.0,
+    );
+    let shell_b = r.boxes.iter().find(|b| b.node == node_of(&doc, "shell")).unwrap().border_box();
+    let main_n = node_of(&doc, "main");
+    let main_b = r.boxes.iter().find(|b| b.node == main_n).unwrap().border_box();
+    assert!((shell_b[3] - 350.0).abs() < 0.5, "shell height should be 350, got {shell_b:?}");
+    assert!((main_b[2] - 500.0).abs() < 0.5 && (main_b[3] - 350.0).abs() < 0.5, "main box should be 500x350, got {main_b:?}");
+    assert_eq!(r.scrollers.get(&main_n), Some(&ScrollOffset::new(0.0, 130.0)), "main scroller max_y should be 480-350=130");
+}

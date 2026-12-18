@@ -715,6 +715,23 @@ fn is_simple_ascii_text(text: &str, style: &ComputedStyle) -> bool {
             .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x21..=0x7e) && b != b'-' && b != b'|')
 }
 
+/// Like [`is_simple_ascii_text`] but also permits ASCII hyphens (`'-'`), which
+/// introduce a zero-width break opportunity when followed by an ASCII letter.
+#[inline]
+fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool {
+    style.white_space == slop_style::WhiteSpace::Normal
+        && style.text_transform == TextTransform::None
+        && style.text_transform_flags == 0
+        && !style.line_break_anywhere
+        && style.word_break == 0
+        && style.hanging_punctuation == 0
+        && !(is_vertical_typographic(style.writing_mode)
+            && (style.text_orientation == slop_style::TextOrientation::Upright || style.text_combine_upright))
+        && text
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x21..=0x7e) && b != b'|')
+}
+
 impl<'b> Engine<'_, 'b> {
     /// White-space processing: split items into words, spaces and boxes.
     /// `cw` is the available width, or `None` when measuring intrinsic sizes.
@@ -849,7 +866,7 @@ impl<'b> Engine<'_, 'b> {
                         }
                         continue;
                     }
-                    if is_simple_ascii_text(text, style) {
+                    if is_simple_ascii_text_with_hyphens(text, style) {
                         update_word_start(text, &mut at_word_start);
                         let spacing = effective_letter_spacing(style);
                         let word_spacing = effective_word_spacing(style);
@@ -870,14 +887,22 @@ impl<'b> Engine<'_, 'b> {
                                 }
                             } else {
                                 let start = i;
+                                let mut hyphen_break = false;
                                 i += 1;
                                 while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                    if bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                        hyphen_break = true;
+                                        break;
+                                    }
                                     i += 1;
                                 }
                                 let word = &text[start..i];
                                 let ls = if spacing != 0.0 && word.len() > 1 { spacing * (word.len() - 1) as f32 } else { 0.0 };
-                                let width = self.measure(font, word, size) + ls;
+                                let width = self.measure_styled(font, word, style) + ls;
                                 out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
+                                if hyphen_break {
+                                    out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
+                                }
                                 after_space = false;
                             }
                         }
@@ -1062,8 +1087,12 @@ impl<'b> Engine<'_, 'b> {
         }
         let spacing = effective_letter_spacing(style);
         let word_spacing = effective_word_spacing(style);
-        let units = count_grapheme_units(text);
-        let ls = if spacing != 0.0 && units > 1 { spacing * (units - 1) as f32 } else { 0.0 };
+        let ls = if spacing != 0.0 {
+            let units = count_grapheme_units(text);
+            if units > 1 { spacing * (units - 1) as f32 } else { 0.0 }
+        } else {
+            0.0
+        };
         let ws_count = if word_spacing != 0.0 {
             text.chars().filter(|&c| c == ' ' || c == '\u{a0}').count() as f32
         } else {
@@ -1131,8 +1160,10 @@ impl<'b> Engine<'_, 'b> {
 
     /// Break inline content into lines and emit it. Returns (height, first baseline, last baseline).
     pub(crate) fn layout_inline(&mut self, items: &'b [Item], block: &ComputedStyle, cx: f32, cy: f32, cw: f32) -> (f32, Option<f32>, Option<f32>) {
-        // Fast path: single plain-ASCII normal-whitespace text item that fits on
-        // one line with no floats, clamp, bidi, indent, justify, or relative shift.
+        // Fast path: single plain-ASCII normal-whitespace text item (single-line
+        // or multi-line) with no floats, clamp, bidi, indent, justify, or
+        // relative shift — breaks lines directly on `&str` slices without
+        // allocating `Vec<Piece>`, cloning `Rc<ComputedStyle>`, or running bidi.
         if items.len() == 1
             && self.clamp.is_none()
             && self.floats.last().is_none_or(Vec::is_empty)
@@ -1142,94 +1173,161 @@ impl<'b> Engine<'_, 'b> {
             && block.hanging_punctuation == 0
             && !matches!(block.text_align, TextAlign::Justify)
             && block.text_align_last == TextAlignLast::Auto
+            && !block.ellipsis
+            && effective_letter_spacing(block) == 0.0
         {
             if let Item::Text { text, style, link, background } = &items[0] {
                 if !text.is_empty()
                     && style.hanging_punctuation == 0
-                    && style.letter_spacing_pct == 0.0
-                    && style.word_spacing_pct == 0.0
+                    && effective_letter_spacing(style) == 0.0
+                    && effective_word_spacing(style) == 0.0
                     && (style.display != slop_style::Display::Inline || !matches!(style.position, slop_style::Position::Relative | slop_style::Position::Sticky))
-                    && is_simple_ascii_text(text, style)
+                    && is_simple_ascii_text_with_hyphens(text, style)
                 {
                     let bytes = text.as_bytes();
                     let len = bytes.len();
-                    if bytes[0] != b' ' && bytes[len - 1] != b' ' {
+                    if bytes[0] > b' ' && bytes[len - 1] > b' ' {
                         let font = self.font(style);
-                        let size = style.font_size;
-                        let space_w = self.advance(font, ' ', size);
-                        let mut total_w = 0.0f32;
-                        let mut simple_spaces = true;
-                        let mut i = 0;
-                        while i < len {
-                            let start = i;
-                            while i < len && bytes[i] > b' ' {
+                        if self.text.is_plain_style(self.fonts, font, style) {
+                            let size = style.font_size;
+                            let space_w = self.advance(font, ' ', size);
+                            let mut stack_lines = [(0usize, 0usize, 0.0f32); 8];
+                            let mut n_stack = 0usize;
+                            let mut heap_lines: Vec<(usize, usize, f32)> = Vec::new();
+                            let mut line_start = 0usize;
+                            let mut line_end = 0usize;
+                            let mut line_w = 0.0f32;
+                            let mut gap_w = 0.0f32;
+                            let mut ok = true;
+                            let mut i = 0usize;
+                            while i < len {
+                                let start = i;
+                                let mut hyphen_break = false;
                                 i += 1;
-                            }
-                            if i > start {
-                                total_w += self.measure(font, &text[start..i], size);
-                            }
-                            if i < len {
-                                if bytes[i] != b' ' || (i + 1 < len && bytes[i + 1] <= b' ') {
-                                    simple_spaces = false;
+                                while i < len && bytes[i] > b' ' {
+                                    if bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                        hyphen_break = true;
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                                let w = self.measure(font, &text[start..i], size);
+                                if w > cw + 0.01 && style.overflow_wrap > 0 {
+                                    ok = false;
                                     break;
                                 }
-                                total_w += space_w;
-                                i += 1;
-                            }
-                        }
-                        if simple_spaces && total_w <= cw + 0.01 {
-                            let block_font = self.font(block);
-                            let strut = self.metrics(block, block_font);
-                            let (a, d) = if font == block_font && style.font_size == block.font_size && style.line_height == block.line_height {
-                                strut
-                            } else {
-                                self.metrics(style, font)
-                            };
-                            let mut ascent = strut.0.max(a + style.baseline_raise);
-                            let mut descent = strut.1.max(d - style.baseline_raise);
-                            if self.trim_start || self.trim_end {
-                                let (over, under) = self.text_box_edges(block, block_font);
-                                if self.trim_start {
-                                    ascent = over;
+                                if line_end > line_start && line_w + gap_w + w > cw + 0.01 {
+                                    if heap_lines.is_empty() && n_stack < stack_lines.len() {
+                                        stack_lines[n_stack] = (line_start, line_end, line_w);
+                                        n_stack += 1;
+                                    } else {
+                                        if heap_lines.is_empty() {
+                                            heap_lines.extend_from_slice(&stack_lines[..n_stack]);
+                                        }
+                                        heap_lines.push((line_start, line_end, line_w));
+                                    }
+                                    line_start = start;
+                                    line_end = i;
+                                    line_w = w;
+                                } else {
+                                    if line_end == line_start {
+                                        line_start = start;
+                                        line_w = w;
+                                    } else {
+                                        line_w += gap_w + w;
+                                    }
+                                    line_end = i;
                                 }
-                                if self.trim_end {
-                                    descent = under;
+                                if hyphen_break {
+                                    gap_w = 0.0;
+                                } else if i < len {
+                                    if bytes[i] != b' ' || (i + 1 < len && bytes[i + 1] <= b' ') {
+                                        ok = false;
+                                        break;
+                                    }
+                                    gap_w = space_w;
+                                    i += 1;
                                 }
                             }
-                            if block.line_height_step > 0.0 {
-                                let cur = (ascent + descent).max(0.0);
-                                if cur > 0.0 {
-                                    let step = block.line_height_step;
-                                    let snapped = ((cur - 1e-4) / step).ceil().max(1.0) * step;
-                                    let extra = (snapped - cur).max(0.0);
-                                    ascent += extra * 0.5;
-                                    descent += extra * 0.5;
+                            if ok && line_end > line_start {
+                                if heap_lines.is_empty() && n_stack < stack_lines.len() {
+                                    stack_lines[n_stack] = (line_start, line_end, line_w);
+                                    n_stack += 1;
+                                } else {
+                                    if heap_lines.is_empty() {
+                                        heap_lines.extend_from_slice(&stack_lines[..n_stack]);
+                                    }
+                                    heap_lines.push((line_start, line_end, line_w));
+                                }
+                                let lines: &[(usize, usize, f32)] = if heap_lines.is_empty() { &stack_lines[..n_stack] } else { &heap_lines };
+                                let multi_ok = lines.len() == 1 || (!self.trim_start && !self.trim_end);
+                                if multi_ok {
+                                    let block_font = self.font(block);
+                                    let strut = self.metrics(block, block_font);
+                                    let (a, d) = if font == block_font && style.font_size == block.font_size && style.line_height == block.line_height {
+                                        strut
+                                    } else {
+                                        self.metrics(style, font)
+                                    };
+                                    let mut ascent = strut.0.max(a + style.baseline_raise);
+                                    let mut descent = strut.1.max(d - style.baseline_raise);
+                                    if self.trim_start || self.trim_end {
+                                        let (over, under) = self.text_box_edges(block, block_font);
+                                        if self.trim_start {
+                                            ascent = over;
+                                        }
+                                        if self.trim_end {
+                                            descent = under;
+                                        }
+                                    }
+                                    if block.line_height_step > 0.0 {
+                                        let cur = (ascent + descent).max(0.0);
+                                        if cur > 0.0 {
+                                            let step = block.line_height_step;
+                                            let snapped = ((cur - 1e-4) / step).ceil().max(1.0) * step;
+                                            let extra = (snapped - cur).max(0.0);
+                                            ascent += extra * 0.5;
+                                            descent += extra * 0.5;
+                                        }
+                                    }
+                                    let line_h = (ascent + descent).max(0.0);
+                                    let align = block.text_align.physical(block.direction);
+                                    let vert_central = matches!(block.writing_mode, crate::orient::VERTICAL_RL | crate::orient::VERTICAL_LR)
+                                        && block.text_orientation != slop_style::TextOrientation::Sideways;
+                                    self.central = (strut.0 - strut.1) / 2.0;
+                                    let mut y = cy;
+                                    let mut first_exported = None;
+                                    let mut last_exported = None;
+                                    let collect_mc = self.multicol_collecting && self.measuring == 0 && line_h > 0.0;
+                                    let mut mc_lines = if collect_mc { Vec::with_capacity(lines.len()) } else { Vec::new() };
+                                    for &(s, e, lw) in lines {
+                                        let baseline = y + ascent;
+                                        let offset = match align {
+                                            TextAlign::Right => (cw - lw).max(0.0),
+                                            TextAlign::Center | TextAlign::WebkitCenter => ((cw - lw) / 2.0).max(0.0),
+                                            _ => 0.0,
+                                        };
+                                        let exported = if vert_central { y + line_h / 2.0 } else { baseline };
+                                        if first_exported.is_none() {
+                                            first_exported = Some(exported);
+                                        }
+                                        last_exported = Some(exported);
+                                        self.emit_text(&text[s..e], style, font, *link, *background, cx + offset, lw, y, baseline, line_h, false);
+                                        if collect_mc {
+                                            mc_lines.push((y, y + line_h));
+                                        }
+                                        y += line_h;
+                                    }
+                                    if !mc_lines.is_empty() {
+                                        self.multicol_lines.push(crate::FragLineGroup {
+                                            lines: mc_lines,
+                                            orphans: block.orphans,
+                                            widows: block.widows,
+                                        });
+                                    }
+                                    return (y - cy, first_exported, last_exported);
                                 }
                             }
-                            let line_h = (ascent + descent).max(0.0);
-                            let baseline = cy + ascent;
-                            let offset = match block.text_align.physical(block.direction) {
-                                TextAlign::Right => (cw - total_w).max(0.0),
-                                TextAlign::Center | TextAlign::WebkitCenter => ((cw - total_w) / 2.0).max(0.0),
-                                _ => 0.0,
-                            };
-                            let exported = if matches!(block.writing_mode, crate::orient::VERTICAL_RL | crate::orient::VERTICAL_LR)
-                                && block.text_orientation != slop_style::TextOrientation::Sideways
-                            {
-                                cy + line_h / 2.0
-                            } else {
-                                baseline
-                            };
-                            self.central = (strut.0 - strut.1) / 2.0;
-                            self.emit_text(text, style, font, *link, *background, cx + offset, total_w, cy, baseline, line_h, false);
-                            if self.multicol_collecting && self.measuring == 0 && line_h > 0.0 {
-                                self.multicol_lines.push(crate::FragLineGroup {
-                                    lines: vec![(cy, cy + line_h)],
-                                    orphans: block.orphans,
-                                    widows: block.widows,
-                                });
-                            }
-                            return (line_h, Some(exported), Some(exported));
                         }
                     }
                 }

@@ -224,6 +224,47 @@ impl Layout {
         !self.gsub.active.is_empty()
     }
 
+    /// Precompute bitmasks over printable ASCII bytes (`0x21..=0x7E`) whose
+    /// glyph appears in the first-glyph coverage of any default active GSUB or
+    /// GPOS lookup (falling back to `u128::MAX` if contextual lookups are active).
+    pub(crate) fn ascii_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128]) -> (u128, u128) {
+        let mut gsub_mask = 0u128;
+        for lookup in self.gsub.active() {
+            if !matches!(lookup.kind, 1..=4) {
+                gsub_mask = u128::MAX;
+                break;
+            }
+            for &t in &lookup.subtables {
+                let Some(cov_off) = rd_u16(d, t + 2) else { continue };
+                let cov = t + cov_off as usize;
+                for b in 0x21u8..=0x7E {
+                    let g = ascii_glyphs[b as usize];
+                    if g != 0 && (gsub_mask & (1u128 << b)) == 0 && coverage(d, cov, g).is_some() {
+                        gsub_mask |= 1u128 << b;
+                    }
+                }
+            }
+        }
+        let mut gpos_mask = 0u128;
+        for lookup in self.gpos.active() {
+            if !matches!(lookup.kind, 1 | 2 | 4 | 5 | 6) {
+                gpos_mask = u128::MAX;
+                break;
+            }
+            for &t in &lookup.subtables {
+                let Some(cov_off) = rd_u16(d, t + 2) else { continue };
+                let cov = t + cov_off as usize;
+                for b in 0x21u8..=0x7E {
+                    let g = ascii_glyphs[b as usize];
+                    if g != 0 && (gpos_mask & (1u128 << b)) == 0 && coverage(d, cov, g).is_some() {
+                        gpos_mask |= 1u128 << b;
+                    }
+                }
+            }
+        }
+        (gsub_mask, gpos_mask)
+    }
+
     fn plan(&self, tag: &[u8; 4]) -> Option<&ScriptPlan> {
         self.scripts.iter().find(|p| &p.tag == tag)
     }
@@ -1110,10 +1151,33 @@ impl Layout {
         let var = Var { store: self.var_store, coords };
         let mut ops = nested_ops(glyphs.len());
         let has_fv = !coords.is_empty() && self.gpos_table.is_some_and(|t| feature_variations_offset(d, t).is_some());
-        let lookups: Vec<&Lookup> = if features.is_empty() && !has_fv {
+        if features.is_empty() && !has_fv {
             match plan {
-                Some(plan) => plan.gpos.iter().filter_map(|&i| self.gpos.all.get(i as usize)).collect(),
-                None => self.gpos.active().collect(),
+                Some(plan) => {
+                    for &idx in &plan.gpos {
+                        let Some(lookup) = self.gpos.all.get(idx as usize) else { continue };
+                        let mut i = 0;
+                        while i < glyphs.len() {
+                            if self.ignores(d, lookup, glyphs[i].glyph) {
+                                i += 1;
+                                continue;
+                            }
+                            i += self.position_at(d, var, lookup, glyphs, positions, i, 0, &mut ops).unwrap_or(1).max(1);
+                        }
+                    }
+                }
+                None => {
+                    for lookup in self.gpos.active() {
+                        let mut i = 0;
+                        while i < glyphs.len() {
+                            if self.ignores(d, lookup, glyphs[i].glyph) {
+                                i += 1;
+                                continue;
+                            }
+                            i += self.position_at(d, var, lookup, glyphs, positions, i, 0, &mut ops).unwrap_or(1).max(1);
+                        }
+                    }
+                }
             }
         } else if let Some(gpos_t) = self.gpos_table {
             let own;
@@ -1125,22 +1189,16 @@ impl Layout {
                 _ => &DEFAULT_SCRIPTS,
             };
             let effective = resolve_features(&DEFAULT_GPOS_FEATURES, features);
-            active_lookups_with_values(d, gpos_t, scripts, &effective, coords)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(i, _)| self.gpos.all.get(i as usize))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for lookup in lookups {
-            let mut i = 0;
-            while i < glyphs.len() {
-                if self.ignores(d, lookup, glyphs[i].glyph) {
-                    i += 1;
-                    continue;
+            for (idx, _) in active_lookups_with_values(d, gpos_t, scripts, &effective, coords).unwrap_or_default() {
+                let Some(lookup) = self.gpos.all.get(idx as usize) else { continue };
+                let mut i = 0;
+                while i < glyphs.len() {
+                    if self.ignores(d, lookup, glyphs[i].glyph) {
+                        i += 1;
+                        continue;
+                    }
+                    i += self.position_at(d, var, lookup, glyphs, positions, i, 0, &mut ops).unwrap_or(1).max(1);
                 }
-                i += self.position_at(d, var, lookup, glyphs, positions, i, 0, &mut ops).unwrap_or(1).max(1);
             }
         }
         let kern_disabled = features.iter().rev().find(|f| &f.tag == b"kern").is_some_and(|f| f.value == 0);
@@ -1650,6 +1708,79 @@ impl Font {
     /// Whether the font has ligatures or other substitutions that [`shape`](Self::shape) applies.
     pub fn has_substitutions(&self) -> bool {
         self.layout.has_substitutions()
+    }
+
+    /// Fast width measurement for a single printable ASCII word (bytes `0x21..=0x7E`,
+    /// no spaces, all glyphs present in the primary face, default variation instance).
+    /// Returns `None` if fallback shaping is required; otherwise returns the exact
+    /// same width as `self.shape(text, px_size).iter().map(|g| g.x_advance).sum()`.
+    pub fn measure_ascii_width(&self, text: &str, px_size: f32) -> Option<f32> {
+        if !self.coords.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return Some(0.0);
+        }
+        if bytes.len() > MAX_GLYPHS {
+            return None;
+        }
+        let mut word_mask = 0u128;
+        for &b in bytes {
+            if !(0x21..=0x7E).contains(&b) {
+                return None;
+            }
+            if self.ascii_glyphs[b as usize] == 0 {
+                return None;
+            }
+            word_mask |= 1u128 << b;
+        }
+        let scale = px_size / self.units_per_em as f32;
+        let need_gsub = (word_mask & self.ascii_gsub_mask) != 0;
+        let need_gpos = (word_mask & self.ascii_gpos_mask) != 0 || self.layout.kern.is_some();
+        if !need_gsub && !need_gpos {
+            let mut w = 0.0f32;
+            for &b in bytes {
+                w += self.ascii_advances[b as usize] as f32 * scale;
+            }
+            return Some(w);
+        }
+        let d = &self.data[..];
+        if !need_gsub && bytes.len() <= 64 {
+            let mut glyphs = [Glyph { glyph: 0, cluster: 0, mask: 0 }; 64];
+            let mut positions = [Position::default(); 64];
+            let n = bytes.len();
+            for (i, &b) in bytes.iter().enumerate() {
+                glyphs[i] = Glyph { glyph: self.ascii_glyphs[b as usize], cluster: i, mask: 0 };
+                positions[i].x_advance = self.ascii_advances[b as usize] as i32;
+            }
+            self.layout.position_with_features(d, &self.coords, &glyphs[..n], &mut positions[..n], None, false, &[]);
+            let mut w = 0.0f32;
+            for p in &positions[..n] {
+                w += p.x_advance as f32 * scale;
+            }
+            return Some(w);
+        }
+        let mut glyphs: Vec<Glyph> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| Glyph { glyph: self.ascii_glyphs[b as usize], cluster: i, mask: 0 })
+            .collect();
+        if need_gsub {
+            self.layout.substitute_with_features_and_coords(d, &self.coords, &mut glyphs, None, &[]);
+        }
+        let mut positions: Vec<Position> = glyphs
+            .iter()
+            .map(|g| Position { x_advance: self.advance_width(g.glyph) as i32, ..Position::default() })
+            .collect();
+        if need_gpos || need_gsub {
+            self.layout.position_with_features(d, &self.coords, &glyphs, &mut positions, None, false, &[]);
+        }
+        let mut w = 0.0f32;
+        for p in &positions {
+            w += p.x_advance as f32 * scale;
+        }
+        Some(w)
     }
 
     /// Whether the font's `GSUB` table provides an OpenType feature with `tag`

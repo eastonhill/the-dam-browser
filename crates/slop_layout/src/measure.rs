@@ -284,7 +284,17 @@ impl TextCache {
             _ => "normal",
         };
         let features = if has_extra { collect_font_features(style) } else { Vec::new() };
-        let variations = if is_var { collect_font_variations(style) } else { Vec::new() };
+        let variations = if is_var {
+            let font_ref = fonts.get(font).font();
+            let mut vars = collect_font_variations(style);
+            vars.retain(|(tag, _)| font_ref.has_axis(tag));
+            if !vars.is_empty() && font_ref.instance(&vars).variation_coords().iter().all(|&c| c == 0.0) {
+                vars.clear();
+            }
+            vars
+        } else {
+            Vec::new()
+        };
         let use_plain = features.is_empty() && variations.is_empty() && emoji_mode == "normal";
         let rtl = style.direction.is_rtl();
         let sig = if use_plain {
@@ -297,6 +307,12 @@ impl TextCache {
         }
         self.styled_specs.push(StyledFontSpec { style_ptr, font, use_plain, emoji_mode, sig, features, variations });
         self.styled_specs.len() - 1
+    }
+
+    #[inline]
+    pub(crate) fn is_plain_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> bool {
+        let idx = self.styled_spec_idx(fonts, font, style);
+        self.styled_specs[idx].use_plain
     }
 
     #[inline]
@@ -340,11 +356,10 @@ impl TextCache {
     /// Vertical metrics with `MVAR` variation deltas applied for variable fonts.
     #[inline]
     pub(crate) fn v_metrics_with_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> VMetrics {
-        if fonts.get(font).font().is_variable() {
-            let variations = collect_font_variations(style);
-            if !variations.is_empty() {
-                return self.var_instance(fonts, font, &variations).v_metrics(style.font_size);
-            }
+        let idx = self.styled_spec_idx(fonts, font, style);
+        if !self.styled_specs[idx].variations.is_empty() {
+            let variations = self.styled_specs[idx].variations.clone();
+            return self.var_instance(fonts, font, &variations).v_metrics(style.font_size);
         }
         self.v_metrics(fonts, font, style.font_size)
     }
@@ -352,11 +367,10 @@ impl TextCache {
     /// Text-box metrics with `MVAR` variation deltas applied for variable fonts.
     #[inline]
     pub(crate) fn text_box_metrics_with_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> TextBoxMetrics {
-        if fonts.get(font).font().is_variable() {
-            let variations = collect_font_variations(style);
-            if !variations.is_empty() {
-                return self.var_instance(fonts, font, &variations).text_box_metrics(style.font_size);
-            }
+        let idx = self.styled_spec_idx(fonts, font, style);
+        if !self.styled_specs[idx].variations.is_empty() {
+            let variations = self.styled_specs[idx].variations.clone();
+            return self.var_instance(fonts, font, &variations).text_box_metrics(style.font_size);
         }
         self.text_box_metrics(fonts, font, style.font_size)
     }

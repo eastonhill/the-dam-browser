@@ -5121,6 +5121,11 @@ pub(crate) struct StaticBeforeChange {
     pub(crate) style: Box<crate::ComputedStyle>,
     pub(crate) specified: FastMap<&'static str, Vec<CV>>,
     pub(crate) registered: TransitionValues,
+    /// Properties overridden by CSS animations on the previous pass (excluded
+    /// from transition before-change values).
+    pub(crate) excluded: Vec<std::borrow::Cow<'static, str>>,
+    /// Explicit overrides written by `ScriptControl::Cancel`.
+    pub(crate) patched: TransitionValues,
 }
 
 /// Most elements have no transitions, but one can be added in the same
@@ -5137,9 +5142,18 @@ impl BeforeChange {
         let find = |values: &TransitionValues| values.iter().find(|(p, _)| p == property).map(|(_, v)| v.clone());
         match self {
             Self::Values(values) => find(values),
-            Self::Static(sb) if property.starts_with("--") => find(&sb.registered),
             Self::Static(sb) => {
-                crate::underlying_component(property, sb.specified.get(property).map(Vec::as_slice), &sb.style)
+                if let Some(v) = find(&sb.patched) {
+                    return Some(v);
+                }
+                if sb.excluded.iter().any(|e| e.as_ref() == property) {
+                    return None;
+                }
+                if property.starts_with("--") {
+                    find(&sb.registered)
+                } else {
+                    crate::underlying_component(property, sb.specified.get(property).map(Vec::as_slice), &sb.style)
+                }
             }
         }
     }
@@ -5406,6 +5420,29 @@ impl Animations {
         self.before_change.entry(key).or_insert(BeforeChange::Values(before));
     }
 
+    pub(crate) fn seed_static_before_change(&mut self, key: u64, sb: Arc<StaticBeforeChange>) {
+        self.before_change.entry(key).or_insert(BeforeChange::Static(sb));
+    }
+
+    pub(crate) fn make_static_before(
+        style: &crate::ComputedStyle,
+        specified: &FastMap<&'static str, &[CV]>,
+        registry: Option<&crate::registered::Registry>,
+        excluded: Vec<std::borrow::Cow<'static, str>>,
+    ) -> Arc<StaticBeforeChange> {
+        let registered = registry.into_iter().flatten().map(|(name, r)| {
+            let value = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
+            (std::borrow::Cow::Owned(name.clone()), value)
+        }).collect();
+        Arc::new(StaticBeforeChange {
+            style: Box::new(style.clone()),
+            specified: specified.iter().map(|(&p, v)| (p, v.to_vec())).collect(),
+            registered,
+            excluded,
+            patched: Vec::new(),
+        })
+    }
+
     pub(crate) fn record_static_style(
         &mut self,
         key: u64,
@@ -5414,15 +5451,7 @@ impl Animations {
         registry: Option<&crate::registered::Registry>,
     ) -> Arc<StaticBeforeChange> {
         self.touched.insert(key);
-        let registered = registry.into_iter().flatten().map(|(name, r)| {
-            let value = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
-            (std::borrow::Cow::Owned(name.clone()), value)
-        }).collect();
-        let sb = Arc::new(StaticBeforeChange {
-            style: Box::new(style.clone()),
-            specified: specified.iter().map(|(&p, v)| (p, v.to_vec())).collect(),
-            registered,
-        });
+        let sb = Self::make_static_before(style, specified, registry, Vec::new());
         self.before_change.insert(key, BeforeChange::Static(Arc::clone(&sb)));
         sb
     }
@@ -5443,6 +5472,30 @@ impl Animations {
     #[inline]
     pub(crate) fn has_active_motion(&self, key: u64) -> bool {
         self.transitions.contains_key(&key) || self.running.contains_key(&key)
+    }
+
+    /// Whether `key` has a tracked CSS keyframe animation entry (running, paused, or finished).
+    #[inline]
+    pub(crate) fn has_running_animation_entry(&self, key: u64) -> bool {
+        self.running.contains_key(&key)
+    }
+
+    /// Whether `key`'s stored before-change style is static and equal to `sb`
+    /// (fast pointer-equality check first, then structural equality).
+    pub(crate) fn static_before_matches(&self, key: u64, sb: &Arc<StaticBeforeChange>) -> bool {
+        match self.before_change.get(&key) {
+            Some(BeforeChange::Static(old)) => {
+                Arc::ptr_eq(old, sb)
+                    || (old.excluded.is_empty()
+                        && sb.excluded.is_empty()
+                        && old.patched.is_empty()
+                        && sb.patched.is_empty()
+                        && old.registered == sb.registered
+                        && *old.style == *sb.style
+                        && old.specified == sb.specified)
+            }
+            _ => false,
+        }
     }
 
     pub fn record_before_change(&mut self, key: u64, before: Vec<(std::borrow::Cow<'static, str>, Vec<CV>)>) {
@@ -5674,6 +5727,189 @@ impl Animations {
         values
     }
 
+    /// Lazy variant of [`Self::transitions`] used by `cascaded_style_ex`: only
+    /// serializes/parses the properties actually covered by `specs` (and none at
+    /// all on first-render or unchanged elements), and records `BeforeChange::Static`
+    /// so stationary elements with `transition:` declarations do not pay for all
+    /// ~190 transitionable longhands on every restyle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transitions_lazy(
+        &mut self,
+        key: u64,
+        specs: &[TransitionSpec],
+        style: &crate::ComputedStyle,
+        specified: &FastMap<&'static str, &[CV]>,
+        anim_overrides: &[(std::borrow::Cow<'static, str>, Vec<CV>)],
+        registry: Option<&crate::registered::Registry>,
+    ) -> Vec<(std::borrow::Cow<'static, str>, Vec<CV>)> {
+        self.touched.insert(key);
+        self.touched_trans.insert(key);
+        let now = self.now;
+        let before = self.before_change.remove(&key);
+        let mut old = self.transitions.remove(&key).unwrap_or_default();
+        for done in old.iter().filter(|t| now >= t.end()) {
+            if !done.started {
+                self.events.push(TimelineEvent {
+                    key,
+                    kind: "transitionstart",
+                    name: done.property.to_string(),
+                    elapsed: done.start_elapsed(),
+                });
+            }
+            self.events.push(TimelineEvent {
+                key,
+                kind: "transitionend",
+                name: done.property.to_string(),
+                elapsed: done.duration / 1000.0,
+            });
+        }
+        old.retain(|t| now < t.end());
+
+        // Fast path: unchanged stationary element with no running transitions or
+        // animation overrides — before-change and after-change styles are equal,
+        // so no transition can start and we can reuse the existing Arc directly.
+        if old.is_empty()
+            && anim_overrides.is_empty()
+            && let Some(BeforeChange::Static(ref sb)) = before
+            && sb.excluded.is_empty()
+            && sb.patched.is_empty()
+            && sb.registered.len() == registry.map_or(0, |r| r.len())
+            && *sb.style == *style
+            && sb.specified.len() == specified.len()
+            && specified.iter().all(|(k, v)| sb.specified.get(k).is_some_and(|ov| ov.as_slice() == *v))
+        {
+            self.before_change.insert(key, before.unwrap());
+            return Vec::new();
+        }
+
+        let mut next: Vec<Transition> = Vec::new();
+        if (before.is_some() || !old.is_empty()) && !specs.is_empty() {
+            let allow_keywords = !anim_overrides.iter().any(|o| o.0.as_ref() == "interpolate-size")
+                && crate::underlying_component("interpolate-size", specified.get("interpolate-size").copied(), style)
+                    .and_then(|v| values::keyword(&v))
+                    .is_some_and(|k| k == "allow-keywords");
+            let mut consider = |property: std::borrow::Cow<'static, str>, value: Vec<CV>, spec: &TransitionSpec| {
+                let current = old.iter().position(|t| t.property == property);
+                if let Some(i) = current {
+                    if old[i].to == value {
+                        next.push(old.remove(i));
+                        return;
+                    }
+                }
+                if spec.duration.max(0.0) + spec.delay <= 0.0 {
+                    return;
+                }
+                let running = current.map(|i| old.remove(i));
+                if let Some(t) = &running {
+                    self.events.push(TimelineEvent {
+                        key,
+                        kind: "transitioncancel",
+                        name: t.property.to_string(),
+                        elapsed: t.elapsed_at(now),
+                    });
+                }
+                let from = match &running {
+                    Some(t) => t.value_at(now),
+                    None => match before.as_ref().and_then(|b| b.value(property.as_ref())) {
+                        Some(v) => v,
+                        None => return,
+                    },
+                };
+                let is_custom = property.starts_with("--");
+                let reg = if is_custom { registry.and_then(|r| r.get(property.as_ref())).cloned() } else { None };
+                let can_interp = if is_custom {
+                    reg.as_ref().and_then(|r| crate::registered::interpolate_cv(r, &from, &value, 0.5)).is_some()
+                } else if is_discrete_only_property(property.as_ref()) {
+                    false
+                } else {
+                    interpolate_with_keywords(property.as_ref(), &from, &value, 0.5, allow_keywords).is_some()
+                };
+                if from == value || (!spec.allow_discrete && !can_interp) {
+                    return;
+                }
+                let (mut duration, mut delay, mut shortening, mut reversing_from) = (spec.duration, spec.delay, 1.0, from.clone());
+                if let Some(t) = running.as_ref().filter(|t| t.reversing_from == value) {
+                    shortening = (t.output_progress(now) * t.shortening + (1.0 - t.shortening)).abs().clamp(0.0, 1.0);
+                    duration *= shortening;
+                    if delay < 0.0 {
+                        delay *= shortening;
+                    }
+                    reversing_from = t.to.clone();
+                }
+                if duration.max(0.0) + delay <= 0.0 {
+                    return;
+                }
+                let elapsed0 = (-delay).max(0.0).min(duration) / 1000.0;
+                self.events.push(TimelineEvent { key, kind: "transitionrun", name: property.to_string(), elapsed: elapsed0 });
+                let started = delay <= 0.0;
+                if started {
+                    self.events.push(TimelineEvent { key, kind: "transitionstart", name: property.to_string(), elapsed: elapsed0 });
+                }
+                self.last_id += 1;
+                next.push(Transition {
+                    id: self.last_id,
+                    property,
+                    reg,
+                    paused_at: None,
+                    from,
+                    to: value,
+                    start: now,
+                    delay,
+                    duration,
+                    easing: spec.easing.clone(),
+                    reversing_from,
+                    shortening,
+                    started,
+                    allow_keywords,
+                });
+            };
+
+            for &p in TRANSITIONABLE.iter().chain(DISCRETE_TRANSITIONABLE.iter()) {
+                let Some(spec) = specs.iter().rev().find(|s| covers(&s.property, p)) else { continue };
+                if anim_overrides.iter().any(|o| o.0.as_ref() == p) {
+                    continue;
+                }
+                let Some(value) = crate::underlying_component(p, specified.get(p).copied(), style) else { continue };
+                consider(std::borrow::Cow::Borrowed(p), value, spec);
+            }
+            if let Some(reg) = registry {
+                for (name, r) in reg.iter() {
+                    let Some(spec) = specs.iter().rev().find(|s| covers(&s.property, name.as_str())) else { continue };
+                    if anim_overrides.iter().any(|o| o.0.as_ref() == name.as_str()) {
+                        continue;
+                    }
+                    let value = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
+                    consider(std::borrow::Cow::Owned(name.clone()), value, spec);
+                }
+            }
+        }
+        for t in old {
+            if now < t.end() {
+                let elapsed = t.elapsed_at(now);
+                self.events.push(TimelineEvent { key, kind: "transitioncancel", name: t.property.to_string(), elapsed });
+            }
+        }
+        for t in &mut next {
+            if !t.started && now >= t.start + t.delay {
+                t.started = true;
+                let elapsed0 = t.start_elapsed();
+                self.events.push(TimelineEvent { key, kind: "transitionstart", name: t.property.to_string(), elapsed: elapsed0 });
+            }
+        }
+        let values = next.iter().map(|t| (t.property.clone(), t.value_at(now))).collect();
+        if next.iter().any(|t| now < t.end()) {
+            self.active = true;
+            self.moving.push(key);
+        }
+        if !next.is_empty() {
+            self.transitions.insert(key, next);
+        }
+        let excluded: Vec<std::borrow::Cow<'static, str>> = anim_overrides.iter().map(|(p, _)| p.clone()).collect();
+        let sb = Self::make_static_before(style, specified, registry, excluded);
+        self.before_change.insert(key, BeforeChange::Static(sb));
+        values
+    }
+
     /// The CSS animations and transitions of the element `node` (all
     /// elements if `None`), for scripts: transitions first, then
     /// animations in `animation-name` order (CSS Animations 2 section
@@ -5840,10 +6076,22 @@ impl Animations {
                     self.events.push(TimelineEvent { key, kind: "transitioncancel", name: t.property.to_string(), elapsed });
                     // It does not start again: the property's value is now its
                     // before-change value.
-                    if let Some(BeforeChange::Values(before)) = self.before_change.get_mut(&key)
-                        && let Some(slot) = before.iter_mut().find(|(p, _)| *p == t.property)
-                    {
-                        slot.1 = t.to.clone();
+                    match self.before_change.get_mut(&key) {
+                        Some(BeforeChange::Values(before)) => {
+                            if let Some(slot) = before.iter_mut().find(|(p, _)| *p == t.property) {
+                                slot.1 = t.to.clone();
+                            }
+                        }
+                        Some(BeforeChange::Static(sb)) => {
+                            let sb = Arc::make_mut(sb);
+                            sb.excluded.retain(|e| e != &t.property);
+                            if let Some(slot) = sb.patched.iter_mut().find(|(p, _)| *p == t.property) {
+                                slot.1 = t.to.clone();
+                            } else {
+                                sb.patched.push((t.property.clone(), t.to.clone()));
+                            }
+                        }
+                        None => {}
                     }
                 }
             }

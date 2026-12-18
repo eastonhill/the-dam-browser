@@ -716,6 +716,9 @@ impl TextRenderer {
 
     /// The width `text` is drawn with.
     pub fn measure(&mut self, text: &str, size: f32) -> f32 {
+        if let Some(w) = self.face.font.measure_ascii_width(text, size) {
+            return w;
+        }
         self.shape(text, size, false).width
     }
 

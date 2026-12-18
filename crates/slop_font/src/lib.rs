@@ -151,6 +151,13 @@ pub struct Font {
     /// Lock-free per-glyph advance cache (f32 bits, NaN = uncomputed) when
     /// `coords` is non-empty, avoiding repeated `HVAR`/`gvar` decoding.
     var_advances: std::sync::Arc<Vec<std::sync::atomic::AtomicU32>>,
+    /// Precomputed ASCII glyph IDs and default-instance advances (in font units).
+    ascii_glyphs: [u16; 128],
+    ascii_advances: [u16; 128],
+    /// Bitmasks over ASCII bytes `0x21..=0x7E` whose glyph can trigger default
+    /// active GSUB / GPOS lookups (conservatively `u128::MAX` if contextual lookups exist).
+    ascii_gsub_mask: u128,
+    ascii_gpos_mask: u128,
     color: color::ColorTables,
 }
 
@@ -269,7 +276,7 @@ impl Font {
         let mvar = table("MVAR");
         let color = color::ColorTables::new(table);
 
-        Ok(Font {
+        let mut font = Font {
             data: std::sync::Arc::new(data),
             outlines: std::sync::Arc::new(outlines),
             hmtx,
@@ -295,8 +302,21 @@ impl Font {
             cap_height,
             coords: Vec::new(),
             var_advances: std::sync::Arc::new(Vec::new()),
+            ascii_glyphs: [0; 128],
+            ascii_advances: [0; 128],
+            ascii_gsub_mask: u128::MAX,
+            ascii_gpos_mask: u128::MAX,
             color,
-        })
+        };
+        for b in 0u8..128 {
+            let g = font.glyph_index_uncached(b as char);
+            font.ascii_glyphs[b as usize] = g;
+            font.ascii_advances[b as usize] = font.advance_width(g);
+        }
+        let (gsub_mask, gpos_mask) = font.layout.ascii_masks(&font.data, &font.ascii_glyphs);
+        font.ascii_gsub_mask = gsub_mask;
+        font.ascii_gpos_mask = gpos_mask;
+        Ok(font)
     }
 
     fn table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
@@ -668,6 +688,14 @@ impl Font {
 
     /// The glyph for a character, or 0 (`.notdef`) if the font lacks it.
     pub fn glyph_index(&self, c: char) -> u16 {
+        let cp = c as u32;
+        if cp < 128 {
+            return self.ascii_glyphs[cp as usize];
+        }
+        self.glyph_index_uncached(c)
+    }
+
+    fn glyph_index_uncached(&self, c: char) -> u16 {
         let cp = c as u32;
         let glyph = self.cmap_lookup(cp);
         let glyph = if glyph == 0 && self.symbol_cmap && cp < 0x100 { self.cmap_lookup(0xF000 + cp) } else { glyph };
@@ -1320,6 +1348,28 @@ mod tests {
         assert!(!font.outline(a).is_empty());
         let bmp = font.rasterize(a, 32.0, 0.0);
         assert!(bmp.coverage.iter().any(|&c| c == 255));
+    }
+
+    #[test]
+    fn measure_ascii_width_matches_shape_on_system_font() {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ];
+        let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else { return };
+        let font = Font::from_bytes(data).unwrap();
+        for &word in &["#1234", "@567m", "User", "AVToWa", "office", "multi-line", "tag-9", "overflow-y:auto"] {
+            for &px in &[12.0f32, 13.0, 16.0] {
+                let shaped_w: f32 = font.shape(word, px).iter().map(|g| g.x_advance).sum();
+                let fast_w = font.measure_ascii_width(word, px).expect("printable ASCII word should take fast path");
+                assert_eq!(fast_w.to_bits(), shaped_w.to_bits(), "word={word:?} px={px}: fast={fast_w} shaped={shaped_w}");
+            }
+        }
+        // Space or non-ASCII returns None so caller falls back to full shaping.
+        assert!(font.measure_ascii_width("a b", 13.0).is_none());
+        assert!(font.measure_ascii_width("åäö", 13.0).is_none());
     }
 }
 

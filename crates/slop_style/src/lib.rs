@@ -6520,7 +6520,7 @@ fn cascaded_style_ex(
     el_attr: Option<(&Document, NodeId)>,
     starting_cascade: Option<(&mut Cascade, &ComputedStyle)>,
     capture_after_change: bool,
-    out_before: Option<&mut Vec<(std::borrow::Cow<'static, str>, Vec<CV>)>>,
+    out_static_before: Option<&mut Option<Arc<animation::StaticBeforeChange>>>,
     anim_scope_override: Option<Option<NodeId>>,
 ) -> (ComputedStyle, Option<Vec<CV>>, Vec<CounterOp>, Option<ComputedStyle>) {
     cascade.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
@@ -7322,18 +7322,8 @@ fn cascaded_style_ex(
             let accent = style.accent;
             registered::apply(&mut style, parent_style, &reg_set, &ctx, current, dark, accent, reg);
         }
-        if let Some(buf) = out_before {
-            for &p in animation::TRANSITIONABLE.iter().chain(animation::DISCRETE_TRANSITIONABLE.iter()) {
-                if let Some(v) = underlying_value(p, &specified, &style) {
-                    buf.push((std::borrow::Cow::Borrowed(p), v));
-                }
-            }
-            if let Some(reg) = registry.as_ref() {
-                for (name, r) in reg.iter() {
-                    let val = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
-                    buf.push((std::borrow::Cow::Owned(name.clone()), val));
-                }
-            }
+        if let Some(slot) = out_static_before {
+            *slot = Some(animation::Animations::make_static_before(&style, &specified, registry.as_deref(), Vec::new()));
         }
         if let Some(timeline) = timeline.as_deref_mut()
             && !hidden
@@ -7357,20 +7347,9 @@ fn cascaded_style_ex(
             let accent = style.accent;
             registered::apply(&mut style, parent_style, &reg_set, &ctx, current, dark, accent, reg);
         }
-        if let Some(buf) = out_before {
-            for &p in animation::TRANSITIONABLE.iter().chain(animation::DISCRETE_TRANSITIONABLE.iter()) {
-                if let Some(v) = underlying_value(p, &specified, &style) {
-                    buf.push((std::borrow::Cow::Borrowed(p), v));
-                }
-            }
-            if let Some(reg) = registry.as_ref() {
-                for (name, r) in reg.iter() {
-                    let val = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
-                    buf.push((std::borrow::Cow::Owned(name.clone()), val));
-                }
-            }
+        if let Some(slot) = out_static_before {
+            *slot = Some(animation::Animations::make_static_before(&style, &specified, registry.as_deref(), Vec::new()));
         }
-        let saved_after_change = capture_after_change.then(|| style.clone());
         style.animated = true;
         let rendered = !hidden && style.display != Display::None;
         let times: Vec<f64> = match timeline.as_deref_mut() {
@@ -7557,7 +7536,7 @@ fn cascaded_style_ex(
             // as the before-change style.
             if !timeline.has_before_change(key) && !transition_specs.is_empty() {
                 if let Some((start_cascade, start_parent)) = starting_cascade {
-                    let mut start_before = Vec::new();
+                    let mut start_before = None;
                     let start_expansions = std::cell::RefCell::new(Expansions::default());
                     let (start_style, _, _, _) = cascaded_style_ex(
                         start_cascade,
@@ -7581,22 +7560,10 @@ fn cascaded_style_ex(
                     // (and `display` is not transitioning via `allow-discrete`), there is no
                     // before-change style to transition from.
                     let allows_display = transition_specs.iter().any(|s| s.allow_discrete && animation::covers(&s.property, "display"));
-                    if start_style.display != Display::None || allows_display {
-                        timeline.seed_before_change(key, start_before);
-                    }
-                }
-            }
-            let mut after: Vec<(std::borrow::Cow<'static, str>, Vec<CV>)> = animation::TRANSITIONABLE
-                .iter()
-                .chain(animation::DISCRETE_TRANSITIONABLE.iter())
-                .filter(|p| !overrides.iter().any(|o| o.0.as_ref() == **p))
-                .filter_map(|&p| underlying_value(p, &specified, &style).map(|v| (std::borrow::Cow::Borrowed(p), v)))
-                .collect();
-            if let Some(reg) = registry.as_ref() {
-                for (name, r) in reg.iter() {
-                    if !overrides.iter().any(|o| o.0.as_ref() == name.as_str()) {
-                        let val = style.custom.get(name).cloned().or_else(|| r.initial.clone()).unwrap_or_default();
-                        after.push((std::borrow::Cow::Owned(name.clone()), val));
+                    if (start_style.display != Display::None || allows_display)
+                        && let Some(sb) = start_before
+                    {
+                        timeline.seed_static_before_change(key, sb);
                     }
                 }
             }
@@ -7619,18 +7586,30 @@ fn cascaded_style_ex(
                     }
                 })
                 .collect();
-            overrides.extend(timeline.transitions(key, &resolved_specs, after, registry.as_deref()));
+            overrides.extend(timeline.transitions_lazy(
+                key,
+                &resolved_specs,
+                &style,
+                &specified,
+                &overrides,
+                registry.as_deref(),
+            ));
             active_trans_props = timeline.active_transition_properties(key);
         }
-        let base_matrix = style.transform;
-        let base_translate = style.translate.clone();
-        let base_own_opacity = specified
-            .get("opacity")
-            .and_then(|raw| parse_compositor_opacity(raw, style.font_size, root_font_size, env))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let underlying_transform = underlying_value("transform", &specified, &style);
-        let underlying_opacity = underlying_value("opacity", &specified, &style);
+        let need_compositor_base = timeline.is_some() && rendered && (!active_anims.is_empty() || !active_trans_props.is_empty());
+        let compositor_base = need_compositor_base.then(|| {
+            let base_matrix = style.transform;
+            let base_translate = style.translate.clone();
+            let base_own_opacity = specified
+                .get("opacity")
+                .and_then(|raw| parse_compositor_opacity(raw, style.font_size, root_font_size, env))
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let underlying_transform = underlying_value("transform", &specified, &style);
+            let underlying_opacity = underlying_value("opacity", &specified, &style);
+            (base_matrix, base_translate, base_own_opacity, underlying_transform, underlying_opacity)
+        });
+        let saved_after_change = (capture_after_change && !overrides.is_empty()).then(|| style.clone());
         if !overrides.is_empty() {
             let mut std_overrides: Vec<(&'static str, &[CV])> = Vec::new();
             let mut custom_overrides: Vec<(&str, &Vec<CV>)> = Vec::new();
@@ -7705,6 +7684,8 @@ fn cascaded_style_ex(
                     }
                 }
                 if all_starts_found {
+                    let (base_matrix, base_translate, base_own_opacity, underlying_transform, underlying_opacity) =
+                        compositor_base.unwrap();
                     let node = (key >> 2) as usize;
                     timeline.record_compositor_track(
                         node,
@@ -13040,7 +13021,16 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                         && e.seen == seen_bits
                         && e.inline_style.as_deref() == inline_str
                         && e.matched.as_slice() == matched.as_slice()
-                        && (!has_tl || (!e.style.animated && (parent_hidden || e.style.display == Display::None || e.static_before.is_some())))
+                        && (!has_tl
+                            || if !e.style.animated {
+                                parent_hidden || e.style.display == Display::None || e.static_before.is_some()
+                            } else if let Some(sb) = &e.static_before {
+                                let tl = timeline.as_deref().unwrap();
+                                !tl.has_running_animation_entry(anim_key)
+                                    && (!tl.has_before_change(anim_key) || tl.static_before_matches(anim_key, sb))
+                            } else {
+                                false
+                            })
                 }) {
                     hidden[el] = parent_hidden || (entry.style.display == Display::None && entry.style.table_column == 0);
                     if let Some(tl) = timeline.as_deref_mut()
@@ -13477,7 +13467,13 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             }
             map.details_content.insert(el, Rc::new(dc_style));
         }
-        let static_before = if !style.animated {
+        let can_share_stationary_animated = style.animated
+            && timeline.as_deref().is_some_and(|tl| {
+                !tl.has_active_motion(anim_key)
+                    && !tl.has_running_animation_entry(anim_key)
+                    && tl.static_before_change(anim_key).is_some()
+            });
+        let static_before = if !style.animated || can_share_stationary_animated {
             timeline.as_deref().and_then(|tl| tl.static_before_change(anim_key))
         } else {
             None
@@ -13496,7 +13492,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                 }
             }
         }
-        if shareable && (timeline.is_none() || !style.animated) {
+        if shareable && (timeline.is_none() || !style.animated || can_share_stationary_animated) {
             // Keep the parent alive while its address is a key.
             shared_parents.push(parent.clone());
             shared_styles.entry(sh).or_default().push(SharedStyleEntry {
@@ -20320,6 +20316,49 @@ mod tests {
         assert!(near(st_mid.nodes[b].as_ref().unwrap().opacity, 0.6));
         assert!(near(st_mid.nodes[a].as_ref().unwrap().opacity, 0.2));
         assert!(Rc::ptr_eq(st_mid.nodes[a].as_ref().unwrap(), st_mid.nodes[c].as_ref().unwrap()));
+    }
+
+    #[test]
+    fn lazy_transitions_starting_style_and_cancel() {
+        let mut t = Timed::new(
+            "<style>
+               .card { opacity: 1; border-color: rgb(10, 20, 30); transition: opacity 200ms linear, border-color 200ms linear; }
+               .card.hot { border-color: rgb(210, 20, 30); }
+               .badge { opacity: 1; transition: opacity 200ms linear; }
+               @starting-style { .badge { opacity: 0; } }
+             </style><div id=c class=card><span id=b class=badge>hi</span></div>",
+        );
+        let card = t.node("c");
+        let badge = t.node("b");
+
+        let st0 = t.at(0.0);
+        // @starting-style seeded opacity: 0 -> 1 transition on badge at t=0.
+        assert!(near(st0.nodes[badge].as_ref().unwrap().opacity, 0.0));
+        assert!(t.timeline.is_active());
+        assert!(!t.timeline.has_transitions(animation::Animations::key(card, 0)));
+
+        // Mid-transition at t=100ms: badge opacity is ~0.5, card stays stationary.
+        let st1 = t.at(100.0);
+        assert!(near(st1.nodes[badge].as_ref().unwrap().opacity, 0.5));
+        assert!(!t.timeline.has_transitions(animation::Animations::key(card, 0)));
+
+        // Toggle .hot on card: border-color transitions from rgb(10,20,30) -> rgb(210,20,30).
+        t.doc.set_attribute(card, "class", "card hot");
+        t.at(250.0);
+        assert!(t.timeline.has_transitions(animation::Animations::key(card, 0)));
+
+        let st3 = t.at(350.0);
+        let bc = st3.nodes[card].as_ref().unwrap().border_color[0].unwrap();
+        assert!((bc.r as i32 - 110).abs() <= 2, "mid-transition border-top-color should be ~110, got {bc:?}");
+
+        // ScriptControl::Cancel on BeforeChange::Static prevents re-starting the cancelled transition.
+        let card_anims = t.timeline.script_view(Some(card));
+        assert!(!card_anims.is_empty());
+        for a in card_anims {
+            assert!(t.timeline.script_control(a.id, animation::ScriptControl::Cancel));
+        }
+        t.at(360.0);
+        assert!(!t.timeline.has_transitions(animation::Animations::key(card, 0)));
     }
 
     #[test]
