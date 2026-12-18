@@ -40,6 +40,7 @@ mod gpu_view;
 mod gradient;
 mod hibernation;
 mod hints;
+mod https_only;
 #[cfg(windows)]
 mod icu_tz;
 mod icons;
@@ -754,6 +755,7 @@ fn download_bar_contents(d: &downloads::Download) -> (String, bool, Vec<view::Ba
 const BOOKMARKS: &str = pages::BOOKMARKS;
 const PASSWORDS: &str = pages::PASSWORDS;
 const SETTINGS: &str = pages::SETTINGS;
+const HTTPS_ONLY: &str = pages::HTTPS_ONLY;
 
 /// The downloads list (Ctrl+J), newest first.
 #[allow(dead_code)]
@@ -1214,6 +1216,7 @@ fn cli_builtin_page(
         DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), theme)),
         PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), "", None, None, theme)),
         SETTINGS => Some(pages::settings_page(settings, None, theme)),
+        HTTPS_ONLY => Some(pages::https_only_status_page(settings.https_only, theme)),
         _ => None,
     }
 }
@@ -5139,6 +5142,8 @@ struct Tab {
     pending_opener_id: Option<u64>,
     /// Recent automatic download timestamps for per-tab drive-by rate limiting.
     download_timestamps: Vec<Instant>,
+    /// Per-tab HTTPS-Only mode state (pending upgrade, active interstitial, one-time bypass).
+    https_only: https_only::TabState,
 }
 
 /// A closed tab, for Ctrl+Shift+T and the command palette.
@@ -5458,6 +5463,8 @@ struct App {
     remote_a11y: Option<a11y::A11yDocumentSnapshot>,
     /// Browser-verified exact origin of the committed document (swapped with `Tab`).
     committed_origin: Option<String>,
+    /// Per-tab HTTPS-Only mode state (swapped with `Tab`).
+    https_only: https_only::TabState,
     /// Pre-allocated cross-tab window ID (swapped with `Tab`).
     pending_window_id: Option<u64>,
     /// Opener cross-tab window ID to install as `window.opener` (swapped with `Tab`).
@@ -5858,6 +5865,7 @@ impl App {
             remote_find: (0, 0),
             remote_a11y: None,
             committed_origin: None,
+            https_only: https_only::TabState::default(),
             pending_window_id: None,
             pending_opener_id: None,
             cross_tab: multiprocess::CrossTabBroker::new(),
@@ -6246,7 +6254,7 @@ impl App {
         macro_rules! swap {
             ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut t.$f);)* };
         }
-        swap!(fonts, page, loading, current, history, forward, scroll_memory, page_back, page_forward, pending_scroll, zoom, pending_fragment, find, navigation, page_events, live, scaled, layout, layout_dirty, scroll_y, address, editing, edit, hovered, focus, console, load_info, session, pinned, audible, muted, favicon, prev_scroll_y, zapped_nodes, reader_origin, bfcache, container, remote, remote_nav, remote_title, remote_hover_url, remote_doc_height, remote_bg, remote_find, remote_a11y, committed_origin, pending_window_id, pending_opener_id, download_timestamps);
+        swap!(fonts, page, loading, current, history, forward, scroll_memory, page_back, page_forward, pending_scroll, zoom, pending_fragment, find, navigation, page_events, live, scaled, layout, layout_dirty, scroll_y, address, editing, edit, hovered, focus, console, load_info, session, pinned, audible, muted, favicon, prev_scroll_y, zapped_nodes, reader_origin, bfcache, container, remote, remote_nav, remote_title, remote_hover_url, remote_doc_height, remote_bg, remote_find, remote_a11y, committed_origin, pending_window_id, pending_opener_id, download_timestamps, https_only);
         self.tabs[i] = t;
     }
 
@@ -6378,13 +6386,20 @@ impl App {
         }
         let tabs = (0..self.tabs.len())
             .filter_map(|i| {
-                let (history, current, forward, pinned) = if i == self.active {
-                    (&self.history, &self.current, &self.forward, self.pinned)
+                let (history, current, forward, pinned, ho) = if i == self.active {
+                    (&self.history, &self.current, &self.forward, self.pinned, &self.https_only)
                 } else {
-                    (&self.tabs[i].history, &self.tabs[i].current, &self.tabs[i].forward, self.tabs[i].pinned)
+                    (&self.tabs[i].history, &self.tabs[i].current, &self.tabs[i].forward, self.tabs[i].pinned, &self.tabs[i].https_only)
                 };
                 let list = |l: &[Url]| l.iter().map(Url::to_string).collect();
-                Some(profile::SavedTab { back: list(history), current: current.as_ref()?.to_string(), forward: list(forward), pinned })
+                let saved_current = match current.as_ref() {
+                    Some(u) if u.without_fragment().to_string() == HTTPS_ONLY => {
+                        ho.active_interstitial().map(|p| p.http_url.to_string()).unwrap_or_else(|| u.to_string())
+                    }
+                    Some(u) => u.to_string(),
+                    None => return None,
+                };
+                Some(profile::SavedTab { back: list(history), current: saved_current, forward: list(forward), pinned })
             })
             .collect();
         profile::Session { tabs, active: self.active }.save();
@@ -8160,7 +8175,7 @@ impl App {
         self.navigate_document(url, record_history, reload, post, None);
     }
 
-    fn navigate_document(&mut self, mut url: Url, record_history: bool, reload: bool, post: Option<(String, Vec<u8>)>, response: Option<Box<slop_net::Response>>) {
+    fn navigate_document(&mut self, mut url: Url, record_history: bool, reload: bool, post: Option<(String, Vec<u8>)>, mut response: Option<Box<slop_net::Response>>) {
         diag::event(
             "navigate",
             &[
@@ -8197,6 +8212,20 @@ impl App {
                 let payload = post_body
                     .as_deref()
                     .unwrap_or_else(|| url.query().unwrap_or_default());
+                if url.path() == "https-only" {
+                    let fields = settings::form_pairs(payload);
+                    if let Some((_, token)) = fields.iter().find(|(k, _)| k == "proceed")
+                        && let Some((http_url, pending_post)) = self.https_only.consume_proceed(token)
+                    {
+                        diag::event(
+                            "https_only_proceed",
+                            &[("url", diag::redact_log_url(&http_url.to_string()))],
+                        );
+                        self.navigate_with(http_url, false, false, pending_post);
+                        return;
+                    }
+                    return self.navigate_with(Url::parse(NEW_TAB).unwrap(), false, false, None);
+                }
                 self.internal_action(url.path(), payload);
                 let y = self.scroll_y;
                 self.navigate_with(page, false, false, None);
@@ -8204,6 +8233,41 @@ impl App {
                 return;
             }
             return self.navigate_with(page, record_history, false, None);
+        }
+        // HTTPS-Only mode: upgrade plain HTTP navigations or present the interstitial warning.
+        let mut https_upgrade_origin: Option<(Url, Url)> = None;
+        let mut https_allowed_hp: Option<https_only::HostPort> = None;
+        match self.https_only.decide(self.settings.https_only, &url, post.is_some(), response.is_some(), self.navigation) {
+            https_only::Decision::Allow => {}
+            https_only::Decision::AllowOnce(hp) | https_only::Decision::AllowRedirect(hp) => {
+                https_allowed_hp = Some(hp);
+            }
+            https_only::Decision::Upgrade { http_url, https_url } => {
+                diag::event(
+                    "https_only_upgrade",
+                    &[
+                        ("from", diag::redact_log_url(&http_url.to_string())),
+                        ("to", diag::redact_log_url(&https_url.to_string())),
+                    ],
+                );
+                url = https_url.clone();
+                // Never hand a pre-fetched plain-HTTP response to the upgraded HTTPS load.
+                response = None;
+                https_upgrade_origin = Some((http_url, https_url));
+            }
+            https_only::Decision::Warn { http_url, reason } => {
+                self.from_page = None;
+                if record_history {
+                    if let Some(previous) = self.current.take()
+                        && previous.without_fragment().to_string() != HTTPS_ONLY
+                    {
+                        self.history.push(previous);
+                    }
+                    self.forward.clear();
+                }
+                self.show_https_only_interstitial(http_url, reason, post);
+                return;
+            }
         }
         let initiator = self.from_page.take();
         self.remember_scroll();
@@ -8214,7 +8278,9 @@ impl App {
             && self.current.as_ref().is_some_and(|c| c.without_fragment() == url.without_fragment())
             && self.page.as_ref().is_some_and(|p| p.url.without_fragment() == url.without_fragment());
         if record_history {
-            if let Some(previous) = self.current.take() {
+            if let Some(previous) = self.current.take()
+                && previous.without_fragment().to_string() != HTTPS_ONLY
+            {
                 self.history.push(previous);
             }
             self.forward.clear();
@@ -8263,6 +8329,13 @@ impl App {
         };
         self.next_navigation += 1;
         self.navigation = self.next_navigation;
+        if let Some((http_url, https_url)) = https_upgrade_origin {
+            self.https_only.arm_upgrade(self.navigation, http_url, https_url);
+        } else if let Some(hp) = https_allowed_hp {
+            self.https_only.arm_allowed_nav(self.navigation, hp);
+        } else if url.without_fragment().to_string() != HTTPS_ONLY {
+            self.https_only.clear_for_navigation();
+        }
         self.console.clear();
         self.devtools.on_navigation();
         // A new document: the old one's own history entries are plain ones now.
@@ -8401,6 +8474,58 @@ impl App {
         });
     }
 
+    /// Show the HTTPS-Only mode warning interstitial with a browser-minted
+    /// single-use proceed token for `http_url`.
+    fn show_https_only_interstitial(
+        &mut self,
+        http_url: Url,
+        reason: https_only::WarnReason,
+        post: Option<(String, Vec<u8>)>,
+    ) {
+        diag::event(
+            "https_only_interstitial",
+            &[("url", diag::redact_log_url(&http_url.to_string()))],
+        );
+        self.loading = false;
+        self.live = false;
+        self.remote = None;
+        self.remote_title = None;
+        self.remote_hover_url = None;
+        self.remote_doc_height = 0.0;
+        if let Some(hub) = self.debugger_hub.take() {
+            hub.shutdown();
+        }
+        self.page_events = None;
+        self.js_dialog = None;
+        self.hovered = None;
+        self.focus = None;
+        self.selection = None;
+        self.press = None;
+        self.site_popover = false;
+        self.palette = None;
+        self.zapper_mode = false;
+        self.hints = None;
+        self.reader_origin = None;
+        self.load_info = LoadInfo::default();
+        self.next_navigation += 1;
+        self.navigation = self.next_navigation;
+        let previous = self.history.last().cloned();
+        let theme = self.theme();
+        let shown_addr = security_ui::safe_display_url(&http_url);
+        let page = {
+            let pending = self.https_only.open_interstitial(http_url, reason, post, previous.as_ref());
+            pages::https_only_page(pending, &theme)
+        };
+        let interstitial_url = Url::parse(HTTPS_ONLY).unwrap();
+        self.current = Some(interstitial_url.clone());
+        self.committed_origin = exact_origin_for(&interstitial_url);
+        self.address = shown_addr;
+        self.editing = false;
+        self.favicon = icons::app_icon_image();
+        self.set_title(page.title.as_deref().unwrap_or("HTTPS-Only-läge"));
+        self.show(page);
+    }
+
     /// The browser's own pages: the new tab page, history, downloads, settings and errors.
     fn internal_page(&self, url: &Url) -> Option<Page> {
         let theme = self.theme();
@@ -8422,6 +8547,10 @@ impl App {
                 &theme,
             )),
             SETTINGS => Some(pages::settings_page(&self.settings, self.settings_notice.as_deref(), &theme)),
+            HTTPS_ONLY => Some(match self.https_only.active_interstitial() {
+                Some(pending) => pages::https_only_page(pending, &theme),
+                None => pages::https_only_status_page(self.settings.https_only, &theme),
+            }),
             bugreport::ERRORS => Some(bugreport::errors_page(&theme)),
             _ => None,
         }
@@ -8626,6 +8755,12 @@ impl App {
                         self.smooth_scroll.enabled = self.settings.smooth_scroll;
                         if !self.settings.ctrl_tab_mru {
                             self.tab_mru.cancel_cycle();
+                        }
+                        if !self.settings.https_only {
+                            self.https_only.clear_all();
+                            for t in &mut self.tabs {
+                                t.https_only.clear_all();
+                            }
                         }
                         if self.settings.adblock != blocking {
                             adblock::start(self.settings.adblock, false);
@@ -10452,6 +10587,13 @@ impl App {
                     let _ = remote.send(&slop_ipc::BrowserToRenderer::SetWindowOpener { opener_window_id: opener_id });
                 }
                 if ok {
+                    if let Some(u) = self.current.clone()
+                        && let Some((http_url, reason)) = self.https_only.check_loaded_url(self.settings.https_only, navigation_id, &u)
+                    {
+                        self.show_https_only_interstitial(http_url, reason, None);
+                        self.request_redraw();
+                        return;
+                    }
                     if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
                         self.remote_title = Some(t.clone());
                         self.set_title(&t);
@@ -10466,9 +10608,13 @@ impl App {
                     }
                 } else {
                     let msg = error.unwrap_or_else(|| "Kunde inte ladda sidan".into());
-                    let url = self.current.clone().unwrap_or_else(|| Url::parse("about:error").unwrap());
-                    self.remote = None;
-                    self.show(error_page(url, &msg, None));
+                    if let Some((http_url, reason)) = self.https_only.take_failed_upgrade(navigation_id, msg.clone()) {
+                        self.show_https_only_interstitial(http_url, reason, None);
+                    } else {
+                        let url = self.current.clone().unwrap_or_else(|| Url::parse("about:error").unwrap());
+                        self.remote = None;
+                        self.show(error_page(url, &msg, None));
+                    }
                 }
                 self.save_session();
                 if self.devtools.open {
@@ -12738,6 +12884,9 @@ impl App {
                 // Shown while the load goes on: it is not live, and the
                 // loaded page replaces it where the user has scrolled to.
                 if navigation == self.navigation && self.loading {
+                    if self.https_only.should_suppress_preview(self.settings.https_only, navigation, &page.url) {
+                        return;
+                    }
                     if let Some(title) = &page.title {
                         self.set_title(title);
                     }
@@ -13005,6 +13154,10 @@ impl App {
         self.load_info.phases = phases;
         match result {
             Ok(page) => {
+                if let Some((http_url, reason)) = self.https_only.check_loaded_url(self.settings.https_only, navigation, &page.url) {
+                    self.show_https_only_interstitial(http_url, reason, None);
+                    return;
+                }
                 self.set_title(page.title.as_deref().unwrap_or(&page.url.to_string()));
                 // The response URL has no fragment; keep the one that was asked for.
                 let mut shown = page.url.clone();
@@ -13055,14 +13208,18 @@ impl App {
                 }
             }
             Err(e) => {
-                if let Some(hub) = self.debugger_hub.take() {
-            hub.shutdown();
-        }
-        self.page_events = None;
-                self.js_dialog = None;
-                let url = self.current.clone().unwrap_or_else(|| Url::parse("about:error").unwrap());
-                let page = pages::error_page(url, &e, self.history.last(), &self.theme());
-                self.show(page);
+                if let Some((http_url, reason)) = self.https_only.take_failed_upgrade(navigation, e.clone()) {
+                    self.show_https_only_interstitial(http_url, reason, None);
+                } else {
+                    if let Some(hub) = self.debugger_hub.take() {
+                        hub.shutdown();
+                    }
+                    self.page_events = None;
+                    self.js_dialog = None;
+                    let url = self.current.clone().unwrap_or_else(|| Url::parse("about:error").unwrap());
+                    let page = pages::error_page(url, &e, self.history.last(), &self.theme());
+                    self.show(page);
+                }
             }
         }
     }
@@ -14319,6 +14476,7 @@ mod tests {
         s.search = settings::Search::Bing;
         s.zoom = 125;
         s.ctrl_tab_mru = true;
+        s.https_only = true;
         let page = settings_page(&s);
         let dom = &page.dom;
         let form = dom.find_element("form").unwrap();
@@ -14327,7 +14485,7 @@ mod tests {
         assert_eq!(sent.url.scheme(), "about");
         assert_eq!(sent.url.path(), "settings");
         let query = sent.url.query().unwrap().to_string();
-        assert!(query.contains("search=bing") && query.contains("zoom=125") && query.contains("startup=restore") && query.contains("ctrl_tab_mru=on"), "{query}");
+        assert!(query.contains("search=bing") && query.contains("zoom=125") && query.contains("startup=restore") && query.contains("ctrl_tab_mru=on") && query.contains("https_only=on"), "{query}");
         let mut again = settings::Settings::default();
         again.apply_form(&query);
         assert_eq!(again, s);
@@ -14402,6 +14560,38 @@ mod tests {
         let page = error_page(url, "connection refused", None);
         let links: Vec<&str> = page.dom.descendants(slop_html::Document::ROOT).filter_map(|n| page.dom.attribute(n, "href")).collect();
         assert_eq!(links, ["https://expired.example/"], "other errors offer to try again");
+    }
+
+    #[test]
+    fn https_only_interstitial_renders_safe_back_and_one_time_proceed() {
+        let mut st = https_only::TabState::default();
+        let http = Url::parse("http://user:secret@legacy.example/path?a=1").unwrap();
+        let prev = Url::parse("https://safe.example/home").unwrap();
+        let theme = theme::Theme::for_mode(settings::ThemeMode::Dark);
+        let page = {
+            let pending = st.open_interstitial(
+                http,
+                https_only::WarnReason::UpgradeFailed("connection refused".into()),
+                None,
+                Some(&prev),
+            );
+            pages::https_only_page(pending, &theme)
+        };
+        assert_eq!(page.url.to_string(), HTTPS_ONLY);
+        assert_eq!(page.title.as_deref(), Some("HTTPS-Only-läge: anslutningen är inte krypterad"));
+        let markup = bugreport::dom_markup(&page.dom);
+        assert!(markup.contains("legacy.example"), "{markup}");
+        assert!(markup.contains("connection refused"), "{markup}");
+        assert!(!markup.contains("user:secret"), "userinfo must be stripped from interstitial URL display");
+        let links: Vec<&str> = page
+            .dom
+            .descendants(slop_html::Document::ROOT)
+            .filter_map(|n| page.dom.attribute(n, "href"))
+            .collect();
+        let expected_proceed = format!("{HTTPS_ONLY}?proceed={}", st.active_interstitial().unwrap().token);
+        assert!(links.contains(&"https://safe.example/home"), "{links:?}");
+        assert!(links.contains(&expected_proceed.as_str()), "{links:?}");
+        assert!(links.contains(&SETTINGS), "{links:?}");
     }
 
     #[test]
@@ -15454,6 +15644,7 @@ mod tests {
         let file_url = Url::parse("file:///C:/Windows/win.ini").unwrap();
         let about_pw = Url::parse("about:passwords").unwrap();
         let about_settings = Url::parse("about:settings").unwrap();
+        let about_https_only = Url::parse("about:https-only?proceed=deadbeef").unwrap();
         let about_blank = Url::parse("about:blank").unwrap();
         let https_target = Url::parse("https://accounts.google.com/").unwrap();
 
@@ -15462,6 +15653,7 @@ mod tests {
             assert!(!page_may_open_url(cur, lock.as_ref(), &file_url), "web page must not open file://");
             assert!(!page_may_open_url(cur, lock.as_ref(), &about_pw), "web page must not open about:passwords");
             assert!(!page_may_open_url(cur, lock.as_ref(), &about_settings), "web page must not open about:settings");
+            assert!(!page_may_open_url(cur, lock.as_ref(), &about_https_only), "web page must not open about:https-only");
             assert!(page_may_open_url(cur, lock.as_ref(), &about_blank), "about:blank is allowed");
             assert!(page_may_open_url(cur, lock.as_ref(), &https_target), "https:// navigation is allowed");
         }

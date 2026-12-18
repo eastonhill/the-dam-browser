@@ -2,7 +2,7 @@
 //! and showcased through SlopBrowse's own CSS Grid/Flexbox engine.
 
 use crate::theme::Theme;
-use crate::{adblock, downloads, escape, passwords, profile, settings, Page};
+use crate::{adblock, downloads, escape, https_only, passwords, profile, security_ui, settings, Page};
 use slop_url::Url;
 
 pub const NEW_TAB: &str = "about:newtab";
@@ -11,6 +11,7 @@ pub const HISTORY: &str = "about:history";
 pub const DOWNLOADS: &str = "about:downloads";
 pub const PASSWORDS: &str = "about:passwords";
 pub const SETTINGS: &str = "about:settings";
+pub const HTTPS_ONLY: &str = https_only::INTERSTITIAL_URL;
 
 fn attr(v: &str) -> String {
     escape(v).replace('"', "&quot;")
@@ -562,6 +563,10 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
          <div class=cols>\
          <div class=field><div class=field-title>Cookie-banners (samtyckesrutor)</div>\
          <select name=cookie_banners><option value=on{}>Dölj automatiskt & lås upp scroll</option><option value=off{}>Visa normalt</option></select></div>\
+         <div class=field><div class=field-title>HTTPS-Only-läge</div>\
+         <select name=https_only><option value=off{}>Avstängd (tillåt HTTP och HTTPS)</option><option value=on{}>På (uppgradera till HTTPS, varna vid HTTP)</option></select>\
+         <p>Lokala adresser (<code>localhost</code> / <code>127.0.0.1</code>) är alltid undantagna.</p></div>\
+         </div>\
          <div class=field><div class=field-title>Automatisk uppspelning (Autoplay)</div><select name=autoplay>",
         if s.adblock { " selected" } else { "" },
         if s.adblock { "" } else { " selected" },
@@ -574,13 +579,15 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
         if s.send_gpc { " selected" } else { "" },
         if s.send_gpc { "" } else { " selected" },
         if s.hide_cookie_banners { " selected" } else { "" },
-        if s.hide_cookie_banners { "" } else { " selected" }
+        if s.hide_cookie_banners { "" } else { " selected" },
+        if !s.https_only { " selected" } else { "" },
+        if s.https_only { " selected" } else { "" }
     ));
     for p in crate::media::AutoplayPolicy::ALL {
         let sel = if p == s.autoplay { " selected" } else { "" };
         html.push_str(&format!("<option value={}{sel}>{}</option>", p.key(), p.name()));
     }
-    html.push_str("</select></div></div><ul class=lists>");
+    html.push_str("</select></div><ul class=lists>");
     for (_, name, address) in adblock::LISTS {
         html.push_str(&format!("<li><b>{}</b>: {}</li>", escape(name), escape(address)));
     }
@@ -783,6 +790,79 @@ pub fn error_page(url: Url, error: &str, previous: Option<&Url>, theme: &Theme) 
         )
     };
     Page::from_html(url, &html)
+}
+
+/// Interstitial warning page shown when HTTPS-Only mode blocks a plain `http://`
+/// navigation (after an automatic HTTPS upgrade failed/downgraded, or immediately
+/// for insecure `POST`s and non-standard HTTP ports).
+pub fn https_only_page(pending: &https_only::PendingInterstitial, theme: &Theme) -> Page {
+    let css = theme.page_css();
+    let extra = "<style>\
+        .errwrap{max-width:600px;margin:48px auto}\
+        .errcard{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px 32px;box-shadow:var(--shadow)}\
+        .erricon{width:46px;height:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;margin-bottom:16px;background:var(--danger-soft);color:var(--danger)}\
+        .urlbox{margin:14px 0;padding:10px 12px;border-radius:8px;background:var(--field);font-family:monospace;font-size:12.5px;color:var(--text);word-break:break-all}\
+        .detail{margin-top:16px;padding:10px 12px;border-radius:8px;background:var(--field);font-family:monospace;font-size:12px;color:var(--muted);word-break:break-word}\
+        .acts{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:20px}\
+        a.main{display:inline-block;background:var(--accent);color:#fff;padding:10px 22px;border-radius:8px;font-weight:600}\
+        a.proceed{display:inline-block;background:var(--danger-soft);color:var(--danger);border:1px solid var(--danger);padding:9px 16px;border-radius:8px;font-weight:600;font-size:13.5px}\
+        .foot{margin-top:16px;font-size:12.5px;color:var(--muted)}\
+        </style>";
+    let host = pending
+        .http_url
+        .host()
+        .map(security_ui::safe_display_host)
+        .unwrap_or_else(|| security_ui::safe_display_url(&pending.http_url));
+    let shown_url = security_ui::safe_display_url(&pending.http_url);
+    let away = pending
+        .previous
+        .as_ref()
+        .map_or_else(|| NEW_TAB.to_string(), |u| attr(&u.to_string()));
+    let proceed = format!("{HTTPS_ONLY}?proceed={}", percent_encode_param(&pending.token));
+    let icon = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/><path d="M12 15v2"/></svg>"#;
+    let detail_html = match pending.reason.detail() {
+        Some(d) => format!("<div class=detail>{}</div>", escape(d)),
+        None => String::new(),
+    };
+    let html = format!(
+        "<!doctype html><title>HTTPS-Only-läge: anslutningen är inte krypterad</title>{css}{extra}\
+         <div class=errwrap><div class=errcard>\
+           <div class=erricon>{icon}</div>\
+           <h1 style=\"color:var(--danger)\">Anslutningen är inte krypterad</h1>\
+           <p>Du har aktiverat <b>HTTPS-Only-läge</b>, men en krypterad anslutning till <b>{host}</b> kunde inte användas. {summary}</p>\
+           <div class=urlbox>{shown_url}</div>\
+           <p>Om du fortsätter över okrypterad HTTP kan andra på nätverket se eller ändra innehållet. Undantaget gäller bara denna gång.</p>\
+           <div class=acts>\
+             <a class=main href=\"{away}\">Tillbaka till säkerheten</a>\
+             <a class=proceed href=\"{proceed}\">Fortsätt till HTTP (en gång)</a>\
+           </div>\
+           {detail_html}\
+           <div class=foot>Du kan ändra HTTPS-Only-läge under <a href=\"{SETTINGS}\">Inställningar</a>.</div>\
+         </div></div>",
+        host = escape(&host),
+        summary = escape(&pending.reason.summary()),
+        shown_url = escape(&shown_url),
+    );
+    Page::from_html(Url::parse(HTTPS_ONLY).unwrap(), &html)
+}
+
+/// Informational fallback page if `about:https-only` is opened directly without
+/// an active blocked HTTP navigation.
+pub fn https_only_status_page(enabled: bool, theme: &Theme) -> Page {
+    let css = theme.page_css();
+    let status = if enabled {
+        "HTTPS-Only-läge är <b>aktiverat</b>. Okrypterade HTTP-navigeringar uppgraderas automatiskt till HTTPS eller stoppas med en varningssida."
+    } else {
+        "HTTPS-Only-läge är <b>avstängt</b>. Du kan aktivera det under Inställningar för att alltid kräva HTTPS på externa webbplatser."
+    };
+    let html = format!(
+        "<!doctype html><title>HTTPS-Only-läge</title>{css}<div class=wrap><div class=card>\
+         <h1>HTTPS-Only-läge</h1>\
+         <p>{status}</p>\
+         <p style='margin-top:14px'><a class=btn href=\"{SETTINGS}\">Öppna Inställningar</a> &nbsp; <a href=\"{NEW_TAB}\">Ny flik</a></p>\
+         </div></div>"
+    );
+    Page::from_html(Url::parse(HTTPS_ONLY).unwrap(), &html)
 }
 
 /// Simple themed message page (used for invalid URLs or small notices).

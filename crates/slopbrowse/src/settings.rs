@@ -159,6 +159,8 @@ pub struct Settings {
     pub strip_tracking_on_nav: bool,
     /// Send `Sec-GPC: 1` (Global Privacy Control) on HTTP requests.
     pub send_gpc: bool,
+    /// Automatically upgrade plain `http://` navigations to `https://` and warn before falling back to HTTP.
+    pub https_only: bool,
     /// Automatically hide common cookie consent banners and unlock modal scroll locks.
     pub hide_cookie_banners: bool,
     /// Policy for `<video autoplay>` / `<audio autoplay>`.
@@ -194,6 +196,7 @@ impl Default for Settings {
             adblock: true,
             strip_tracking_on_nav: true,
             send_gpc: true,
+            https_only: false,
             hide_cookie_banners: true,
             autoplay: crate::media::AutoplayPolicy::BlockUnmuted,
             theme: ThemeMode::Dark,
@@ -240,7 +243,7 @@ impl Settings {
         let js_off = self.js_disabled.join(",");
         let img_off = self.images_disabled.join(",");
         format!(
-            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
+            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
             self.search.key(),
             self.zoom,
             self.scroll_step,
@@ -249,6 +252,7 @@ impl Settings {
             if self.adblock { "on" } else { "off" },
             if self.strip_tracking_on_nav { "on" } else { "off" },
             if self.send_gpc { "on" } else { "off" },
+            if self.https_only { "on" } else { "off" },
             if self.hide_cookie_banners { "on" } else { "off" },
             self.autoplay.key(),
             self.theme.key(),
@@ -289,6 +293,11 @@ impl Settings {
             "send_gpc" => match value {
                 "on" => self.send_gpc = true,
                 "off" => self.send_gpc = false,
+                _ => {}
+            },
+            "https_only" => match value {
+                "on" => self.https_only = true,
+                "off" => self.https_only = false,
                 _ => {}
             },
             "cookie_banners" => match value {
@@ -425,6 +434,7 @@ mod tests {
             adblock: false,
             strip_tracking_on_nav: false,
             send_gpc: false,
+            https_only: true,
             hide_cookie_banners: false,
             autoplay: crate::media::AutoplayPolicy::BlockAll,
             theme: ThemeMode::Light,
@@ -447,17 +457,19 @@ mod tests {
     #[test]
     fn the_form_changes_what_it_sends() {
         let mut s = Settings::default();
-        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&adblock=off&ctrl_tab_mru=on");
+        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&adblock=off&ctrl_tab_mru=on&https_only=on");
         assert!(!s.adblock);
         assert!(s.ctrl_tab_mru);
+        assert!(s.https_only);
         assert_eq!(s.search, Search::Google);
         assert_eq!(s.startup, Startup::NewTab);
         assert_eq!(s.download_dir, Some(PathBuf::from("C:\\Users\\x\\Hämtat")));
         assert_eq!(s.zoom, 90);
-        s.apply_form("downloads=+&zoom=7&ctrl_tab_mru=off");
+        s.apply_form("downloads=+&zoom=7&ctrl_tab_mru=off&https_only=off");
         assert_eq!(s.download_dir, None, "an empty folder means the default");
         assert_eq!(s.zoom, 90);
         assert!(!s.ctrl_tab_mru);
+        assert!(!s.https_only);
         assert_eq!(form_pairs("a=1+2&b&c=%26"), [("a".into(), "1 2".into()), ("b".into(), String::new()), ("c".into(), "&".into())]);
     }
 }
