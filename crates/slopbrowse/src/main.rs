@@ -699,20 +699,58 @@ fn error_page(url: Url, error: &str, previous: Option<&Url>) -> Page {
     pages::error_page(url, error, previous, &theme::Theme::for_mode(settings::Settings::load().theme))
 }
 
-/// What this binary was built from, for telling development builds apart:
-/// the version, the commit (its number in the history and hash, with a `+`
-/// if there were uncommitted changes) and when it was built. From `build.rs`.
-fn build_info() -> String {
-    let mut out = format!("SlopBrowse {}", env!("CARGO_PKG_VERSION"));
-    let (count, commit) = (env!("SLOP_BUILD_COUNT"), env!("SLOP_BUILD_COMMIT"));
+/// Normalize an explicit release version or tag (trimming whitespace and a
+/// single leading `v`/`V`), falling back to the `Cargo.toml` package version.
+fn resolve_build_version<'a>(release_version: Option<&'a str>, release_tag: Option<&'a str>, pkg_version: &'a str) -> &'a str {
+    let clean = |raw: &'a str| -> Option<&'a str> {
+        let trimmed = raw.trim();
+        let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
+        (!stripped.is_empty()).then_some(stripped)
+    };
+    release_version.and_then(clean).or_else(|| release_tag.and_then(clean)).unwrap_or(pkg_version)
+}
+
+/// Format the browser version/build banner shown in the window titlebar, on
+/// `about:newtab`, and by `--version`.
+fn format_build_info(version: &str, count: &str, commit: &str, dirty: bool, time: &str) -> String {
+    let mut out = format!("The Dam Browser {version} (SlopBrowse)");
     if !commit.is_empty() {
-        let dirty = if env!("SLOP_BUILD_DIRTY").is_empty() { "" } else { "+" };
-        out.push_str(&format!(" · commit {count} ({commit}{dirty})"));
+        let dirty_mark = if dirty { "+" } else { "" };
+        if count.is_empty() {
+            out.push_str(&format!(" · ({commit}{dirty_mark})"));
+        } else {
+            out.push_str(&format!(" · commit {count} ({commit}{dirty_mark})"));
+        }
     }
-    if !env!("SLOP_BUILD_TIME").is_empty() {
-        out.push_str(&format!(" · byggd {}", env!("SLOP_BUILD_TIME")));
+    if !time.is_empty() {
+        out.push_str(&format!(" · byggd {time}"));
     }
     out
+}
+
+/// Format the native window titlebar string for `page_title` and `build`.
+fn format_window_title(page_title: &str, build: &str) -> String {
+    let trimmed = page_title.trim();
+    if trimmed.is_empty() {
+        build.to_string()
+    } else {
+        format!("{trimmed} — {build}")
+    }
+}
+
+/// What this binary was built from, for telling releases and development
+/// builds apart: the version (`SLOP_RELEASE_VERSION` if set, else
+/// `Cargo.toml`), the commit (its number in the history and hash, with a `+`
+/// if there were uncommitted changes) and when it was built. From `build.rs`.
+fn build_info() -> String {
+    let version = resolve_build_version(option_env!("SLOP_BUILD_VERSION"), None, env!("CARGO_PKG_VERSION"));
+    format_build_info(
+        version,
+        env!("SLOP_BUILD_COUNT"),
+        env!("SLOP_BUILD_COMMIT"),
+        !env!("SLOP_BUILD_DIRTY").is_empty(),
+        env!("SLOP_BUILD_TIME"),
+    )
 }
 
 /// The new tab page's address. The address field shows it empty.
@@ -1048,7 +1086,7 @@ fn main() {
         Some("--dump") => run_cli(Box::new(move || dump(a.get(1).map_or(HOME, String::as_str), scripts))),
         Some("--help" | "-h") => {
             println!(
-                "SlopBrowse ({})\n\n\
+                "{}\n\n\
 Usage:\n\
   slopbrowse [options] [url]\n\
   slopbrowse --dump <url>                              Print laid-out page text\n\
@@ -8179,7 +8217,7 @@ impl App {
             return;
         }
         if let Some(s) = &self.surface {
-            s.window.set_title(&format!("{title} — {}", build_info()));
+            s.window.set_title(&format_window_title(title, &build_info()));
         }
     }
 
@@ -16046,5 +16084,37 @@ mod tests {
             "no missing web fonts should remain after load"
         );
         drop(server);
+    }
+
+    #[test]
+    fn build_info_and_window_title_format_release_and_dev_versions() {
+        assert_eq!(resolve_build_version(Some("0.1.2-preview"), Some("v0.1.1-preview"), "0.1.0"), "0.1.2-preview");
+        assert_eq!(resolve_build_version(Some("v0.1.2-preview"), None, "0.1.0"), "0.1.2-preview");
+        assert_eq!(resolve_build_version(Some(" V0.2.0 "), None, "0.1.0"), "0.2.0");
+        assert_eq!(resolve_build_version(Some("  "), Some("v0.1.2-preview"), "0.1.0"), "0.1.2-preview");
+        assert_eq!(resolve_build_version(Some("v"), None, "0.1.0"), "0.1.0");
+        assert_eq!(resolve_build_version(None, None, "0.1.0"), "0.1.0");
+
+        let rel = format_build_info("0.1.2-preview", "126", "7e56f71", false, "2026-12-18 19:57");
+        assert_eq!(rel, "The Dam Browser 0.1.2-preview (SlopBrowse) · commit 126 (7e56f71) · byggd 2026-12-18 19:57");
+        assert_eq!(
+            format_window_title("Example Domain", &rel),
+            "Example Domain — The Dam Browser 0.1.2-preview (SlopBrowse) · commit 126 (7e56f71) · byggd 2026-12-18 19:57"
+        );
+        assert_eq!(format_window_title("   ", &rel), rel);
+
+        let dev = format_build_info("0.1.0", "126", "7e56f71", true, "2026-12-18 19:57");
+        assert_eq!(dev, "The Dam Browser 0.1.0 (SlopBrowse) · commit 126 (7e56f71+) · byggd 2026-12-18 19:57");
+
+        let no_git = format_build_info("0.1.2-preview", "", "", false, "2026-12-18 19:57");
+        assert_eq!(no_git, "The Dam Browser 0.1.2-preview (SlopBrowse) · byggd 2026-12-18 19:57");
+
+        // The live binary's build_info() must include both product/engine names
+        // and the compiled SLOP_BUILD_VERSION (matching update::current_version_tag()).
+        let live = build_info();
+        assert!(live.starts_with("The Dam Browser "), "unexpected build_info: {live}");
+        assert!(live.contains("(SlopBrowse)"), "unexpected build_info: {live}");
+        assert!(live.contains(env!("SLOP_BUILD_VERSION")), "build_info missing SLOP_BUILD_VERSION: {live}");
+        assert_eq!(update::current_version_tag(), env!("SLOP_BUILD_VERSION"));
     }
 }

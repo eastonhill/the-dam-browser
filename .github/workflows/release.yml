@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -30,19 +32,28 @@ jobs:
         shell: bash
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#[vV]}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binary
         env:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
           SLOP_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          SLOP_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: cargo build --release -p slopbrowse --bin slopbrowse
 
       - name: Smoke test
         shell: bash
         run: |
-          ./target/release/slopbrowse --version
+          ver=$(./target/release/slopbrowse --version)
+          echo "$ver"
+          echo "$ver" | grep -Fq "${{ steps.meta.outputs.version }}"
+          if echo "$ver" | grep -Eq 'commit 1 \('; then
+            echo "Unexpected shallow git commit count in --version: $ver" >&2
+            exit 1
+          fi
           SLOP_NO_JS=1 ./target/release/slopbrowse --dump "data:text/html,<h1>ok</h1>"
           out=$(SLOP_JIT_THRESHOLD=1 ./target/release/slopbrowse --dump "data:text/html,<p id=x></p><script>function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;}document.getElementById('x').textContent='jit:'+sum(2000);</script>")
           echo "$out"
@@ -87,6 +98,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -98,19 +111,25 @@ jobs:
         run: |
           $tag = "${{ inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $version = $tag -replace '^[vV]', ''
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Build release binary
         env:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
           SLOP_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          SLOP_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: cargo build --release -p slopbrowse --bin slopbrowse
 
       - name: Smoke test
         shell: pwsh
         run: |
-          .\target\release\slopbrowse.exe --version
+          $ver = (.\target\release\slopbrowse.exe --version | Out-String).Trim()
+          Write-Output $ver
+          if (-not $ver.Contains("${{ steps.meta.outputs.version }}")) { throw "Expected release version in --version: $ver" }
+          if ($ver -match 'commit 1 \(') { throw "Unexpected shallow git commit count in --version: $ver" }
           $env:SLOP_NO_JS = "1"
           .\target\release\slopbrowse.exe --dump "data:text/html,<h1>ok</h1>"
           Remove-Item Env:SLOP_NO_JS -ErrorAction SilentlyContinue

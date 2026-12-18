@@ -90,10 +90,15 @@ where
         .ok();
 }
 
-/// Current version string built into this binary (`SLOP_RELEASE_TAG` if set by
-/// release CI, otherwise `CARGO_PKG_VERSION`).
+/// Current version string built into this binary (`SLOP_BUILD_VERSION` from
+/// `build.rs` — which prefers `SLOP_RELEASE_VERSION` / `SLOP_RELEASE_TAG` —
+/// falling back to `CARGO_PKG_VERSION`).
 pub fn current_version_tag() -> &'static str {
-    option_env!("SLOP_RELEASE_TAG").filter(|s| !s.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION"))
+    option_env!("SLOP_BUILD_VERSION")
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("SLOP_RELEASE_VERSION").filter(|s| !s.is_empty()))
+        .or_else(|| option_env!("SLOP_RELEASE_TAG").filter(|s| !s.is_empty()))
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// True if `remote_tag` represents a newer release than this running build.
