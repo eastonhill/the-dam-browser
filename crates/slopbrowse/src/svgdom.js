@@ -66,12 +66,17 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     function fmt(x) {
       x = Math.fround(x);
       if (x === 0) return '0';
+      if ((x | 0) === x) return String(x);
       if (!Number.isFinite(x)) return String(x);
-      for (let p = 1; p <= 9; p++) {
-        const s = Number(x.toPrecision(p));
-        if (Math.fround(s) === x) return String(s);
-      }
-      return String(x);
+      const s0 = String(x);
+      if (s0.length <= 8) return s0;
+      const s7 = Number(x.toPrecision(7));
+      if (Math.fround(s7) === x) return String(s7);
+      const s8 = Number(x.toPrecision(8));
+      if (Math.fround(s8) === x) return String(s8);
+      const s9 = Number(x.toPrecision(9));
+      if (Math.fround(s9) === x) return String(s9);
+      return s0;
     }
 
     // ----- Parsing (SVG 2 §4.2 basic data types, CSS Values for lengths) -----------------
@@ -1019,14 +1024,14 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       return out;
     }
     function transformString(v) {
-      const m = v.m.map(fmt);
+      const m = v.m;
       switch (v.type) {
-        case 2: return `translate(${m[4]} ${m[5]})`;
-        case 3: return `scale(${m[0]} ${m[3]})`;
+        case 2: return `translate(${fmt(m[4])} ${fmt(m[5])})`;
+        case 3: return `scale(${fmt(m[0])} ${fmt(m[3])})`;
         case 4: return v.cx || v.cy ? `rotate(${fmt(v.angle)} ${fmt(v.cx)} ${fmt(v.cy)})` : `rotate(${fmt(v.angle)})`;
         case 5: return `skewX(${fmt(v.angle)})`;
         case 6: return `skewY(${fmt(v.angle)})`;
-        default: return `matrix(${m.join(' ')})`;
+        default: return `matrix(${fmt(m[0])} ${fmt(m[1])} ${fmt(m[2])} ${fmt(m[3])} ${fmt(m[4])} ${fmt(m[5])})`;
       }
     }
     // A DOMMatrix whose a..f are the transform's: changing it makes the transform a matrix.
