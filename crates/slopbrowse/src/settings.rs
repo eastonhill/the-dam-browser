@@ -133,6 +133,50 @@ impl Density {
     }
 }
 
+/// How the optional vertical tab sidebar behaves when `vertical_tabs` is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerticalTabsMode {
+    /// Docked sidebar showing full tab titles, badges, and controls.
+    Expanded,
+    /// Narrow docked icon rail showing favicons (hover for full tab title).
+    Collapsed,
+    /// Hidden at the left edge (zero page width lost); slides out on hover or toggle.
+    AutoHide,
+}
+
+impl VerticalTabsMode {
+    pub const ALL: [VerticalTabsMode; 3] = [
+        VerticalTabsMode::Expanded,
+        VerticalTabsMode::Collapsed,
+        VerticalTabsMode::AutoHide,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            VerticalTabsMode::Expanded => "expanded",
+            VerticalTabsMode::Collapsed => "collapsed",
+            VerticalTabsMode::AutoHide => "autohide",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VerticalTabsMode::Expanded => "Utfälld (fliknamn + ikoner)",
+            VerticalTabsMode::Collapsed => "Ihopfälld (bara ikoner)",
+            VerticalTabsMode::AutoHide => "Dölj automatiskt (visa vid hovring)",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<VerticalTabsMode> {
+        match key {
+            "expanded" | "open" | "normal" => Some(VerticalTabsMode::Expanded),
+            "collapsed" | "compact" | "icons" | "rail" => Some(VerticalTabsMode::Collapsed),
+            "autohide" | "auto-hide" | "auto_hide" | "hidden" => Some(VerticalTabsMode::AutoHide),
+            _ => None,
+        }
+    }
+}
+
 /// Zoom levels to choose the default from.
 pub const ZOOMS: [u32; 9] = [67, 75, 80, 90, 100, 110, 125, 150, 175];
 
@@ -178,6 +222,10 @@ pub struct Settings {
     pub smart_dark_mode: bool,
     /// Chrome vertical density.
     pub density: Density,
+    /// Optional vertical tab sidebar on the left (default off; never forced).
+    pub vertical_tabs: bool,
+    /// Behaviour of the vertical tab sidebar (`Expanded`, `Collapsed`, or `AutoHide`).
+    pub vertical_tabs_mode: VerticalTabsMode,
     /// Show detailed load timing/request line in the toolbar.
     pub show_load_stats: bool,
     /// Passively check GitHub Releases once per 24 h for newer versions.
@@ -212,6 +260,8 @@ impl Default for Settings {
             theme: ThemeMode::Dark,
             smart_dark_mode: false,
             density: Density::Normal,
+            vertical_tabs: false,
+            vertical_tabs_mode: VerticalTabsMode::Expanded,
             show_load_stats: true,
             check_updates: true,
             adblock_paused: Vec::new(),
@@ -253,7 +303,7 @@ impl Settings {
         let js_off = self.js_disabled.join(",");
         let img_off = self.images_disabled.join(",");
         format!(
-            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nzoom_text_only\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\nfulltext_index\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
+            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nzoom_text_only\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\nfulltext_index\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nvertical_tabs\t{}\nvertical_tabs_mode\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
             self.search.key(),
             self.zoom,
             if self.zoom_text_only { "on" } else { "off" },
@@ -271,6 +321,8 @@ impl Settings {
             self.theme.key(),
             if self.smart_dark_mode { "on" } else { "off" },
             self.density.key(),
+            if self.vertical_tabs { "on" } else { "off" },
+            self.vertical_tabs_mode.key(),
             if self.show_load_stats { "on" } else { "off" },
             if self.check_updates { "on" } else { "off" },
         )
@@ -336,6 +388,12 @@ impl Settings {
                 _ => {}
             },
             "density" => self.density = Density::from_key(value).unwrap_or(self.density),
+            "vertical_tabs" => match value {
+                "on" => self.vertical_tabs = true,
+                "off" => self.vertical_tabs = false,
+                _ => {}
+            },
+            "vertical_tabs_mode" => self.vertical_tabs_mode = VerticalTabsMode::from_key(value).unwrap_or(self.vertical_tabs_mode),
             "load_stats" => match value {
                 "on" => self.show_load_stats = true,
                 "off" => self.show_load_stats = false,
@@ -471,6 +529,8 @@ mod tests {
             theme: ThemeMode::Light,
             smart_dark_mode: true,
             density: Density::Compact,
+            vertical_tabs: true,
+            vertical_tabs_mode: VerticalTabsMode::AutoHide,
             show_load_stats: true,
             check_updates: false,
             adblock_paused: vec!["example.com".into(), "news.se".into()],
@@ -482,37 +542,47 @@ mod tests {
         assert!(Settings::default().password_manager, "built-in password manager is enabled by default");
         assert!(Settings::default().fulltext_index, "local fulltext page index is enabled by default");
         assert!(!Settings::default().zoom_text_only, "full-page zoom is the default");
+        assert!(!Settings::default().vertical_tabs, "horizontal tabs are the default (vertical tabs never forced)");
+        assert_eq!(Settings::default().vertical_tabs_mode, VerticalTabsMode::Expanded);
         assert_eq!(Settings::default().theme, ThemeMode::Dark);
         assert_eq!(ThemeMode::from_key("warm"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_key("slate"), Some(ThemeMode::Slate));
-        assert_eq!(Settings::parse("zoom\t333\nzoom_text_only\tmaybe\nsearch\tnope\npassword_manager\tmaybe\nfulltext_index\tnope\nwhat\tever\n"), Settings::default());
+        assert_eq!(VerticalTabsMode::from_key("collapsed"), Some(VerticalTabsMode::Collapsed));
+        assert_eq!(VerticalTabsMode::from_key("autohide"), Some(VerticalTabsMode::AutoHide));
+        assert_eq!(Settings::parse("zoom\t333\nzoom_text_only\tmaybe\nvertical_tabs\tmaybe\nvertical_tabs_mode\tbogus\nsearch\tnope\npassword_manager\tmaybe\nfulltext_index\tnope\nwhat\tever\n"), Settings::default());
     }
 
     #[test]
     fn the_form_changes_what_it_sends() {
         let mut s = Settings::default();
-        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&zoom_text_only=on&adblock=off&ctrl_tab_mru=on&https_only=on&fulltext_index=off&password_manager=off");
+        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&zoom_text_only=on&adblock=off&ctrl_tab_mru=on&https_only=on&fulltext_index=off&password_manager=off&vertical_tabs=on&vertical_tabs_mode=collapsed");
         assert!(!s.adblock);
         assert!(s.ctrl_tab_mru);
         assert!(s.https_only);
         assert!(!s.fulltext_index);
         assert!(!s.password_manager);
         assert!(s.zoom_text_only);
+        assert!(s.vertical_tabs);
+        assert_eq!(s.vertical_tabs_mode, VerticalTabsMode::Collapsed);
         assert_eq!(s.search, Search::Google);
         assert_eq!(s.startup, Startup::NewTab);
         assert_eq!(s.download_dir, Some(PathBuf::from("C:\\Users\\x\\Hämtat")));
         assert_eq!(s.zoom, 90);
-        s.apply_form("downloads=+&zoom=7&zoom_text_only=off&ctrl_tab_mru=off&https_only=off&fulltext_index=on&password_manager=on");
+        s.apply_form("downloads=+&zoom=7&zoom_text_only=off&ctrl_tab_mru=off&https_only=off&fulltext_index=on&password_manager=on&vertical_tabs=off&vertical_tabs_mode=autohide");
         assert_eq!(s.download_dir, None, "an empty folder means the default");
         assert_eq!(s.zoom, 90);
         assert!(!s.zoom_text_only);
+        assert!(!s.vertical_tabs);
+        assert_eq!(s.vertical_tabs_mode, VerticalTabsMode::AutoHide);
         assert!(!s.ctrl_tab_mru);
         assert!(!s.https_only);
         assert!(s.fulltext_index);
         assert!(s.password_manager);
-        s.apply_form("password_manager=invalid&zoom_text_only=bogus");
+        s.apply_form("password_manager=invalid&zoom_text_only=bogus&vertical_tabs=nope&vertical_tabs_mode=nope");
         assert!(s.password_manager, "unknown password_manager value must be ignored");
         assert!(!s.zoom_text_only, "unknown zoom_text_only value must be ignored");
+        assert!(!s.vertical_tabs, "unknown vertical_tabs value must be ignored");
+        assert_eq!(s.vertical_tabs_mode, VerticalTabsMode::AutoHide, "unknown vertical_tabs_mode must be ignored");
         assert_eq!(form_pairs("a=1+2&b&c=%26"), [("a".into(), "1 2".into()), ("b".into(), String::new()), ("c".into(), "&".into())]);
     }
 }

@@ -66,6 +66,9 @@ pub enum ChromeHover {
     NewTab,
     TabOverflowLeft,
     TabOverflowRight,
+    SidebarToggle,
+    SidebarCollapse,
+    SidebarAutoHide,
     Nav(Button),
     Address,
     Adblock,
@@ -150,6 +153,16 @@ pub struct ChromeState<'a> {
     /// loading progress bar into the CPU toolbar texture (drawn natively on GPU
     /// instead so the toolbar texture stays cached across loading frames).
     pub gpu_loading_overlay: bool,
+    /// Optional vertical tab sidebar enabled (moves tabs to left sidebar; top
+    /// tab strip is omitted).
+    pub vertical_tabs: bool,
+    /// Sidebar layout mode (`Expanded`, `Collapsed`, or `AutoHide`).
+    pub vertical_tabs_mode: crate::settings::VerticalTabsMode,
+    /// Whether the vertical sidebar is currently visible (always true for
+    /// `Expanded`/`Collapsed`, and true while hover/toggle-revealed in `AutoHide`).
+    pub sidebar_revealed: bool,
+    /// Scroll offset (CSS px) of the vertical regular-tab list.
+    pub vertical_tab_scroll: f32,
 }
 
 /// Content hash for GPU toolbar texture caching: identical hash means the top
@@ -160,20 +173,26 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
     let mut h = DefaultHasher::new();
     width.hash(&mut h);
     scale.to_bits().hash(&mut h);
-    state.tabs.len().hash(&mut h);
-    for t in state.tabs {
-        t.title.hash(&mut h);
-        t.pinned.hash(&mut h);
-        t.loading.hash(&mut h);
-        t.audible.hash(&mut h);
-        t.muted.hash(&mut h);
-        t.duplicate.hash(&mut h);
-        t.favicon.map(|f| f.rgba.as_ptr() as usize).hash(&mut h);
-    }
-    state.active.hash(&mut h);
-    state.dragging_tab.hash(&mut h);
-    if !state.gpu_loading_overlay && state.tabs.iter().any(|t| t.loading) {
-        state.spinner_frame.hash(&mut h);
+    state.vertical_tabs.hash(&mut h);
+    state.vertical_tabs_mode.hash(&mut h);
+    state.sidebar_revealed.hash(&mut h);
+    if !state.vertical_tabs {
+        state.tabs.len().hash(&mut h);
+        for t in state.tabs {
+            t.title.hash(&mut h);
+            t.pinned.hash(&mut h);
+            t.loading.hash(&mut h);
+            t.audible.hash(&mut h);
+            t.muted.hash(&mut h);
+            t.duplicate.hash(&mut h);
+            t.favicon.map(|f| f.rgba.as_ptr() as usize).hash(&mut h);
+        }
+        state.active.hash(&mut h);
+        state.dragging_tab.hash(&mut h);
+        if !state.gpu_loading_overlay && state.tabs.iter().any(|t| t.loading) {
+            state.spinner_frame.hash(&mut h);
+        }
+        state.preview_close_duplicates.hash(&mut h);
     }
     state.can_back.hash(&mut h);
     state.can_forward.hash(&mut h);
@@ -202,11 +221,12 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
     state.adblock_blocked.hash(&mut h);
     state.is_web_page.hash(&mut h);
     state.menu_open.hash(&mut h);
-    state.preview_close_duplicates.hash(&mut h);
     state.update_available.hash(&mut h);
     state.site_popover_open.hash(&mut h);
     std::mem::discriminant(&state.hover).hash(&mut h);
-    if let ChromeHover::Tab(i) | ChromeHover::TabClose(i) | ChromeHover::TabAudio(i) = state.hover {
+    if !state.vertical_tabs
+        && let ChromeHover::Tab(i) | ChromeHover::TabClose(i) | ChromeHover::TabAudio(i) = state.hover
+    {
         i.hash(&mut h);
     } else if let ChromeHover::Nav(b) = state.hover {
         (b as u8).hash(&mut h);
@@ -214,6 +234,55 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
     state.pressed.is_some().hash(&mut h);
     state.theme.mode.hash(&mut h);
     state.metrics.total_height.to_bits().hash(&mut h);
+    state.metrics.bar_height.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// Content hash for GPU vertical-tab sidebar texture caching.
+pub fn sidebar_hash(state: &ChromeState, panel_w: u32, panel_h: u32, scale: f32) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    panel_w.hash(&mut h);
+    panel_h.hash(&mut h);
+    scale.to_bits().hash(&mut h);
+    state.vertical_tabs.hash(&mut h);
+    state.vertical_tabs_mode.hash(&mut h);
+    state.sidebar_revealed.hash(&mut h);
+    state.vertical_tab_scroll.to_bits().hash(&mut h);
+    state.tabs.len().hash(&mut h);
+    for t in state.tabs {
+        t.title.hash(&mut h);
+        t.pinned.hash(&mut h);
+        t.loading.hash(&mut h);
+        t.audible.hash(&mut h);
+        t.muted.hash(&mut h);
+        t.duplicate.hash(&mut h);
+        t.favicon.map(|f| f.rgba.as_ptr() as usize).hash(&mut h);
+    }
+    state.active.hash(&mut h);
+    state.dragging_tab.hash(&mut h);
+    if !state.gpu_loading_overlay && state.tabs.iter().any(|t| t.loading) {
+        state.spinner_frame.hash(&mut h);
+    }
+    state.preview_close_duplicates.hash(&mut h);
+    let sb_hover = match state.hover {
+        ChromeHover::Tab(i) => (1u8, i),
+        ChromeHover::TabClose(i) => (2, i),
+        ChromeHover::TabAudio(i) => (3, i),
+        ChromeHover::NewTab => (4, 0),
+        ChromeHover::SidebarCollapse => (5, 0),
+        ChromeHover::SidebarAutoHide => (6, 0),
+        _ => (0, 0),
+    };
+    sb_hover.hash(&mut h);
+    let sb_press = matches!(
+        state.pressed,
+        Some(ChromeHover::NewTab | ChromeHover::SidebarCollapse | ChromeHover::SidebarAutoHide)
+    );
+    sb_press.hash(&mut h);
+    state.theme.mode.hash(&mut h);
+    state.metrics.sidebar_row_h.to_bits().hash(&mut h);
     h.finish()
 }
 
@@ -263,6 +332,13 @@ pub struct ChromeGeometry {
     pub new_tab: Rect,
     pub overflow_left: Option<Rect>,
     pub overflow_right: Option<Rect>,
+    pub sidebar_toggle: Option<Rect>,
+    pub sidebar_rect: Option<Rect>,
+    pub sidebar_collapse: Option<Rect>,
+    pub sidebar_autohide: Option<Rect>,
+    pub sidebar_tab_list_rect: Option<Rect>,
+    pub sidebar_max_scroll: f32,
+    pub sidebar_floating: bool,
     pub nav: [(Button, Rect); 3],
     pub address: AddressGeometry,
     pub field_rect: Rect,
@@ -345,7 +421,13 @@ impl ChromeGeometry {
         if let Some(Some(action)) = self.download_bar.hit(x, y) {
             return ChromeHover::DownloadBtn(action);
         }
-        // Tab strip
+        // Tab strip / vertical sidebar
+        if self.sidebar_collapse.is_some_and(|r| r.contains(x, y)) {
+            return ChromeHover::SidebarCollapse;
+        }
+        if self.sidebar_autohide.is_some_and(|r| r.contains(x, y)) {
+            return ChromeHover::SidebarAutoHide;
+        }
         if self.overflow_left.is_some_and(|r| r.contains(x, y)) {
             return ChromeHover::TabOverflowLeft;
         }
@@ -369,6 +451,9 @@ impl ChromeGeometry {
             return ChromeHover::NewTab;
         }
         // Toolbar row
+        if self.sidebar_toggle.is_some_and(|r| r.contains(x, y)) {
+            return ChromeHover::SidebarToggle;
+        }
         for &(btn, rect) in &self.nav {
             if rect.contains(x, y) {
                 return ChromeHover::Nav(btn);
@@ -415,6 +500,25 @@ pub fn tooltip_for(hover: ChromeHover, state: &ChromeState) -> Option<String> {
             }
         }),
         ChromeHover::TabOverflowLeft | ChromeHover::TabOverflowRight => Some("Visa alla öppna flikar (Ctrl+Skift+A)".into()),
+        ChromeHover::SidebarToggle => Some(match state.vertical_tabs_mode {
+            crate::settings::VerticalTabsMode::Expanded => "Fäll ihop sidopanel till ikonrad".into(),
+            crate::settings::VerticalTabsMode::Collapsed => "Fäll ut sidopanel med fliknamn".into(),
+            crate::settings::VerticalTabsMode::AutoHide => {
+                if state.sidebar_revealed {
+                    "Dölj sidopanel".into()
+                } else {
+                    "Visa vertikal flikrad".into()
+                }
+            }
+        }),
+        ChromeHover::SidebarCollapse => Some(match state.vertical_tabs_mode {
+            crate::settings::VerticalTabsMode::Collapsed => "Fäll ut sidopanel".into(),
+            _ => "Fäll ihop till ikonrad".into(),
+        }),
+        ChromeHover::SidebarAutoHide => Some(match state.vertical_tabs_mode {
+            crate::settings::VerticalTabsMode::AutoHide => "Fäst sidopanel (sluta dölja automatiskt)".into(),
+            _ => "Dölj sidopanel automatiskt vid utgång".into(),
+        }),
         ChromeHover::Tab(i) => state.tabs.get(i).map(|t| match t.duplicate {
             crate::tab_duplicates::DuplicateKind::None => t.title.to_string(),
             crate::tab_duplicates::DuplicateKind::Kept { copies, .. } => {
@@ -760,16 +864,27 @@ fn draw_tab_icon(canvas: &mut Canvas, cache: &mut ChromeCache, tab: &TabView, x:
     }
 }
 
-/// Paint the tab strip and toolbar, recording exact hit-test regions in `geo`.
+/// Paint the tab strip (when horizontal) and toolbar, recording exact hit-test
+/// regions in `geo`. When `state.vertical_tabs` is true, tabs are painted by
+/// [`paint_vertical_tabs_at`] instead and the toolbar gains a sidebar toggle.
 pub fn paint_toolbar(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut ChromeCache, state: &ChromeState, scale: f32, geo: &mut ChromeGeometry) {
     let s = scale;
     let t = &state.theme;
     let m = state.metrics;
 
     canvas.set_clip(None);
-    paint_tabs(canvas, fonts, cache, state, scale, geo);
+    if !state.vertical_tabs {
+        paint_tabs(canvas, fonts, cache, state, scale, geo);
+        geo.sidebar_toggle = None;
+        geo.sidebar_rect = None;
+        geo.sidebar_collapse = None;
+        geo.sidebar_autohide = None;
+        geo.sidebar_tab_list_rect = None;
+        geo.sidebar_max_scroll = 0.0;
+        geo.sidebar_floating = false;
+    }
 
-    let top = (m.tab_height * s).round();
+    let top = if state.vertical_tabs { 0.0 } else { (m.tab_height * s).round() };
     let height = (m.bar_height * s).round();
     let width = canvas.width as f32;
     geo.toolbar_bottom = top + height;
@@ -780,11 +895,37 @@ pub fn paint_toolbar(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut C
     let ui = view::ui_font(fonts);
     let ui_bold = view::ui_font_bold(fonts);
 
-    // Navigation buttons: Back, Forward, Reload/Stop
-    let buttons = [Button::Back, Button::Forward, Button::Reload];
+    // Optional vertical-tabs sidebar toggle button on the far left of the toolbar.
     let btn_sz = (m.bar_height - 12.0).clamp(24.0, 32.0) * s;
     let btn_y = top + (height - btn_sz) / 2.0;
     let mut left_x = 8.0 * s;
+    if state.vertical_tabs {
+        let sb_rect = Rect::new(left_x, btn_y, btn_sz, btn_sz);
+        let hovered = state.hover == ChromeHover::SidebarToggle;
+        let pressed = state.pressed == Some(ChromeHover::SidebarToggle);
+        let active_sb = state.sidebar_revealed && state.vertical_tabs_mode != crate::settings::VerticalTabsMode::Collapsed;
+        if pressed || hovered {
+            fill_rrect(canvas, cache, sb_rect, [(btn_sz / 2.0) as i32; 4], if pressed { t.btn_active } else { t.btn_hover }, 255);
+        } else if active_sb {
+            fill_rrect(canvas, cache, sb_rect, [(btn_sz / 2.0) as i32; 4], t.accent_soft, 150);
+        }
+        cache.icons.draw(
+            canvas,
+            Icon::Sidebar,
+            sb_rect.x,
+            sb_rect.y,
+            sb_rect.w,
+            sb_rect.h,
+            16.0 * s,
+            if active_sb || hovered { t.accent_text } else { t.btn_icon },
+            255,
+        );
+        geo.sidebar_toggle = Some(sb_rect);
+        left_x += btn_sz + 5.0 * s;
+    }
+
+    // Navigation buttons: Back, Forward, Reload/Stop
+    let buttons = [Button::Back, Button::Forward, Button::Reload];
     for (i, btn) in buttons.iter().enumerate() {
         let (icon, enabled) = match btn {
             Button::Back => (Icon::Back, state.can_back),
@@ -1068,6 +1209,546 @@ pub fn paint_toolbar(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut C
         let w = (width * done.clamp(0.03, 1.0)) as i32;
         canvas.fill_rect(0, (top + height) as i32 - bar_h, w, bar_h, t.accent);
     }
+}
+
+/// Effective CSS pixel width of the vertical tab sidebar panel itself
+/// (excluding any floating drop-shadow gutter). Returns `0.0` when vertical
+/// tabs are disabled or when in `AutoHide` mode and currently hidden.
+pub fn vertical_sidebar_panel_width_css(
+    vertical_tabs: bool,
+    mode: crate::settings::VerticalTabsMode,
+    revealed: bool,
+    metrics: Metrics,
+    window_w_css: f32,
+) -> f32 {
+    use crate::settings::VerticalTabsMode;
+    if !vertical_tabs {
+        return 0.0;
+    }
+    let raw = match mode {
+        VerticalTabsMode::Expanded => metrics.sidebar_expanded_w,
+        VerticalTabsMode::Collapsed => metrics.sidebar_collapsed_w,
+        VerticalTabsMode::AutoHide => {
+            if revealed {
+                metrics.sidebar_expanded_w
+            } else {
+                return 0.0;
+            }
+        }
+    };
+    let max_allowed = if mode == VerticalTabsMode::AutoHide {
+        (window_w_css * 0.72).max(metrics.sidebar_collapsed_w)
+    } else {
+        (window_w_css - 180.0).max(0.0)
+    };
+    raw.min(max_allowed)
+}
+
+/// Width in device pixels needed for the GPU sidebar texture when
+/// `vertical_tabs` is enabled (including shadow gutter for floating `AutoHide`,
+/// or a slim edge strip when `AutoHide` is hidden).
+pub fn vertical_sidebar_surface_width_px(
+    vertical_tabs: bool,
+    mode: crate::settings::VerticalTabsMode,
+    revealed: bool,
+    metrics: Metrics,
+    window_w_px: u32,
+    scale: f32,
+) -> u32 {
+    use crate::settings::VerticalTabsMode;
+    if !vertical_tabs || window_w_px == 0 {
+        return 0;
+    }
+    if mode == VerticalTabsMode::AutoHide && !revealed {
+        return (12.0 * scale).round().max(8.0).min(window_w_px as f32) as u32;
+    }
+    let panel_css = vertical_sidebar_panel_width_css(vertical_tabs, mode, revealed, metrics, window_w_px as f32 / scale.max(0.1));
+    if panel_css <= 0.0 {
+        return 0;
+    }
+    let shadow_extra = if mode == VerticalTabsMode::AutoHide { (22.0 * scale).round() } else { 0.0 };
+    ((panel_css * scale).round() + shadow_extra).min(window_w_px as f32).max(1.0) as u32
+}
+
+/// Paint the optional vertical tab sidebar at vertical canvas offset
+/// `y_offset_px` (with recorded hit-test geometry shifted to window offset
+/// `geo_y_offset_px`, allowing both direct CPU painting and tight GPU texture
+/// caching).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_vertical_tabs_at(
+    canvas: &mut Canvas,
+    fonts: &mut FontLibrary,
+    cache: &mut ChromeCache,
+    state: &ChromeState,
+    scale: f32,
+    y_offset_px: f32,
+    geo_y_offset_px: f32,
+    panel_h_px: f32,
+    window_w_px: f32,
+    geo: &mut ChromeGeometry,
+) {
+    use crate::settings::VerticalTabsMode;
+    geo.tabs.clear();
+    geo.loading_spinners.clear();
+    geo.tab_audio.clear();
+    geo.overflow_left = None;
+    geo.overflow_right = None;
+    geo.new_tab = Rect::default();
+    geo.sidebar_rect = None;
+    geo.sidebar_collapse = None;
+    geo.sidebar_autohide = None;
+    geo.sidebar_tab_list_rect = None;
+    geo.sidebar_max_scroll = 0.0;
+    geo.sidebar_floating = false;
+
+    if !state.vertical_tabs || panel_h_px <= 1.0 {
+        return;
+    }
+
+    let s = scale;
+    let t = &state.theme;
+    let m = state.metrics;
+    let dy_geo = geo_y_offset_px - y_offset_px;
+    let to_win = |r: Rect| Rect::new(r.x, r.y + dy_geo, r.w, r.h);
+
+    // AutoHide while hidden: paint a sleek, unobtrusive edge grab pill on the far left.
+    if state.vertical_tabs_mode == VerticalTabsMode::AutoHide && !state.sidebar_revealed {
+        let pill_w = (4.0 * s).round().max(3.0);
+        let pill_h = (56.0 * s).min((panel_h_px - 24.0 * s).max(16.0));
+        let pill_y = y_offset_px + (panel_h_px - pill_h) * 0.5;
+        let pill = Rect::new((1.5 * s).round(), pill_y, pill_w, pill_h);
+        fill_rrect(canvas, cache, pill, [(pill_w * 0.5).round().max(1.0) as i32; 4], t.accent, 155);
+        return;
+    }
+
+    let panel_w_css = vertical_sidebar_panel_width_css(
+        state.vertical_tabs,
+        state.vertical_tabs_mode,
+        state.sidebar_revealed,
+        m,
+        window_w_px / s.max(0.1),
+    );
+    if panel_w_css <= 0.0 {
+        return;
+    }
+    let panel_w = (panel_w_css * s).round().min(canvas.width as f32);
+    let is_collapsed = state.vertical_tabs_mode == VerticalTabsMode::Collapsed;
+    let is_floating = state.vertical_tabs_mode == VerticalTabsMode::AutoHide;
+    let panel_rect = Rect::new(0.0, y_offset_px, panel_w, panel_h_px);
+
+    canvas.set_clip(None);
+    if is_floating {
+        shadow_rrect(canvas, cache, panel_rect, [0, 0, 0, 0], (4.0 * s).round() as i32, 0, (14.0 * s).round() as i32, t);
+    }
+    canvas.fill_rect(0, y_offset_px.round() as i32, panel_w as i32, panel_h_px.round() as i32, t.strip_bg);
+    let border_col = if is_floating { t.popup_border } else { t.toolbar_line };
+    canvas.fill_rect((panel_w as i32 - 1).max(0), y_offset_px.round() as i32, 1, panel_h_px.round() as i32, border_col);
+
+    geo.sidebar_rect = Some(to_win(panel_rect));
+    geo.sidebar_floating = is_floating;
+
+    let ui = view::ui_font(fonts);
+    let ui_bold = view::ui_font_bold(fonts);
+    let hovered_dup_group = if state.preview_close_duplicates {
+        None
+    } else {
+        match state.hover {
+            ChromeHover::Tab(hi) | ChromeHover::TabClose(hi) | ChromeHover::TabAudio(hi) => {
+                state.tabs.get(hi).and_then(|tb| tb.duplicate.group())
+            }
+            _ => None,
+        }
+    };
+
+    // 1. Header row (tab counter + auto-hide pin + collapse/expand)
+    let header_h = (34.0 * s).round();
+    let header_y = y_offset_px;
+    if is_collapsed {
+        let btn_w = (32.0 * s).min(panel_w - 8.0 * s);
+        let btn_h = (26.0 * s).min(header_h - 6.0 * s);
+        let btn = Rect::new((panel_w - btn_w) * 0.5, header_y + (header_h - btn_h) * 0.5, btn_w, btn_h);
+        let hov = state.hover == ChromeHover::SidebarCollapse;
+        let prs = state.pressed == Some(ChromeHover::SidebarCollapse);
+        if prs || hov {
+            fill_rrect(canvas, cache, btn, [(6.0 * s).round() as i32; 4], if prs { t.btn_active } else { t.tab_hover_bg }, 255);
+        }
+        cache.icons.draw(canvas, Icon::ChevronRight, btn.x, btn.y, btn.w, btn.h, 15.0 * s, if hov { t.text } else { t.btn_icon }, 255);
+        geo.sidebar_collapse = Some(to_win(btn));
+    } else {
+        let lbl_sz = 10.5 * s;
+        let lbl_y = header_y + header_h * 0.5 + lbl_sz * 0.35;
+        fonts.get(ui_bold).draw(canvas, "FLIKAR", 12.0 * s, lbl_y, lbl_sz, t.muted);
+        let count_str = state.tabs.len().to_string();
+        let lbl_w = fonts.get(ui_bold).measure("FLIKAR", lbl_sz);
+        let cnt_sz = 10.5 * s;
+        let cnt_w = fonts.get(ui_bold).measure(&count_str, cnt_sz) + 10.0 * s;
+        let cnt_h = 16.0 * s;
+        let cnt_rect = Rect::new(12.0 * s + lbl_w + 6.0 * s, header_y + (header_h - cnt_h) * 0.5, cnt_w, cnt_h);
+        fill_rrect(canvas, cache, cnt_rect, [(cnt_h * 0.5).round() as i32; 4], t.tab_hover_bg, 255);
+        fonts.get(ui_bold).draw(canvas, &count_str, cnt_rect.x + 5.0 * s, cnt_rect.y + cnt_rect.h * 0.5 + cnt_sz * 0.35, cnt_sz, t.muted);
+
+        let btn_sz = 24.0 * s;
+        let btn_y = header_y + (header_h - btn_sz) * 0.5;
+        // Collapse button (far right)
+        let col_rect = Rect::new(panel_w - btn_sz - 8.0 * s, btn_y, btn_sz, btn_sz);
+        let col_hov = state.hover == ChromeHover::SidebarCollapse;
+        let col_prs = state.pressed == Some(ChromeHover::SidebarCollapse);
+        if col_prs || col_hov {
+            fill_rrect(canvas, cache, col_rect, [(6.0 * s).round() as i32; 4], if col_prs { t.btn_active } else { t.tab_hover_bg }, 255);
+        }
+        cache.icons.draw(canvas, Icon::ChevronLeft, col_rect.x, col_rect.y, col_rect.w, col_rect.h, 14.0 * s, if col_hov { t.text } else { t.muted }, 255);
+        geo.sidebar_collapse = Some(to_win(col_rect));
+
+        // Auto-hide pin toggle (left of collapse)
+        let ah_rect = Rect::new(col_rect.x - btn_sz - 3.0 * s, btn_y, btn_sz, btn_sz);
+        let ah_hov = state.hover == ChromeHover::SidebarAutoHide;
+        let ah_prs = state.pressed == Some(ChromeHover::SidebarAutoHide);
+        let ah_active = state.vertical_tabs_mode == VerticalTabsMode::AutoHide;
+        if ah_prs || ah_hov {
+            fill_rrect(canvas, cache, ah_rect, [(6.0 * s).round() as i32; 4], if ah_prs { t.btn_active } else { t.tab_hover_bg }, 255);
+        } else if ah_active {
+            fill_rrect(canvas, cache, ah_rect, [(6.0 * s).round() as i32; 4], t.accent_soft, 200);
+        }
+        cache.icons.draw(
+            canvas,
+            Icon::Pin,
+            ah_rect.x,
+            ah_rect.y,
+            ah_rect.w,
+            ah_rect.h,
+            13.5 * s,
+            if ah_active { t.accent_text } else if ah_hov { t.text } else { t.muted },
+            255,
+        );
+        geo.sidebar_autohide = Some(to_win(ah_rect));
+    }
+    let sep_y = (header_y + header_h).round() as i32;
+    canvas.fill_rect((6.0 * s) as i32, sep_y, (panel_w - 13.0 * s).max(0.0) as i32, 1, t.toolbar_line);
+
+    // Reserve footer at the bottom for the `+ Ny flik` button.
+    let footer_h = (42.0 * s).round();
+    let footer_top = (y_offset_px + panel_h_px - footer_h).max(header_y + header_h + 1.0);
+    canvas.fill_rect((6.0 * s) as i32, footer_top.round() as i32, (panel_w - 13.0 * s).max(0.0) as i32, 1, t.toolbar_line);
+
+    let pinned_indices: Vec<usize> = state.tabs.iter().enumerate().filter(|(_, tb)| tb.pinned).map(|(i, _)| i).collect();
+    let regular_indices: Vec<usize> = state.tabs.iter().enumerate().filter(|(_, tb)| !tb.pinned).map(|(i, _)| i).collect();
+
+    let mut cur_y = header_y + header_h + 6.0 * s;
+    let rad = (m.tab_radius * s).round() as i32;
+
+    // 2. Pinned tabs section (compact icon grid when expanded, icon stack when collapsed)
+    if !pinned_indices.is_empty() && cur_y + 20.0 * s < footer_top {
+        let tile_w = if is_collapsed { (panel_w - 12.0 * s).max(24.0 * s) } else { 38.0 * s };
+        let tile_h = 32.0 * s;
+        let gap = 4.0 * s;
+        let cols = if is_collapsed {
+            1usize
+        } else {
+            (((panel_w - 12.0 * s + gap) / (tile_w + gap)).floor() as usize).max(1)
+        };
+        let total_grid_w = cols as f32 * tile_w + (cols.saturating_sub(1) as f32) * gap;
+        let start_x = if is_collapsed { (panel_w - tile_w) * 0.5 } else { ((panel_w - total_grid_w) * 0.5).max(6.0 * s) };
+
+        for (p_idx, &idx) in pinned_indices.iter().enumerate() {
+            let row = p_idx / cols;
+            let col = p_idx % cols;
+            let rx = start_x + col as f32 * (tile_w + gap);
+            let ry = cur_y + row as f32 * (tile_h + gap);
+            if ry + tile_h > footer_top - 4.0 * s {
+                break;
+            }
+            let tab = &state.tabs[idx];
+            let is_active = idx == state.active;
+            let is_hover = state.hover == ChromeHover::Tab(idx) || state.hover == ChromeHover::TabAudio(idx);
+            let group_linked = hovered_dup_group.is_some() && tab.duplicate.group() == hovered_dup_group;
+            let rect = Rect::new(rx, ry, tile_w, tile_h);
+
+            if is_active {
+                fill_rrect(canvas, cache, rect, [rad; 4], t.tab_active_bg, 255);
+                let bar = Rect::new(rect.x + 6.0 * s, rect.y + rect.h - (2.5 * s).max(2.0), rect.w - 12.0 * s, (2.5 * s).max(2.0));
+                fill_rrect(canvas, cache, bar, [2; 4], if group_linked { t.warning } else { t.accent }, 255);
+            } else if is_hover || group_linked {
+                fill_rrect(canvas, cache, rect, [rad; 4], if group_linked && !is_hover { t.warning_soft } else { t.tab_hover_bg }, 255);
+            }
+
+            if tab.audible || tab.muted {
+                let icon = if tab.muted { Icon::VolumeOff } else { Icon::VolumeOn };
+                let col_c = if tab.muted { t.muted } else { t.accent };
+                let badge = Rect::new(rect.x + (rect.w - 18.0 * s) * 0.5, rect.y + (rect.h - 18.0 * s) * 0.5, 18.0 * s, 18.0 * s);
+                if state.hover == ChromeHover::TabAudio(idx) {
+                    fill_rrect(canvas, cache, badge, [(9.0 * s) as i32; 4], t.btn_active, 255);
+                }
+                cache.icons.draw(canvas, icon, badge.x, badge.y, badge.w, badge.h, 13.0 * s, col_c, 255);
+                geo.tab_audio.push((idx, to_win(badge)));
+            } else if tab.loading && state.gpu_loading_overlay {
+                geo.loading_spinners.push(to_win(rect));
+            } else {
+                draw_tab_icon(canvas, cache, tab, rect.x, rect.y, rect.w, rect.h, state.spinner_frame, s, t, is_active);
+            }
+
+            if tab.duplicate.is_duplicate() {
+                let dot = (5.5 * s).round().max(4.0);
+                let halo = dot + (2.0 * s).round().max(2.0);
+                let cx = rect.x + rect.w - 6.0 * s;
+                let cy = rect.y + 6.0 * s;
+                let halo_col = if is_active {
+                    t.tab_active_bg
+                } else if is_hover {
+                    t.tab_hover_bg
+                } else if group_linked {
+                    t.warning_soft
+                } else {
+                    t.strip_bg
+                };
+                fill_rrect(canvas, cache, Rect::new(cx - halo * 0.5, cy - halo * 0.5, halo, halo), [(halo * 0.5).round() as i32; 4], halo_col, 255);
+                fill_rrect(canvas, cache, Rect::new(cx - dot * 0.5, cy - dot * 0.5, dot, dot), [(dot * 0.5).round() as i32; 4], t.warning, 255);
+            }
+            geo.tabs.push((idx, to_win(rect), None));
+        }
+
+        let pinned_rows = pinned_indices.len().div_ceil(cols);
+        cur_y += pinned_rows as f32 * (tile_h + gap) + 3.0 * s;
+        if !regular_indices.is_empty() && cur_y < footer_top - 8.0 * s {
+            canvas.fill_rect((10.0 * s) as i32, cur_y.round() as i32, (panel_w - 21.0 * s).max(0.0) as i32, 1, t.tab_sep);
+            cur_y += 6.0 * s;
+        }
+    }
+
+    // 3. Scrollable regular tabs list
+    let list_top = cur_y;
+    let list_h = (footer_top - list_top).max(0.0);
+    let list_rect = Rect::new(0.0, list_top, panel_w, list_h);
+    geo.sidebar_tab_list_rect = Some(to_win(list_rect));
+
+    let row_h = (m.sidebar_row_h * s).round();
+    let row_gap = (3.0 * s).round();
+    let step = row_h + row_gap;
+    let total_list_h = regular_indices.len() as f32 * step + 6.0 * s;
+    let max_scroll_px = (total_list_h - list_h).max(0.0);
+    geo.sidebar_max_scroll = max_scroll_px / s.max(0.1);
+    let scroll_px = (state.vertical_tab_scroll * s).clamp(0.0, max_scroll_px);
+
+    if list_h > 4.0 && !regular_indices.is_empty() {
+        canvas.set_clip(Some((0, list_top.round() as i32, (panel_w as i32 - 1).max(0), list_h.round() as i32)));
+        let title_sz = (if m.sidebar_row_h < 32.0 { 12.0 } else { 12.5 }) * s;
+        let pad_x = 6.0 * s;
+        let row_w = (panel_w - pad_x * 2.0 - 1.0).max(20.0 * s);
+
+        for (slot, &idx) in regular_indices.iter().enumerate() {
+            let ry = list_top + 2.0 * s + slot as f32 * step - scroll_px;
+            if ry + row_h <= list_top || ry >= list_top + list_h {
+                continue;
+            }
+            let tab = &state.tabs[idx];
+            let is_active = idx == state.active;
+            let is_hover = state.hover == ChromeHover::Tab(idx) || state.hover == ChromeHover::TabClose(idx) || state.hover == ChromeHover::TabAudio(idx);
+            let is_dragged = state.dragging_tab == Some(idx);
+            let close_preview = state.preview_close_duplicates && tab.duplicate.is_closable();
+            let group_linked = hovered_dup_group.is_some() && tab.duplicate.group() == hovered_dup_group;
+
+            let rect = Rect::new(pad_x, ry, row_w, row_h);
+            // Clipped hit rect so partially scrolled rows don't steal header/footer clicks.
+            let hit_y0 = rect.y.max(list_top);
+            let hit_y1 = (rect.y + rect.h).min(list_top + list_h);
+            let hit_rect = Rect::new(rect.x, hit_y0, rect.w, (hit_y1 - hit_y0).max(0.0));
+
+            if is_active {
+                fill_rrect(canvas, cache, rect, [rad; 4], t.tab_active_bg, 255);
+                let bar_col = if is_dragged {
+                    t.tab_drag_ring
+                } else if group_linked {
+                    t.warning
+                } else {
+                    t.accent
+                };
+                let bar_w = (3.0 * s).round().max(2.0);
+                let bar_pad = (5.0 * s).round();
+                fill_rrect(canvas, cache, Rect::new(rect.x, rect.y + bar_pad, bar_w, (rect.h - bar_pad * 2.0).max(6.0)), [2; 4], bar_col, 255);
+            } else {
+                if close_preview {
+                    fill_rrect(canvas, cache, rect, [rad; 4], t.danger_soft, 255);
+                } else if is_hover {
+                    fill_rrect(canvas, cache, rect, [rad; 4], t.tab_hover_bg, 255);
+                } else if group_linked {
+                    fill_rrect(canvas, cache, rect, [rad; 4], t.warning_soft, 255);
+                }
+                if close_preview || tab.duplicate.is_closable() || group_linked {
+                    let bar_w = (2.5 * s).round().max(2.0);
+                    let bar_pad = (6.0 * s).round();
+                    let bar_col = if close_preview { t.danger } else { t.warning };
+                    fill_rrect(canvas, cache, Rect::new(rect.x, rect.y + bar_pad, bar_w, (rect.h - bar_pad * 2.0).max(6.0)), [2; 4], bar_col, 255);
+                }
+            }
+
+            if is_collapsed {
+                if tab.audible || tab.muted {
+                    let icon = if tab.muted { Icon::VolumeOff } else { Icon::VolumeOn };
+                    let col_c = if tab.muted { t.muted } else { t.accent };
+                    let badge = Rect::new(rect.x + (rect.w - 18.0 * s) * 0.5, rect.y + (rect.h - 18.0 * s) * 0.5, 18.0 * s, 18.0 * s);
+                    if state.hover == ChromeHover::TabAudio(idx) {
+                        fill_rrect(canvas, cache, badge, [(9.0 * s) as i32; 4], t.btn_active, 255);
+                    }
+                    cache.icons.draw(canvas, icon, badge.x, badge.y, badge.w, badge.h, 13.0 * s, col_c, 255);
+                    if badge.y >= list_top && badge.y + badge.h <= list_top + list_h {
+                        geo.tab_audio.push((idx, to_win(badge)));
+                    }
+                } else if tab.loading && state.gpu_loading_overlay {
+                    if rect.y >= list_top && rect.y + rect.h <= list_top + list_h {
+                        geo.loading_spinners.push(to_win(rect));
+                    }
+                } else {
+                    draw_tab_icon(canvas, cache, tab, rect.x, rect.y, rect.w, rect.h, state.spinner_frame, s, t, is_active);
+                }
+                if tab.duplicate.is_duplicate() {
+                    let dot = (5.5 * s).round().max(4.0);
+                    let halo = dot + (2.0 * s).round().max(2.0);
+                    let cx = rect.x + rect.w - 5.5 * s;
+                    let cy = rect.y + 5.5 * s;
+                    let halo_col = if is_active {
+                        t.tab_active_bg
+                    } else if close_preview {
+                        t.danger_soft
+                    } else if is_hover {
+                        t.tab_hover_bg
+                    } else if group_linked {
+                        t.warning_soft
+                    } else {
+                        t.strip_bg
+                    };
+                    fill_rrect(canvas, cache, Rect::new(cx - halo * 0.5, cy - halo * 0.5, halo, halo), [(halo * 0.5).round() as i32; 4], halo_col, 255);
+                    fill_rrect(canvas, cache, Rect::new(cx - dot * 0.5, cy - dot * 0.5, dot, dot), [(dot * 0.5).round() as i32; 4], if close_preview { t.danger } else { t.warning }, 255);
+                }
+                if hit_rect.h > 0.0 {
+                    geo.tabs.push((idx, to_win(hit_rect), None));
+                }
+                continue;
+            }
+
+            // Expanded / Floating row: icon + title + duplicate badge + audio + close
+            let icon_box = Rect::new(rect.x + 8.0 * s, rect.y, 18.0 * s, rect.h);
+            if tab.loading && state.gpu_loading_overlay {
+                if icon_box.y >= list_top && icon_box.y + icon_box.h <= list_top + list_h {
+                    geo.loading_spinners.push(to_win(icon_box));
+                }
+            } else {
+                draw_tab_icon(canvas, cache, tab, icon_box.x, icon_box.y, icon_box.w, icon_box.h, state.spinner_frame, s, t, is_active);
+            }
+
+            let close_sz = 18.0 * s;
+            let close_rect = Rect::new(rect.x + rect.w - close_sz - 6.0 * s, rect.y + (rect.h - close_sz) * 0.5, close_sz, close_sz);
+            let show_close = is_active || is_hover;
+            let show_audio = tab.audible || tab.muted;
+            let mut text_right = if show_close { close_rect.x - 4.0 * s } else { rect.x + rect.w - 8.0 * s };
+
+            if show_audio {
+                let audio_sz = 18.0 * s;
+                let audio_x = if show_close { close_rect.x - audio_sz - 2.0 * s } else { rect.x + rect.w - audio_sz - 6.0 * s };
+                let audio_rect = Rect::new(audio_x, rect.y + (rect.h - audio_sz) * 0.5, audio_sz, audio_sz);
+                if state.hover == ChromeHover::TabAudio(idx) {
+                    fill_rrect(canvas, cache, audio_rect, [(audio_sz * 0.5) as i32; 4], t.btn_active, 255);
+                }
+                let icon = if tab.muted { Icon::VolumeOff } else { Icon::VolumeOn };
+                let col_c = if tab.muted { t.muted } else { t.accent };
+                cache.icons.draw(canvas, icon, audio_rect.x, audio_rect.y, audio_rect.w, audio_rect.h, 12.5 * s, col_c, 255);
+                if audio_rect.y >= list_top && audio_rect.y + audio_rect.h <= list_top + list_h {
+                    geo.tab_audio.push((idx, to_win(audio_rect)));
+                }
+                text_right = audio_rect.x - 4.0 * s;
+            }
+
+            if tab.duplicate.is_duplicate() {
+                let badge_label = format!("×{}", tab.duplicate.copies());
+                let badge_font_sz = 10.0 * s;
+                let badge_w = fonts.get(ui).measure(&badge_label, badge_font_sz) + 8.0 * s;
+                let badge_h = (15.0 * s).min(rect.h - 6.0 * s).max(11.0 * s);
+                let badge_x = text_right - badge_w;
+                if badge_x >= icon_box.x + icon_box.w + 20.0 * s {
+                    let badge_rect = Rect::new(badge_x, rect.y + (rect.h - badge_h) * 0.5, badge_w, badge_h);
+                    let br = [(badge_h * 0.5).round() as i32; 4];
+                    let (pill_bg, pill_border, pill_fg) = if close_preview {
+                        (t.danger, None, 0xffffff)
+                    } else if tab.duplicate.is_closable() || group_linked {
+                        (t.warning_soft, Some(t.warning), t.warning)
+                    } else {
+                        (t.warning_soft, None, t.warning)
+                    };
+                    fill_rrect(canvas, cache, badge_rect, br, pill_bg, 255);
+                    if let Some(border_c) = pill_border {
+                        stroke_rrect(canvas, cache, badge_rect, br, s.round().max(1.0) as i32, border_c, 255);
+                    }
+                    let badge_baseline = badge_rect.y + badge_rect.h * 0.5 + badge_font_sz * 0.34;
+                    fonts.get(ui).draw(canvas, &badge_label, badge_rect.x + 4.0 * s, badge_baseline, badge_font_sz, pill_fg);
+                    text_right = badge_rect.x - 4.0 * s;
+                }
+            }
+
+            let baseline = rect.y + rect.h * 0.5 + title_sz * 0.34;
+            let title_col = if close_preview {
+                t.danger
+            } else if is_active {
+                t.text
+            } else {
+                t.muted
+            };
+            fonts.get(ui).draw_clipped(canvas, tab.title, icon_box.x + icon_box.w + 6.0 * s, baseline, title_sz, title_col, text_right);
+
+            let close_hit = if show_close {
+                let close_hover = state.hover == ChromeHover::TabClose(idx);
+                if close_hover {
+                    fill_rrect(canvas, cache, close_rect, [(close_sz * 0.5) as i32; 4], t.btn_active, 255);
+                }
+                cache.icons.draw(canvas, Icon::Close, close_rect.x, close_rect.y, close_rect.w, close_rect.h, 11.0 * s, if close_hover { t.text } else { t.muted }, 255);
+                (close_rect.y >= list_top && close_rect.y + close_rect.h <= list_top + list_h).then(|| to_win(close_rect))
+            } else {
+                None
+            };
+            if hit_rect.h > 0.0 {
+                geo.tabs.push((idx, to_win(hit_rect), close_hit));
+            }
+        }
+        canvas.set_clip(None);
+
+        // Subtle thin scroll indicator when vertical tabs overflow.
+        if max_scroll_px > 1.0 && total_list_h > 0.0 {
+            let thumb_h = ((list_h / total_list_h) * list_h).clamp(20.0 * s, list_h);
+            let frac = scroll_px / max_scroll_px;
+            let thumb_y = list_top + frac * (list_h - thumb_h);
+            let thumb_w = (3.0 * s).round().max(2.0);
+            let thumb = Rect::new(panel_w - thumb_w - (2.0 * s).round(), thumb_y, thumb_w, thumb_h);
+            fill_rrect(canvas, cache, thumb, [(thumb_w * 0.5).round().max(1.0) as i32; 4], t.scrollbar_thumb, 175);
+        }
+    }
+
+    // 4. Footer: `+ Ny flik` (expanded) or `+` (collapsed)
+    let nt_h = (30.0 * s).min(footer_h - 10.0 * s).max(20.0 * s);
+    let nt_y = footer_top + (footer_h - nt_h) * 0.5;
+    let nt_rect = if is_collapsed {
+        let sz = nt_h.min(panel_w - 12.0 * s);
+        Rect::new((panel_w - sz) * 0.5, nt_y, sz, nt_h)
+    } else {
+        Rect::new(8.0 * s, nt_y, (panel_w - 17.0 * s).max(24.0 * s), nt_h)
+    };
+    let nt_hover = state.hover == ChromeHover::NewTab;
+    let nt_press = state.pressed == Some(ChromeHover::NewTab);
+    if nt_press || nt_hover {
+        fill_rrect(canvas, cache, nt_rect, [rad; 4], if nt_press { t.btn_active } else { t.tab_hover_bg }, 255);
+    } else if !is_collapsed {
+        fill_rrect(canvas, cache, nt_rect, [rad; 4], t.field_bg, 140);
+    }
+    if is_collapsed {
+        cache.icons.draw(canvas, Icon::Plus, nt_rect.x, nt_rect.y, nt_rect.w, nt_rect.h, 15.0 * s, if nt_hover { t.text } else { t.btn_icon }, 255);
+    } else {
+        cache.icons.draw(canvas, Icon::Plus, nt_rect.x + 6.0 * s, nt_rect.y, 20.0 * s, nt_rect.h, 14.0 * s, if nt_hover { t.text } else { t.btn_icon }, 255);
+        let lsz = 12.5 * s;
+        let base = nt_rect.y + nt_rect.h * 0.5 + lsz * 0.34;
+        fonts.get(ui).draw(canvas, "Ny flik", nt_rect.x + 30.0 * s, base, lsz, if nt_hover { t.text } else { t.btn_icon });
+        let hint_sz = 10.5 * s;
+        let hw = fonts.get(ui).measure("Ctrl+T", hint_sz);
+        if nt_rect.w > 130.0 * s {
+            fonts.get(ui).draw(canvas, "Ctrl+T", nt_rect.x + nt_rect.w - hw - 10.0 * s, nt_rect.y + nt_rect.h * 0.5 + hint_sz * 0.34, hint_sz, t.muted);
+        }
+    }
+    geo.new_tab = to_win(nt_rect);
 }
 
 /// Paint a themed classic-safe pill scrollbar.
@@ -2060,6 +2741,10 @@ mod tests {
             theme: Theme::for_mode(ThemeMode::Dark),
             metrics: Metrics::for_density(Density::Compact),
             gpu_loading_overlay: false,
+            vertical_tabs: false,
+            vertical_tabs_mode: crate::settings::VerticalTabsMode::Expanded,
+            sidebar_revealed: false,
+            vertical_tab_scroll: 0.0,
         };
         paint_toolbar(&mut canvas, &mut fonts, &mut cache, &state, 1.0, &mut geo);
         assert_eq!(geo.tabs.len(), 2);
@@ -2119,6 +2804,10 @@ mod tests {
                 theme: Theme::for_mode(mode),
                 metrics: Metrics::for_density(Density::Normal),
                 gpu_loading_overlay: false,
+                vertical_tabs: false,
+                vertical_tabs_mode: crate::settings::VerticalTabsMode::Expanded,
+                sidebar_revealed: false,
+                vertical_tab_scroll: 0.0,
             }
         }
 
@@ -2228,6 +2917,10 @@ mod tests {
             theme: Theme::for_mode(ThemeMode::Dark),
             metrics: Metrics::for_density(Density::Normal),
             gpu_loading_overlay: false,
+            vertical_tabs: false,
+            vertical_tabs_mode: crate::settings::VerticalTabsMode::Expanded,
+            sidebar_revealed: false,
+            vertical_tab_scroll: 0.0,
         };
         let s_full = make(false);
         let s_text = make(true);
@@ -2247,5 +2940,150 @@ mod tests {
         let z_text = geo_text.zoom.expect("text zoom pill");
         assert!(z_text.w > z_full.w, "Aa 140 % text-zoom badge should be wider than 140 % ({} vs {})", z_text.w, z_full.w);
         assert_ne!(c_full.pixels, c_text.pixels, "text-only zoom pill must render distinctly");
+    }
+
+    #[test]
+    fn vertical_tabs_expanded_collapsed_autohide_hit_test_scroll_and_hash() {
+        use crate::settings::VerticalTabsMode;
+        use crate::tab_duplicates::DuplicateKind;
+
+        let tabs = [
+            TabView { title: "Pinned", pinned: true, loading: false, audible: false, muted: false, duplicate: DuplicateKind::Kept { group: 1, copies: 2 }, favicon: None },
+            TabView { title: "The Dam Browser", pinned: false, loading: false, audible: true, muted: false, duplicate: DuplicateKind::None, favicon: None },
+            TabView { title: "Duplicate Tab", pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::Closable { group: 1, copies: 2 }, favicon: None },
+            TabView { title: "Docs & Specs", pinned: false, loading: true, audible: false, muted: false, duplicate: DuplicateKind::None, favicon: None },
+        ];
+        let mut metrics = Metrics::for_density(Density::Normal);
+        metrics.tab_height = 0.0;
+        metrics.total_height = metrics.bar_height;
+
+        let make = |mode: VerticalTabsMode, revealed: bool, scroll: f32, preview: bool, theme_mode: ThemeMode| ChromeState {
+            tabs: &tabs,
+            active: 1,
+            dragging_tab: None,
+            spinner_frame: 2,
+            can_back: true,
+            can_forward: false,
+            address: "https://example.com/",
+            edit: None,
+            bookmarked: Some(true),
+            loading: false,
+            zoom: 1.0,
+            zoom_text_only: false,
+            progress: None,
+            info: "",
+            info_alert: false,
+            error_count: 0,
+            show_load_stats: false,
+            adblock_enabled: true,
+            adblock_paused: false,
+            adblock_blocked: 0,
+            is_web_page: true,
+            menu_open: false,
+            preview_close_duplicates: preview,
+            update_available: false,
+            site_popover_open: false,
+            hover: ChromeHover::None,
+            pressed: None,
+            theme: Theme::for_mode(theme_mode),
+            metrics,
+            gpu_loading_overlay: false,
+            vertical_tabs: true,
+            vertical_tabs_mode: mode,
+            sidebar_revealed: revealed,
+            vertical_tab_scroll: scroll,
+        };
+
+        let center = |r: Rect| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let mut fonts = FontLibrary::new();
+
+        // 1. Expanded docked sidebar: toolbar has sidebar toggle (no top tab strip),
+        // sidebar renders header controls, pinned tab, regular tabs, audio/close, and `+ Ny flik`.
+        let s_exp = make(VerticalTabsMode::Expanded, true, 0.0, false, ThemeMode::Dark);
+        let mut c_exp = Canvas::new(1100, 600);
+        let mut cache = ChromeCache::default();
+        let mut geo = ChromeGeometry::default();
+        paint_toolbar(&mut c_exp, &mut fonts, &mut cache, &s_exp, 1.0, &mut geo);
+        assert_eq!(geo.toolbar_bottom, metrics.bar_height, "vertical tabs omits top tab strip");
+        let sb_toggle = geo.sidebar_toggle.expect("toolbar sidebar toggle");
+        assert_eq!(geo.hit(center(sb_toggle).0, center(sb_toggle).1), ChromeHover::SidebarToggle);
+        paint_vertical_tabs_at(&mut c_exp, &mut fonts, &mut cache, &s_exp, 1.0, metrics.bar_height, metrics.bar_height, 600.0 - metrics.bar_height, 1100.0, &mut geo);
+        let sb_rect = geo.sidebar_rect.expect("expanded sidebar rect");
+        assert_eq!(sb_rect.w, metrics.sidebar_expanded_w);
+        assert!(!geo.sidebar_floating);
+        assert_eq!(geo.tabs.len(), 4);
+        let col_btn = geo.sidebar_collapse.expect("collapse button");
+        let ah_btn = geo.sidebar_autohide.expect("autohide button");
+        assert_eq!(geo.hit(center(col_btn).0, center(col_btn).1), ChromeHover::SidebarCollapse);
+        assert_eq!(geo.hit(center(ah_btn).0, center(ah_btn).1), ChromeHover::SidebarAutoHide);
+        assert_eq!(geo.hit(center(geo.tabs[0].1).0, center(geo.tabs[0].1).1), ChromeHover::Tab(0));
+        assert_eq!(geo.hit(center(geo.tabs[1].1).0, center(geo.tabs[1].1).1), ChromeHover::Tab(1));
+        let active_close = geo.tabs[1].2.expect("active vertical tab has close button");
+        assert_eq!(geo.hit(center(active_close).0, center(active_close).1), ChromeHover::TabClose(1));
+        assert_eq!(geo.hit(center(geo.tab_audio[0].1).0, center(geo.tab_audio[0].1).1), ChromeHover::TabAudio(1));
+        assert_eq!(geo.hit(center(geo.new_tab).0, center(geo.new_tab).1), ChromeHover::NewTab);
+
+        // 2. Collapsed icon rail: narrow width, expand button, icons + new tab hit-test cleanly.
+        let s_col = make(VerticalTabsMode::Collapsed, true, 0.0, false, ThemeMode::Light);
+        let mut c_col = Canvas::new(1100, 600);
+        let mut geo_col = ChromeGeometry::default();
+        paint_toolbar(&mut c_col, &mut fonts, &mut cache, &s_col, 1.0, &mut geo_col);
+        paint_vertical_tabs_at(&mut c_col, &mut fonts, &mut cache, &s_col, 1.0, metrics.bar_height, metrics.bar_height, 600.0 - metrics.bar_height, 1100.0, &mut geo_col);
+        let col_rect = geo_col.sidebar_rect.expect("collapsed sidebar rect");
+        assert_eq!(col_rect.w, metrics.sidebar_collapsed_w);
+        assert!(geo_col.sidebar_autohide.is_none());
+        let exp_btn = geo_col.sidebar_collapse.expect("expand button in collapsed rail");
+        assert_eq!(geo_col.hit(center(exp_btn).0, center(exp_btn).1), ChromeHover::SidebarCollapse);
+        assert_eq!(geo_col.hit(center(geo_col.new_tab).0, center(geo_col.new_tab).1), ChromeHover::NewTab);
+
+        // 3. AutoHide hidden vs revealed (floating overlay): hidden leaves sidebar_rect=None so page clicks pass through;
+        // revealed sets sidebar_floating=true and shifts geo_y_offset correctly for GPU surface upload.
+        let s_ah_hidden = make(VerticalTabsMode::AutoHide, false, 0.0, false, ThemeMode::Slate);
+        let mut c_ah_h = Canvas::new(16, 556);
+        let mut geo_ah_h = ChromeGeometry::default();
+        paint_vertical_tabs_at(&mut c_ah_h, &mut fonts, &mut cache, &s_ah_hidden, 1.0, 0.0, metrics.bar_height, 556.0, 1100.0, &mut geo_ah_h);
+        assert!(geo_ah_h.sidebar_rect.is_none(), "hidden autohide must not block page clicks");
+        assert!(geo_ah_h.tabs.is_empty());
+
+        let s_ah_open = make(VerticalTabsMode::AutoHide, true, 0.0, true, ThemeMode::Slate);
+        let surf_w = vertical_sidebar_surface_width_px(true, VerticalTabsMode::AutoHide, true, metrics, 1100, 1.0);
+        assert!(surf_w > metrics.sidebar_expanded_w as u32, "floating autohide texture reserves drop-shadow gutter");
+        let mut c_ah_o = Canvas::new(surf_w as usize, 556);
+        let mut geo_ah_o = ChromeGeometry::default();
+        paint_vertical_tabs_at(&mut c_ah_o, &mut fonts, &mut cache, &s_ah_open, 1.0, 0.0, metrics.bar_height, 556.0, 1100.0, &mut geo_ah_o);
+        let float_rect = geo_ah_o.sidebar_rect.expect("revealed autohide rect");
+        assert!(geo_ah_o.sidebar_floating);
+        assert_eq!(float_rect.y, metrics.bar_height, "GPU-style y=0 paint must map geo to window y=toolbar_bottom");
+        assert_eq!(geo_ah_o.tabs.len(), 4);
+
+        // 4. Vertical scrolling with many tabs computes non-zero max_scroll and responds to scroll offset.
+        let many_titles: Vec<String> = (0..25).map(|i| format!("Tab number {i}")).collect();
+        let many_tabs: Vec<TabView> = many_titles
+            .iter()
+            .map(|t| TabView { title: t, pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::None, favicon: None })
+            .collect();
+        let mut s_many = s_exp;
+        s_many.tabs = &many_tabs;
+        let mut c_many = Canvas::new(260, 300);
+        let mut geo_many = ChromeGeometry::default();
+        paint_vertical_tabs_at(&mut c_many, &mut fonts, &mut cache, &s_many, 1.0, 0.0, 44.0, 300.0, 1100.0, &mut geo_many);
+        assert!(geo_many.sidebar_max_scroll > 200.0, "25 tabs in 300px height must overflow vertically: {}", geo_many.sidebar_max_scroll);
+        let first_top_y = geo_many.tabs[0].1.y;
+        s_many.vertical_tab_scroll = 100.0;
+        let mut geo_scrolled = ChromeGeometry::default();
+        paint_vertical_tabs_at(&mut c_many, &mut fonts, &mut cache, &s_many, 1.0, 0.0, 44.0, 300.0, 1100.0, &mut geo_scrolled);
+        assert!(geo_scrolled.tabs[0].0 > 0 || geo_scrolled.tabs[0].1.y < first_top_y, "scrolling must shift visible vertical tabs");
+
+        // 5. sidebar_hash invalidates on mode, reveal, scroll, and close-preview changes; tooltips exist.
+        let h_exp = sidebar_hash(&make(VerticalTabsMode::Expanded, true, 0.0, false, ThemeMode::Dark), 228, 556, 1.0);
+        let h_col = sidebar_hash(&make(VerticalTabsMode::Collapsed, true, 0.0, false, ThemeMode::Dark), 50, 556, 1.0);
+        let h_scr = sidebar_hash(&make(VerticalTabsMode::Expanded, true, 40.0, false, ThemeMode::Dark), 228, 556, 1.0);
+        let h_prv = sidebar_hash(&make(VerticalTabsMode::Expanded, true, 0.0, true, ThemeMode::Dark), 228, 556, 1.0);
+        assert_ne!(h_exp, h_col);
+        assert_ne!(h_exp, h_scr);
+        assert_ne!(h_exp, h_prv);
+        assert!(tooltip_for(ChromeHover::SidebarToggle, &s_col).unwrap().contains("Fäll ut"));
+        assert!(tooltip_for(ChromeHover::SidebarCollapse, &s_col).unwrap().contains("Fäll ut"));
+        assert!(tooltip_for(ChromeHover::SidebarAutoHide, &s_ah_open).unwrap().contains("Fäst"));
     }
 }

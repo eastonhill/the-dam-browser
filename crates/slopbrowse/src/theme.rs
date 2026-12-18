@@ -8,7 +8,7 @@ pub fn hex(c: Color) -> String {
     format!("#{:06x}", c & 0x00ff_ffff)
 }
 
-/// Vertical dimensions of the chrome in CSS pixels for a chosen [`Density`].
+/// Vertical and sidebar dimensions of the chrome in CSS pixels for a chosen [`Density`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
     pub tab_height: f32,
@@ -18,6 +18,9 @@ pub struct Metrics {
     pub field_radius: f32,
     pub tab_radius: f32,
     pub button_w: f32,
+    pub sidebar_expanded_w: f32,
+    pub sidebar_collapsed_w: f32,
+    pub sidebar_row_h: f32,
 }
 
 impl Metrics {
@@ -31,6 +34,9 @@ impl Metrics {
                 field_radius: 9.0,
                 tab_radius: 7.0,
                 button_w: 32.0,
+                sidebar_expanded_w: 228.0,
+                sidebar_collapsed_w: 50.0,
+                sidebar_row_h: 34.0,
             },
             Density::Compact => Metrics {
                 tab_height: 26.0,
@@ -40,6 +46,9 @@ impl Metrics {
                 field_radius: 7.0,
                 tab_radius: 6.0,
                 button_w: 28.0,
+                sidebar_expanded_w: 208.0,
+                sidebar_collapsed_w: 46.0,
+                sidebar_row_h: 30.0,
             },
         }
     }

@@ -1282,13 +1282,14 @@ impl crate::App {
                 }
             }
             query @ (Query::Eval { .. } | Query::Elements { .. } | Query::Pick { .. }) => {
+                let origin = (self.sidebar_docked_width_px(), self.toolbar_height() * self.scale());
                 let script = match &query {
                     Query::Eval { code } => eval_wrapper(code, reply.clone()),
                     Query::Elements { json, .. } => {
-                        let code = elements_script((0.0, self.toolbar_height() * self.scale()), self.page_scale(), &query);
+                        let code = elements_script(origin, self.page_scale(), &query);
                         script_wrapper(&code, reply.clone(), Some(if *json { "application/json; charset=utf-8" } else { "text/plain; charset=utf-8" }))
                     }
-                    _ => script_wrapper(&elements_script((0.0, self.toolbar_height() * self.scale()), self.page_scale(), &query), reply.clone(), Some("text/plain; charset=utf-8")),
+                    _ => script_wrapper(&elements_script(origin, self.page_scale(), &query), reply.clone(), Some("text/plain; charset=utf-8")),
                 };
                 let sent = if let Some(remote) = &self.remote {
                     self.live && remote.send(&slop_ipc::BrowserToRenderer::Eval { code: script }).is_ok()

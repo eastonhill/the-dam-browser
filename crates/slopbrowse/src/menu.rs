@@ -118,6 +118,12 @@ pub enum Command {
     ZoomOut,
     CycleTheme(ThemeMode),
     ToggleDensity(Density),
+    /// Toggle optional vertical tab sidebar (`current` value).
+    ToggleVerticalTabs(bool),
+    /// Collapse/expand the vertical tab sidebar (`current_collapsed` value).
+    ToggleVerticalTabsCollapse(bool),
+    /// Toggle auto-hide mode for the vertical tab sidebar (`current_autohide` value).
+    ToggleVerticalTabsAutoHide(bool),
     Console,
     InspectElement,
     Timings,
@@ -189,6 +195,9 @@ impl Command {
             | Command::HibernateInactiveTabs => Some(Icon::Moon),
             Command::CycleTheme(_) => Some(Icon::Sun),
             Command::ToggleDensity(_) | Command::Page("about:settings") => Some(Icon::Settings),
+            Command::ToggleVerticalTabs(_)
+            | Command::ToggleVerticalTabsCollapse(_)
+            | Command::ToggleVerticalTabsAutoHide(_) => Some(Icon::Sidebar),
             Command::Console | Command::InspectElement => Some(Icon::Console),
             Command::Timings => Some(Icon::Clock),
             Command::ReportBug => Some(Icon::Bug),
@@ -278,6 +287,12 @@ impl Command {
             Command::ZoomOut => "Zooma ut\tCtrl+−".into(),
             Command::CycleTheme(m) => format!("Tema: {}", m.name()),
             Command::ToggleDensity(d) => format!("Täthet: {}", match d { Density::Normal => "Normal", Density::Compact => "Kompakt" }),
+            Command::ToggleVerticalTabs(true) => "Vertikala flikar\tPå".into(),
+            Command::ToggleVerticalTabs(false) => "Vertikala flikar\tAv".into(),
+            Command::ToggleVerticalTabsCollapse(true) => "Fäll ut vertikal flikrad".into(),
+            Command::ToggleVerticalTabsCollapse(false) => "Fäll ihop vertikal flikrad".into(),
+            Command::ToggleVerticalTabsAutoHide(true) => "Dölj vertikal flikrad automatiskt\tPå".into(),
+            Command::ToggleVerticalTabsAutoHide(false) => "Dölj vertikal flikrad automatiskt\tAv".into(),
             Command::Console => "DevTools\tF12".into(),
             Command::InspectElement => "Inspektera\tCtrl+Skift+I".into(),
             Command::Timings => "Laddtider\tF9".into(),
@@ -360,6 +375,7 @@ pub struct TabMenuInfo {
     pub has_closed: bool,
     pub closable_duplicates: usize,
     pub same_domain: Option<(String, usize)>,
+    pub vertical_tabs: bool,
 }
 
 /// What a right click on a tab in the tab strip offers.
@@ -399,6 +415,7 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
     }
     out.push(Command::CopyAllTabsMarkdown);
     out.push(Command::BookmarkAllTabs);
+    out.push(Command::ToggleVerticalTabs(info.vertical_tabs));
     if info.has_closed {
         out.push(Command::ReopenTab);
     }
@@ -407,12 +424,14 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
 
 /// What the browser menu offers. `bookmarked`: whether the page shown is
 /// bookmarked (None: it cannot be).
+#[allow(clippy::too_many_arguments)]
 pub fn app_commands(
     bookmarked: Option<bool>,
     zoom_pct: u32,
     zoom_text_only: bool,
     theme: ThemeMode,
     density: Density,
+    vertical_tabs: bool,
     password_manager: bool,
     update: Option<&crate::update::ReleaseInfo>,
 ) -> Vec<Command> {
@@ -448,6 +467,7 @@ pub fn app_commands(
         Command::Separator,
         Command::CycleTheme(theme),
         Command::ToggleDensity(density),
+        Command::ToggleVerticalTabs(vertical_tabs),
         Command::Page("about:settings"),
         Command::Separator,
         Command::Console,
@@ -601,28 +621,33 @@ mod tests {
         let m = Menu::new(commands, (990.0, 790.0), (1000.0, 800.0), 1.0);
         assert!(m.origin.0 + WIDTH <= 1000.0);
         assert!(m.origin.1 + Menu::total_height(&m.commands) <= 800.0);
-        let app = app_commands(Some(true), 100, false, ThemeMode::Light, Density::Normal, true, None);
+        let app = app_commands(Some(true), 100, false, ThemeMode::Light, Density::Normal, false, true, None);
         assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)) && app.contains(&Command::BookmarkAllTabs) && app.contains(&Command::FillPassword));
         assert!(app.contains(&Command::ZoomRow(100, false)));
         assert!(app.contains(&Command::ToggleTextOnlyZoom(false)));
+        assert!(app.contains(&Command::ToggleVerticalTabs(false)));
+        assert_eq!(Command::ToggleVerticalTabs(false).label(), "Vertikala flikar\tAv");
+        assert_eq!(Command::ToggleVerticalTabs(true).label(), "Vertikala flikar\tPå");
         assert_eq!(Command::ZoomRow(125, false).label(), "Zoom\t125 %");
         assert_eq!(Command::ZoomRow(125, true).label(), "Textzoom\t125 %");
         assert_eq!(Command::ToggleTextOnlyZoom(false).label(), "Zooma endast text\tAv");
         assert_eq!(Command::ToggleTextOnlyZoom(true).label(), "Zooma endast text\tPå");
-        let app_text = app_commands(Some(true), 130, true, ThemeMode::Light, Density::Normal, true, None);
+        let app_text = app_commands(Some(true), 130, true, ThemeMode::Light, Density::Normal, true, true, None);
         assert!(app_text.contains(&Command::ZoomRow(130, true)));
         assert!(app_text.contains(&Command::ToggleTextOnlyZoom(true)));
-        assert!(!app_commands(None, 100, false, ThemeMode::Light, Density::Normal, true, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
-        assert!(app_commands(None, 100, false, ThemeMode::Light, Density::Normal, true, None).contains(&Command::BookmarkAllTabs));
-        let no_pw = app_commands(Some(false), 100, false, ThemeMode::Light, Density::Normal, false, None);
+        assert!(app_text.contains(&Command::ToggleVerticalTabs(true)));
+        assert!(!app_commands(None, 100, false, ThemeMode::Light, Density::Normal, false, true, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
+        assert!(app_commands(None, 100, false, ThemeMode::Light, Density::Normal, false, true, None).contains(&Command::BookmarkAllTabs));
+        let no_pw = app_commands(Some(false), 100, false, ThemeMode::Light, Density::Normal, false, false, None);
         assert!(!no_pw.contains(&Command::FillPassword));
         assert!(no_pw.contains(&Command::Page("about:passwords")));
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");
         assert_eq!(Command::Page("about:bookmarks").label(), "Bokmärken\tCtrl+Skift+O");
         assert_eq!(Command::BookmarkAllTabs.label(), "Bokmärk alla flikar\tCtrl+Skift+D");
-        let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, closable_duplicates: 2, same_domain: Some(("sv.wikipedia.org".into(), 2)) });
+        let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, closable_duplicates: 2, same_domain: Some(("sv.wikipedia.org".into(), 2)), vertical_tabs: false });
         assert!(mid.contains(&Command::CloseTabsLeft(1)) && mid.contains(&Command::CloseTabsRight(1)));
         assert!(mid.contains(&Command::CloseDuplicateTabs(2)));
+        assert!(mid.contains(&Command::ToggleVerticalTabs(false)));
         assert_eq!(Command::CloseDuplicateTabs(1).label(), "Stäng 1 dubblettflik");
         assert_eq!(Command::CloseDuplicateTabs(2).label(), "Stäng 2 dubblettflikar");
         assert_eq!(Command::CloseDuplicateTabs(0).label(), "Stäng dubblettflikar");
@@ -630,9 +655,10 @@ mod tests {
         assert!(mid.contains(&Command::CopyAllTabsMarkdown) && mid.contains(&Command::BookmarkAllTabs));
         assert!(mid.contains(&Command::ToggleMuteTab(1, false)));
         assert!(mid.contains(&Command::CloseSameDomainTabs(1, "sv.wikipedia.org".into(), 2)));
-        let no_dups = tab_commands(TabMenuInfo { tab: 0, pinned: false, muted: false, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None });
+        let no_dups = tab_commands(TabMenuInfo { tab: 0, pinned: false, muted: false, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None, vertical_tabs: true });
+        assert!(no_dups.contains(&Command::ToggleVerticalTabs(true)));
         assert!(!no_dups.contains(&Command::CloseTabsLeft(0)));
         assert!(!no_dups.iter().any(|c| matches!(c, Command::CloseDuplicateTabs(_))));
-        assert!(!tab_commands(TabMenuInfo { tab: 2, pinned: false, muted: true, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None }).contains(&Command::CloseTabsRight(2)));
+        assert!(!tab_commands(TabMenuInfo { tab: 2, pinned: false, muted: true, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None, vertical_tabs: false }).contains(&Command::CloseTabsRight(2)));
     }
 }

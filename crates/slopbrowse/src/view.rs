@@ -1167,6 +1167,48 @@ pub fn paint_page(
     paint_viewport(canvas, fonts, page, images, scaled, scroll_y, scale, (TOOLBAR_HEIGHT * scale) as i32);
 }
 
+/// Paint the page into the canvas starting at device pixel `(left, top)`:
+/// when `left == 0` this delegates directly to [`paint_viewport`] with zero
+/// overhead; when `left > 0` (e.g. a docked vertical tab sidebar), the page is
+/// rendered into a tight `(width - left) × (height - top)` sub-canvas and
+/// blitted at `(left, top)` so every CSS transform, clip, SVG, and mask aligns
+/// identically to an unshifted viewport.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_viewport_at(
+    canvas: &mut Canvas,
+    fonts: &mut FontLibrary,
+    page: &LayoutResult,
+    images: &PageImages,
+    scaled: &mut ScaledImages,
+    scroll_y: f32,
+    scale: f32,
+    left: i32,
+    top: i32,
+) {
+    if left <= 0 {
+        paint_viewport(canvas, fonts, page, images, scaled, scroll_y, scale, top);
+        return;
+    }
+    let left_u = (left as usize).min(canvas.width);
+    let top_u = (top.max(0) as usize).min(canvas.height);
+    let sub_w = canvas.width.saturating_sub(left_u);
+    let sub_h = canvas.height.saturating_sub(top_u);
+    if sub_w == 0 || sub_h == 0 {
+        return;
+    }
+    let mut sub = Canvas::new(sub_w, sub_h);
+    paint_viewport(&mut sub, fonts, page, images, scaled, scroll_y, scale, 0);
+    for r in scaled.placed.values_mut() {
+        r.0 += left;
+        r.1 += top.max(0);
+    }
+    for y in 0..sub_h {
+        let src = &sub.pixels[y * sub_w..(y + 1) * sub_w];
+        let dst = &mut canvas.pixels[(top_u + y) * canvas.width + left_u..(top_u + y) * canvas.width + left_u + sub_w];
+        dst.copy_from_slice(src);
+    }
+}
+
 /// Paint the page into the canvas from device row `top` down: the whole
 /// canvas with `top` 0 (no browser chrome, as `--wpt` compares pages).
 #[allow(clippy::too_many_arguments)]
@@ -5286,10 +5328,15 @@ pub fn paint_selection(canvas: &mut Canvas, rects: &[(f32, f32, f32, f32)], scro
 }
 
 pub fn paint_selection_at(canvas: &mut Canvas, rects: &[(f32, f32, f32, f32)], scroll_y: f32, scale: f32, page_scale: f32, top_css: f32) {
+    paint_selection_at_origin(canvas, rects, scroll_y, scale, page_scale, 0.0, top_css);
+}
+
+pub fn paint_selection_at_origin(canvas: &mut Canvas, rects: &[(f32, f32, f32, f32)], scroll_y: f32, scale: f32, page_scale: f32, left_px: f32, top_css: f32) {
     let top = top_css * scale;
-    canvas.set_clip(Some((0, top as i32, canvas.width as i32, canvas.height as i32 - top as i32)));
+    let lx = left_px.round().max(0.0) as i32;
+    canvas.set_clip(Some((lx, top as i32, (canvas.width as i32 - lx).max(0), canvas.height as i32 - top as i32)));
     for &(x, y, w, h) in rects {
-        let (dx, dy) = (x * page_scale, top + (y - scroll_y) * page_scale);
+        let (dx, dy) = (left_px + x * page_scale, top + (y - scroll_y) * page_scale);
         canvas.blend_rect(dx as i32, dy as i32, (w * page_scale).ceil() as i32, (h * page_scale).ceil() as i32, rgb(51, 144, 255), 90);
     }
     canvas.set_clip(None);
@@ -5298,13 +5345,19 @@ pub fn paint_selection_at(canvas: &mut Canvas, rects: &[(f32, f32, f32, f32)], s
 /// The caret of an editing host: `rect` in page CSS pixels, at least one
 /// device pixel wide.
 pub fn paint_caret_at(canvas: &mut Canvas, rect: [f32; 4], color: (u32, u8), scroll_y: f32, scale: f32, page_scale: f32, top_css: f32) {
+    paint_caret_at_origin(canvas, rect, color, scroll_y, scale, page_scale, 0.0, top_css);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_caret_at_origin(canvas: &mut Canvas, rect: [f32; 4], color: (u32, u8), scroll_y: f32, scale: f32, page_scale: f32, left_px: f32, top_css: f32) {
     let top = top_css * scale;
     let [x, y, w, h] = rect;
-    let (dx, dy) = ((x * page_scale).round(), top + (y - scroll_y) * page_scale);
+    let (dx, dy) = ((left_px + x * page_scale).round(), top + (y - scroll_y) * page_scale);
     if dy + h * page_scale < top || dy > canvas.height as f32 {
         return;
     }
-    canvas.set_clip(Some((0, top as i32, canvas.width as i32, canvas.height as i32 - top as i32)));
+    let lx = left_px.round().max(0.0) as i32;
+    canvas.set_clip(Some((lx, top as i32, (canvas.width as i32 - lx).max(0), canvas.height as i32 - top as i32)));
     let (c, a) = color;
     canvas.blend_rect(dx as i32, dy.round() as i32, ((w * page_scale).round() as i32).max(1), (h * page_scale).round() as i32, rgb((c >> 16) as u8, (c >> 8) as u8, c as u8), a);
     canvas.set_clip(None);
@@ -5316,10 +5369,16 @@ pub fn paint_highlights(canvas: &mut Canvas, matches: &[(f32, f32, f32, f32)], c
 }
 
 pub fn paint_highlights_at(canvas: &mut Canvas, matches: &[(f32, f32, f32, f32)], current: usize, scroll_y: f32, scale: f32, page_scale: f32, top_css: f32) {
+    paint_highlights_at_origin(canvas, matches, current, scroll_y, scale, page_scale, 0.0, top_css);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_highlights_at_origin(canvas: &mut Canvas, matches: &[(f32, f32, f32, f32)], current: usize, scroll_y: f32, scale: f32, page_scale: f32, left_px: f32, top_css: f32) {
     let top = top_css * scale;
-    canvas.set_clip(Some((0, top as i32, canvas.width as i32, canvas.height as i32 - top as i32)));
+    let lx = left_px.round().max(0.0) as i32;
+    canvas.set_clip(Some((lx, top as i32, (canvas.width as i32 - lx).max(0), canvas.height as i32 - top as i32)));
     for (i, &(x, y, w, h)) in matches.iter().enumerate() {
-        let (dx, dy) = (x * page_scale, top + (y - scroll_y) * page_scale);
+        let (dx, dy) = (left_px + x * page_scale, top + (y - scroll_y) * page_scale);
         if dy + h * page_scale < top || dy > canvas.height as f32 {
             continue;
         }

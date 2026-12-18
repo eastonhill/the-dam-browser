@@ -739,6 +739,20 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
     html.push_str("</div>");
     html.push_str(&format!(
         "<div class=cols>\
+         <div class=field><div class=field-title>Flikrad</div>\
+         <select name=vertical_tabs><option value=off{}>Horisontell (högst upp)</option><option value=on{}>Vertikal (sidopanel till vänster)</option></select>\
+         <p>Valfritt sidofält som ger mer vertikal plats och översikt vid många flikar (<code>Ctrl+Skift+S</code>).</p></div>\
+         <div class=field><div class=field-title>Vertikal sidopanel</div><select name=vertical_tabs_mode>",
+        if !s.vertical_tabs { " selected" } else { "" },
+        if s.vertical_tabs { " selected" } else { "" },
+    ));
+    for m in settings::VerticalTabsMode::ALL {
+        let sel = if m == s.vertical_tabs_mode { " selected" } else { "" };
+        html.push_str(&format!("<option value={}{sel}>{}</option>", m.key(), m.name()));
+    }
+    html.push_str("</select><p>Gäller när vertikala flikar är aktiverade — kan även fällas ihop direkt i sidofältet.</p></div></div>");
+    html.push_str(&format!(
+        "<div class=cols>\
          <div class=field><div class=field-title>Smart mörkt läge för ljusa sajter</div>\
          <select name=smart_dark><option value=off{}>Avstängd (följ sajtens eget tema)</option><option value=on{}>På (mörka färger utan att invertera bilder/video)</option></select></div>\
          <div class=field><div class=field-title>Laddningsstatistik i verktygsfältet</div>\

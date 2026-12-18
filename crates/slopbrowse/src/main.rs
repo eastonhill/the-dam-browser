@@ -1733,24 +1733,44 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
             }
         };
     }
-    let toolbar_h: f32 = if no_chrome { 0.0 } else { view::TOOLBAR_HEIGHT };
-    let viewport_h: f32 = (height as f32 - toolbar_h).max(1.0);
-    let started = Instant::now();
-    // SLOP_WINDOW_LOAD=1: load as the window does (pictures, backgrounds, web fonts and
-    // iframes left for later, timers cut short), to time when it shows the page.
-    let window = std::env::var_os("SLOP_WINDOW_LOAD").is_some();
-    let wait = if window { Wait::None } else { offscreen_wait() };
-    let how = LoadOptions { reload: false, scripts, viewport: (width as f32, viewport_h), post: None, wait, frames: true, window, progress: None, preview: None, video_threads: false, initiator: None, frame: false, hard: false };
-    let client = cli_client();
-    let mut console = Vec::new();
     let settings = settings::Settings::load();
+    let env_vertical = std::env::var("SLOP_VERTICAL_TABS").ok();
+    let (vertical_tabs, vertical_tabs_mode, sidebar_revealed) = match env_vertical.as_deref() {
+        Some("off" | "0" | "false") => (false, settings.vertical_tabs_mode, false),
+        Some("autohide-hidden") => (true, settings::VerticalTabsMode::AutoHide, false),
+        Some(v) => {
+            let mode = settings::VerticalTabsMode::from_key(v).unwrap_or(settings::VerticalTabsMode::Expanded);
+            (true, mode, true)
+        }
+        None => (settings.vertical_tabs, settings.vertical_tabs_mode, settings.vertical_tabs_mode != settings::VerticalTabsMode::AutoHide),
+    };
     let theme_mode = match std::env::var("SLOP_THEME").ok().as_deref() {
         Some(k) => settings::ThemeMode::from_key(k).unwrap_or(settings.theme),
         None => settings.theme,
     };
     let theme = theme::Theme::for_mode(theme_mode);
     slop_css::media::set_prefers_dark(theme.is_dark);
-    let metrics = theme::Metrics::for_density(settings.density);
+    let mut metrics = theme::Metrics::for_density(settings.density);
+    if vertical_tabs {
+        metrics.tab_height = 0.0;
+        metrics.total_height = metrics.bar_height;
+    }
+    let toolbar_h: f32 = if no_chrome { 0.0 } else { metrics.total_height };
+    let left_w: f32 = if no_chrome || !vertical_tabs || vertical_tabs_mode == settings::VerticalTabsMode::AutoHide {
+        0.0
+    } else {
+        chrome::vertical_sidebar_panel_width_css(true, vertical_tabs_mode, sidebar_revealed, metrics, width as f32)
+    };
+    let viewport_w: f32 = (width as f32 - left_w).max(1.0);
+    let viewport_h: f32 = (height as f32 - toolbar_h).max(1.0);
+    let started = Instant::now();
+    // SLOP_WINDOW_LOAD=1: load as the window does (pictures, backgrounds, web fonts and
+    // iframes left for later, timers cut short), to time when it shows the page.
+    let window = std::env::var_os("SLOP_WINDOW_LOAD").is_some();
+    let wait = if window { Wait::None } else { offscreen_wait() };
+    let how = LoadOptions { reload: false, scripts, viewport: (viewport_w, viewport_h), post: None, wait, frames: true, window, progress: None, preview: None, video_threads: false, initiator: None, frame: false, hard: false };
+    let client = cli_client();
+    let mut console = Vec::new();
     let env_text_zoom = env_text_zoom();
     if let Some(tz) = env_text_zoom {
         script::set_text_zoom(tz);
@@ -1776,13 +1796,13 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     register_fonts(&mut fonts, &page);
     let t = Instant::now();
     let tz = env_text_zoom.unwrap_or(1.0);
-    let layout = slop_style::with_text_zoom(tz, || page.render(&mut fonts, width as f32, viewport_h, 1.0, None));
+    let layout = slop_style::with_text_zoom(tz, || page.render(&mut fonts, viewport_w, viewport_h, 1.0, None));
     let rendered = t.elapsed();
     // SLOP_BENCH=n: style and lay out n more times, for profiling and timing.
     if let Some(n) = std::env::var("SLOP_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
         let t = Instant::now();
         for _ in 0..n {
-            std::hint::black_box(slop_style::with_text_zoom(tz, || page.render(&mut fonts, width as f32, viewport_h, 1.0, None)));
+            std::hint::black_box(slop_style::with_text_zoom(tz, || page.render(&mut fonts, viewport_w, viewport_h, 1.0, None)));
         }
         eprintln!("bench: {:.1} ms per style + layout ({n} runs)", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
     }
@@ -1800,16 +1820,17 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     let pictures = view::PageImages { styles: layout.styles.as_ref(), ..page.pictures() };
     let scroll_y = scroll_y.clamp(0.0, (layout.height - viewport_h).max(0.0));
     let t = Instant::now();
-    view::paint_viewport(&mut canvas, &mut fonts, &layout, &pictures, &mut view::ScaledImages::default(), scroll_y, 1.0, toolbar_h as i32);
+    view::paint_viewport_at(&mut canvas, &mut fonts, &layout, &pictures, &mut view::ScaledImages::default(), scroll_y, 1.0, left_w.round() as i32, toolbar_h.round() as i32);
     let cpu_paint = t.elapsed();
     if std::env::var_os("SLOP_TIMING").is_some() {
         eprintln!("paint: {:.1} ms", cpu_paint.as_secs_f64() * 1000.0);
     }
     if gpu {
-        let top_px = if no_chrome { 0 } else { gpu_view::toolbar_height_px(1.0) };
+        let top_px = if no_chrome { 0 } else { toolbar_h.round() as i32 };
         let tg = Instant::now();
         match gpu_view::GpuState::new_headless(width, height) {
             Ok(mut gpu) => {
+                gpu.viewport_left_px = left_w.round() as i32;
                 let stats = gpu.render_browser_frame(
                     width,
                     height,
@@ -1898,13 +1919,22 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
             theme,
             metrics,
             gpu_loading_overlay: false,
+            vertical_tabs,
+            vertical_tabs_mode,
+            sidebar_revealed,
+            vertical_tab_scroll: 0.0,
         };
         chrome::paint_toolbar(&mut canvas, &mut fonts, &mut cache, &state, 1.0, &mut geo);
+        if vertical_tabs {
+            let top_px = metrics.total_height.round();
+            let panel_h = (height as f32 - top_px).max(0.0);
+            chrome::paint_vertical_tabs_at(&mut canvas, &mut fonts, &mut cache, &state, 1.0, top_px, top_px, panel_h, width as f32, &mut geo);
+        }
         // SLOP_SHOW_MENU=1: with the browser menu open.
         if std::env::var_os("SLOP_SHOW_MENU").is_some() {
             let menu_zoom_pct = (env_text_zoom.unwrap_or(1.0) * 100.0).round() as u32;
             let menu_text_only = env_text_zoom.is_some() || settings.zoom_text_only;
-            let commands = menu::app_commands(Some(false), menu_zoom_pct, menu_text_only, theme_mode, settings.density, settings.password_manager, fake_update.as_ref());
+            let commands = menu::app_commands(Some(false), menu_zoom_pct, menu_text_only, theme_mode, settings.density, vertical_tabs, settings.password_manager, fake_update.as_ref());
             let m = menu::Menu::new(commands, (width as f32 - 4.0, metrics.total_height - 2.0), (width as f32, height as f32), 1.0);
             chrome::paint_menu(&mut canvas, &mut fonts, &mut cache, &m, Some(3), (0.0, 0.0), &theme, 1.0);
         }
@@ -5399,6 +5429,13 @@ struct App {
     address_drag: bool,
     /// Tab strip press/drag state (tracks reordering and click-active-tab scroll-to-top).
     tab_click: smooth_scroll::TabBarClick,
+    /// Vertical tab list scroll offset in CSS pixels.
+    vertical_tab_scroll: f32,
+    /// Whether the vertical tab sidebar is currently hover/toggle-revealed in `AutoHide` mode.
+    sidebar_autohide_open: bool,
+    /// Whether the `AutoHide` overlay was explicitly toggled open by clicking the toolbar button
+    /// (stays open until toggled again or the user clicks the page).
+    sidebar_autohide_locked: bool,
     /// The context menu, while it is open, and the row under the mouse.
     menu: Option<menu::Menu>,
     menu_hover: Option<usize>,
@@ -5582,6 +5619,7 @@ struct PaintKey {
     scale: u32,
     zoom: u32,
     text_only_zoom: bool,
+    left_px: i32,
     scroll_y: u32,
     navigation: u64,
     tab: usize,
@@ -5904,6 +5942,9 @@ impl App {
             address_geometry: view::AddressGeometry::default(),
             address_drag: false,
             tab_click: smooth_scroll::TabBarClick::default(),
+            vertical_tab_scroll: 0.0,
+            sidebar_autohide_open: false,
+            sidebar_autohide_locked: false,
             menu: None,
             menu_hover: None,
             visits: profile::History::load(),
@@ -6017,6 +6058,9 @@ impl App {
             m.tab_height = 0.0;
             m.bar_height = 0.0;
             m.total_height = 0.0;
+        } else if self.settings.vertical_tabs {
+            m.tab_height = 0.0;
+            m.total_height = m.bar_height;
         }
         m
     }
@@ -6027,6 +6071,157 @@ impl App {
 
     fn tab_height(&self) -> f32 {
         self.metrics().tab_height
+    }
+
+    fn window_size_px(&self) -> (f32, f32) {
+        self.surface
+            .as_ref()
+            .map(|surf| {
+                let sz = surf.window.inner_size();
+                (sz.width.max(1) as f32, sz.height.max(1) as f32)
+            })
+            .unwrap_or((self.canvas.width.max(1) as f32, self.canvas.height.max(1) as f32))
+    }
+
+    /// True when the vertical tab sidebar is currently visible on screen.
+    fn sidebar_is_revealed(&self) -> bool {
+        if self.fullscreen || !self.settings.vertical_tabs {
+            return false;
+        }
+        match self.settings.vertical_tabs_mode {
+            settings::VerticalTabsMode::Expanded | settings::VerticalTabsMode::Collapsed => true,
+            settings::VerticalTabsMode::AutoHide => self.sidebar_autohide_open || self.sidebar_autohide_locked,
+        }
+    }
+
+    /// Width in CSS px reserved on the left by a docked vertical tab sidebar
+    /// (`0.0` for horizontal tabs, fullscreen, or `AutoHide`).
+    fn sidebar_docked_width_css(&self) -> f32 {
+        if self.fullscreen || !self.settings.vertical_tabs || self.settings.vertical_tabs_mode == settings::VerticalTabsMode::AutoHide {
+            return 0.0;
+        }
+        let s = self.scale().max(0.1);
+        let (win_w, _) = self.window_size_px();
+        chrome::vertical_sidebar_panel_width_css(true, self.settings.vertical_tabs_mode, true, self.metrics(), win_w / s)
+    }
+
+    /// Width in device px reserved on the left by a docked vertical tab sidebar.
+    fn sidebar_docked_width_px(&self) -> f32 {
+        (self.sidebar_docked_width_css() * self.scale()).round()
+    }
+
+    /// True when window pixel `(x, y)` lies over browser chrome (top toolbar or
+    /// visible vertical tab sidebar).
+    fn point_in_chrome(&self, x: f32, y: f32) -> bool {
+        y < self.toolbar_height() * self.scale()
+            || self.chrome_geo.sidebar_rect.is_some_and(|r| r.contains(x, y))
+    }
+
+    /// Keep the active regular tab visible inside the vertical sidebar scroll viewport.
+    fn ensure_active_vertical_tab_visible(&mut self) {
+        if !self.settings.vertical_tabs || self.pinned {
+            return;
+        }
+        let Some(list_rect) = self.chrome_geo.sidebar_tab_list_rect else { return };
+        let s = self.scale().max(0.1);
+        let list_h = list_rect.h / s;
+        if list_h <= 1.0 {
+            return;
+        }
+        let row_h = self.metrics().sidebar_row_h;
+        let step = row_h + 3.0;
+        let regular_pos = (0..self.tabs.len())
+            .filter(|&i| !self.tab_pinned(i))
+            .position(|i| i == self.active);
+        let Some(pos) = regular_pos else { return };
+        let item_top = 2.0 + pos as f32 * step;
+        let item_bot = item_top + row_h;
+        if item_top < self.vertical_tab_scroll {
+            self.vertical_tab_scroll = item_top.max(0.0);
+        } else if item_bot > self.vertical_tab_scroll + list_h {
+            self.vertical_tab_scroll = (item_bot - list_h).max(0.0);
+        }
+    }
+
+    /// Propagate a vertical-tabs enable/mode change to viewport size, layout,
+    /// GPU scene, and remote renderers.
+    fn apply_vertical_tabs_change(&mut self) {
+        self.sidebar_autohide_open = false;
+        self.sidebar_autohide_locked = false;
+        self.chrome_hover = chrome::ChromeHover::None;
+        if let Some(Surface { presenter: Presenter::Gpu(gpu), .. }) = &mut self.surface {
+            gpu.invalidate_scene();
+        }
+        self.sync_remote_viewport();
+        let (w, h) = self.remote_viewport_px();
+        let scale = self.scale();
+        let text_only_zoom = self.settings.zoom_text_only;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i == self.active {
+                continue;
+            }
+            t.layout = None;
+            t.layout_dirty = LayoutDirty::Full;
+            if let Some(remote) = &t.remote {
+                let _ = remote.send(&slop_ipc::BrowserToRenderer::Resize {
+                    width_px: w,
+                    height_px: h,
+                    scale,
+                    zoom: t.zoom,
+                    text_only_zoom,
+                });
+            }
+        }
+        self.ensure_active_vertical_tab_visible();
+        self.sync_devtools_viewport();
+        self.request_redraw();
+    }
+
+    fn toggle_vertical_tabs(&mut self) {
+        self.settings.vertical_tabs = !self.settings.vertical_tabs;
+        self.settings.save();
+        self.apply_vertical_tabs_change();
+        self.show_toast(if self.settings.vertical_tabs {
+            "Vertikala flikar på (Ctrl+Skift+S)"
+        } else {
+            "Horisontella flikar"
+        });
+    }
+
+    fn toggle_vertical_tabs_collapse(&mut self) {
+        if !self.settings.vertical_tabs {
+            self.settings.vertical_tabs = true;
+            self.settings.vertical_tabs_mode = settings::VerticalTabsMode::Collapsed;
+        } else {
+            self.settings.vertical_tabs_mode = match self.settings.vertical_tabs_mode {
+                settings::VerticalTabsMode::Collapsed => settings::VerticalTabsMode::Expanded,
+                settings::VerticalTabsMode::Expanded | settings::VerticalTabsMode::AutoHide => settings::VerticalTabsMode::Collapsed,
+            };
+        }
+        self.settings.save();
+        self.apply_vertical_tabs_change();
+        self.show_toast(match self.settings.vertical_tabs_mode {
+            settings::VerticalTabsMode::Collapsed => "Sidopanel ihopfälld (bara ikoner)",
+            _ => "Sidopanel utfälld",
+        });
+    }
+
+    fn toggle_vertical_tabs_autohide(&mut self) {
+        if !self.settings.vertical_tabs {
+            self.settings.vertical_tabs = true;
+            self.settings.vertical_tabs_mode = settings::VerticalTabsMode::AutoHide;
+        } else {
+            self.settings.vertical_tabs_mode = match self.settings.vertical_tabs_mode {
+                settings::VerticalTabsMode::AutoHide => settings::VerticalTabsMode::Expanded,
+                _ => settings::VerticalTabsMode::AutoHide,
+            };
+        }
+        self.settings.save();
+        self.apply_vertical_tabs_change();
+        self.show_toast(match self.settings.vertical_tabs_mode {
+            settings::VerticalTabsMode::AutoHide => "Vertikal flikrad: dölj automatiskt (hovra vänsterkant)",
+            _ => "Vertikal flikrad fäst",
+        });
     }
 
     fn any_tab_loading(&self) -> bool {
@@ -6510,6 +6705,7 @@ impl App {
             self.navigate(url, false);
         }
         self.sync_devtools_viewport();
+        self.ensure_active_vertical_tab_visible();
         if self.devtools.open {
             self.devtools.on_navigation();
             self.devtools_refresh_all();
@@ -7004,6 +7200,7 @@ impl App {
             has_closed: !self.closed.is_empty(),
             closable_duplicates,
             same_domain,
+            vertical_tabs: self.settings.vertical_tabs,
         }
     }
 
@@ -7642,6 +7839,9 @@ impl App {
             menu::Command::ToggleTextOnlyZoom(self.settings.zoom_text_only),
             menu::Command::CycleTheme(self.settings.theme),
             menu::Command::ToggleDensity(self.settings.density),
+            menu::Command::ToggleVerticalTabs(self.settings.vertical_tabs),
+            menu::Command::ToggleVerticalTabsCollapse(self.settings.vertical_tabs_mode == settings::VerticalTabsMode::Collapsed),
+            menu::Command::ToggleVerticalTabsAutoHide(self.settings.vertical_tabs_mode == settings::VerticalTabsMode::AutoHide),
             menu::Command::Console,
             menu::Command::Timings,
             menu::Command::ReportBug,
@@ -7926,7 +8126,7 @@ impl App {
                 }
                 cmds
             }
-            _ if y < self.toolbar_height() * s => return,
+            _ if self.point_in_chrome(x, y) => return,
             _ => {
                 let link = self.hovered_link_url();
                 let (_, selected) = self.selected();
@@ -7952,6 +8152,7 @@ impl App {
                 self.settings.zoom_text_only,
                 self.settings.theme,
                 self.settings.density,
+                self.settings.vertical_tabs,
                 self.settings.password_manager,
                 self.available_update.as_ref(),
             ),
@@ -8193,6 +8394,9 @@ impl App {
                 self.apply_theme_and_density();
                 self.show_toast(label);
             }
+            C::ToggleVerticalTabs(_) => self.toggle_vertical_tabs(),
+            C::ToggleVerticalTabsCollapse(_) => self.toggle_vertical_tabs_collapse(),
+            C::ToggleVerticalTabsAutoHide(_) => self.toggle_vertical_tabs_autohide(),
             C::Console => {
                 self.toggle_devtools(None);
             }
@@ -9071,7 +9275,15 @@ impl App {
                     }
                     Some(_) => {}
                     None => {
-                        let (zoom, old_text_only, blocking, old_theme, old_density) = (self.settings.zoom, self.settings.zoom_text_only, self.settings.adblock, self.settings.theme, self.settings.density);
+                        let (zoom, old_text_only, blocking, old_theme, old_density, old_vtabs, old_vmode) = (
+                            self.settings.zoom,
+                            self.settings.zoom_text_only,
+                            self.settings.adblock,
+                            self.settings.theme,
+                            self.settings.density,
+                            self.settings.vertical_tabs,
+                            self.settings.vertical_tabs_mode,
+                        );
                         self.settings.apply_form(query);
                         self.settings.save();
                         self.client.set_send_gpc(self.settings.send_gpc);
@@ -9097,6 +9309,9 @@ impl App {
                         }
                         if self.settings.theme != old_theme || self.settings.density != old_density {
                             self.apply_theme_and_density();
+                        }
+                        if self.settings.vertical_tabs != old_vtabs || self.settings.vertical_tabs_mode != old_vmode || self.settings.density != old_density {
+                            self.apply_vertical_tabs_change();
                         }
                         // A new default zoom applies to the tabs still at the old one.
                         if self.settings.zoom != zoom {
@@ -9728,9 +9943,13 @@ impl App {
 
     /// The element under the mouse pointer.
     fn element_under_cursor(&self) -> Option<slop_html::NodeId> {
+        if self.point_in_chrome(self.cursor.0, self.cursor.1) {
+            return None;
+        }
         let (s, ps) = (self.scale(), self.page_scale());
-        let (x, y) = (self.cursor.0 / ps, (self.cursor.1 - self.toolbar_height() * s) / ps);
-        if y < 0.0 {
+        let left = self.sidebar_docked_width_px();
+        let (x, y) = ((self.cursor.0 - left) / ps, (self.cursor.1 - self.toolbar_height() * s) / ps);
+        if x < 0.0 || y < 0.0 {
             return None;
         }
         let (_, layout) = self.layout.as_ref()?;
@@ -9781,7 +10000,8 @@ impl App {
         }
         let (_, layout) = self.layout.as_ref()?;
         let (s, ps) = (self.scale(), self.page_scale());
-        let (x, y) = (self.cursor.0 / ps, (self.cursor.1 - self.toolbar_height() * s) / ps);
+        let left = self.sidebar_docked_width_px();
+        let (x, y) = ((self.cursor.0 - left) / ps, (self.cursor.1 - self.toolbar_height() * s) / ps);
         // The iframe's box: among the fixed boxes (viewport coordinates) or the page's.
         let (bx, by) = layout
             .fixed_boxes
@@ -9797,13 +10017,14 @@ impl App {
     /// The cursor in page coordinates.
     fn page_point(&self) -> (f32, f32) {
         let (s, ps) = (self.scale(), self.page_scale());
-        (self.cursor.0 / ps, (self.cursor.1 - self.toolbar_height() * s) / ps + self.scroll_y)
+        let left = self.sidebar_docked_width_px();
+        ((self.cursor.0 - left) / ps, (self.cursor.1 - self.toolbar_height() * s) / ps + self.scroll_y)
     }
 
     /// Like page_point, but relative to the renderer viewport, including
     /// the inverse of any temporary projection used during fullscreen.
     fn remote_point(&self) -> (f32, f32) {
-        let x = self.cursor.0;
+        let x = self.cursor.0 - self.sidebar_docked_width_px();
         let y = self.cursor.1 - self.toolbar_height() * self.scale();
         let (x, y) = self.fullscreen_fit.map_or((x, y), |fit| fit.unproject(x, y));
         (x / self.page_scale(), y / self.page_scale())
@@ -10242,7 +10463,7 @@ impl App {
             .and_then(|(_, l)| {
                 let ps = self.page_scale();
                 l.boxes.iter().find(|b| b.node == node).map(|b| {
-                    let x = b.x * ps;
+                    let x = self.sidebar_docked_width_px() + b.x * ps;
                     let y = (b.y + b.h - self.scroll_y) * ps + self.toolbar_height() * s;
                     (x, y)
                 })
@@ -10665,6 +10886,7 @@ impl App {
     fn remote_viewport_px(&self) -> (u32, u32) {
         let s = self.scale();
         let top_px = (self.toolbar_height() * s).round().max(0.0) as u32;
+        let left_px = self.sidebar_docked_width_px().round().max(0.0) as u32;
         let (win_w, win_h) = self
             .surface
             .as_ref()
@@ -10674,7 +10896,7 @@ impl App {
             })
             .unwrap_or((self.canvas.width.max(1) as u32, self.canvas.height.max(1) as u32));
         let (inset_r, inset_b) = self.devtools.viewport_insets_px(win_w as f32, win_h as f32, self.toolbar_height(), s);
-        let w = win_w.saturating_sub(inset_r.round().max(0.0) as u32).max(1);
+        let w = win_w.saturating_sub(left_px).saturating_sub(inset_r.round().max(0.0) as u32).max(1);
         let h = win_h.saturating_sub(top_px).saturating_sub(inset_b.round().max(0.0) as u32).max(1);
         (w, h)
     }
@@ -11392,9 +11614,10 @@ impl App {
 
     fn viewport_css(&self) -> (f32, f32) {
         let (s, ps) = (self.scale(), self.page_scale());
+        let left_px = self.sidebar_docked_width_px();
         let (inset_r, inset_b) = self.devtools_insets_px();
         (
-            (self.canvas.width as f32 - inset_r).max(1.0) / ps,
+            (self.canvas.width as f32 - left_px - inset_r).max(1.0) / ps,
             (self.canvas.height as f32 - self.toolbar_height() * s - inset_b).max(1.0) / ps,
         )
     }
@@ -11589,14 +11812,18 @@ impl App {
 
     /// The link element under the mouse pointer, if any.
     fn link_under_cursor(&self) -> Option<slop_html::NodeId> {
+        let (x, y) = self.cursor;
+        if self.point_in_chrome(x, y) {
+            return None;
+        }
         let (s, ps) = (self.scale(), self.page_scale());
         let top = self.toolbar_height() * s;
-        let (x, y) = self.cursor;
-        if y < top {
+        let left = self.sidebar_docked_width_px();
+        if x < left || y < top {
             return None;
         }
         let (_, layout) = self.layout.as_ref()?;
-        layout.link_at_viewport(x / ps, (y - top) / ps, self.scroll_y)
+        layout.link_at_viewport((x - left) / ps, (y - top) / ps, self.scroll_y)
     }
 
     /// The pointer and modifier keys now, for a UI event; `buttons` held.
@@ -11632,10 +11859,11 @@ impl App {
     /// Dropping moves here instead could leave :hover on the previous card
     /// indefinitely when the user stopped inside the frame interval.
     fn pointer_moved(&mut self, was_on_page: bool) {
+        let in_chrome = self.point_in_chrome(self.cursor.0, self.cursor.1);
         if let Some(remote) = &self.remote {
             let (x_css, y_css) = self.remote_point();
             let buttons = u16::from(self.press.is_some());
-            let (x_css, y_css) = if y_css < 0.0 {
+            let (x_css, y_css) = if in_chrome || x_css < 0.0 || y_css < 0.0 {
                 if !was_on_page && !self.remote_hovered {
                     return;
                 }
@@ -11651,7 +11879,7 @@ impl App {
             }
             return;
         }
-        if !self.live || self.cursor.1 < self.toolbar_height() * self.scale() {
+        if !self.live || in_chrome {
             return;
         }
         let node = self.element_under_cursor();
@@ -11752,7 +11980,7 @@ impl App {
             return;
         }
         if self.zapper_mode {
-            let over_page = self.cursor.1 >= self.toolbar_height() * self.scale();
+            let over_page = !self.point_in_chrome(self.cursor.0, self.cursor.1);
             self.set_cursor(if over_page { CursorIcon::Crosshair } else { CursorIcon::Default });
             self.request_redraw();
             return;
@@ -12110,6 +12338,7 @@ impl App {
             Key::Character(c) if alt && !ctrl && c.eq_ignore_ascii_case("f") => return self.start_link_hints(),
             Key::Character(c) if alt && !ctrl && c.eq_ignore_ascii_case("p") => return self.toggle_pip(),
             Key::Character(c) if ctrl && alt && c.eq_ignore_ascii_case("s") => return self.toggle_split_view(None),
+            Key::Character(c) if ctrl && shift && !alt && c.eq_ignore_ascii_case("s") => return self.toggle_vertical_tabs(),
             // F6 moves the keyboard between the address field and the page.
             Key::Named(NamedKey::F6) if self.editing => return self.stop_editing(),
             Key::Named(NamedKey::F6) => return self.begin_editing(),
@@ -12428,7 +12657,8 @@ impl App {
         // Only videos moved on since the canvas was painted whole: repaint
         // their rectangles (everything there, in order, so what is drawn
         // over a video stays over it), not the page.
-        let paint_key = PaintKey { size: (width, height), scale: scale.to_bits(), zoom: self.zoom.to_bits(), text_only_zoom: self.settings.zoom_text_only, scroll_y: self.scroll_y.to_bits(), navigation: self.navigation, tab: self.active };
+        let left_px = self.sidebar_docked_width_px().round() as i32;
+        let paint_key = PaintKey { size: (width, height), scale: scale.to_bits(), zoom: self.zoom.to_bits(), text_only_zoom: self.settings.zoom_text_only, left_px, scroll_y: self.scroll_y.to_bits(), navigation: self.navigation, tab: self.active };
         let edit_overlay = self.edit_overlay();
         self.fullscreen_fit = None;
         // GPU presentation path: render the page directly on the GPU, caching
@@ -12439,6 +12669,7 @@ impl App {
             let top_css = metrics.total_height;
             let top_px = (top_css * scale).round() as i32;
             let top_h = top_px.max(0) as u32;
+            let sidebar_revealed = self.sidebar_is_revealed();
             let titles: Vec<String> = (0..self.tabs.len()).map(|i| self.tab_title(i)).collect();
             let dup_analysis = self.duplicate_analysis();
             let tab_views: Vec<chrome::TabView> = (0..self.tabs.len())
@@ -12490,6 +12721,10 @@ impl App {
                 theme,
                 metrics,
                 gpu_loading_overlay: true,
+                vertical_tabs: !self.fullscreen && self.settings.vertical_tabs,
+                vertical_tabs_mode: self.settings.vertical_tabs_mode,
+                sidebar_revealed,
+                vertical_tab_scroll: self.vertical_tab_scroll,
             };
             let tb_hash = chrome::chrome_hash(&chrome_state, width, scale);
             let cached_tb = if top_h == 0 {
@@ -12505,6 +12740,44 @@ impl App {
                     self.address_geometry = self.chrome_geo.address;
                 }
                 c
+            };
+            let sb_surf_w = chrome::vertical_sidebar_surface_width_px(
+                chrome_state.vertical_tabs,
+                chrome_state.vertical_tabs_mode,
+                chrome_state.sidebar_revealed,
+                metrics,
+                width,
+                scale,
+            );
+            let sb_surf_h = height.saturating_sub(top_h);
+            let sb_hash = if sb_surf_w > 0 && sb_surf_h > 0 {
+                chrome::sidebar_hash(&chrome_state, sb_surf_w, sb_surf_h, scale)
+            } else {
+                0
+            };
+            let (cached_sb, sb_rgba) = if sb_surf_w == 0 || sb_surf_h == 0 {
+                if chrome_state.vertical_tabs {
+                    self.chrome_geo.sidebar_rect = None;
+                    self.chrome_geo.sidebar_collapse = None;
+                    self.chrome_geo.sidebar_autohide = None;
+                }
+                (None, None)
+            } else {
+                let c = match &self.surface {
+                    Some(Surface { presenter: Presenter::Gpu(gpu), .. }) => gpu.cached_sidebar(sb_hash, sb_surf_w, sb_surf_h),
+                    _ => None,
+                };
+                if c.is_some() {
+                    (c, None)
+                } else {
+                    let fonts = &mut self.fonts;
+                    let cache = &mut self.chrome_cache;
+                    let geo = &mut self.chrome_geo;
+                    let rgba = gpu_view::rasterize_chrome_overlay(sb_surf_w as usize, sb_surf_h as usize, |c| {
+                        chrome::paint_vertical_tabs_at(c, fonts, cache, &chrome_state, scale, 0.0, top_px as f32, sb_surf_h as f32, width as f32, geo);
+                    });
+                    (None, Some(rgba))
+                }
             };
 
             let hovered_url = self.status_text();
@@ -12720,6 +12993,15 @@ impl App {
                 } else {
                     cached_tb.or_else(|| gpu.upload_toolbar(&self.canvas, top_h, tb_hash).ok().flatten())
                 };
+                let sidebar_tex = if sb_surf_w == 0 || sb_surf_h == 0 {
+                    None
+                } else {
+                    cached_sb.or_else(|| {
+                        sb_rgba
+                            .as_deref()
+                            .and_then(|rgba| gpu.upload_sidebar_rgba(sb_surf_w, sb_surf_h, rgba, sb_hash).ok().flatten())
+                    })
+                };
                 let overlay_tex = overlay_rgba.as_deref().and_then(|rgba| gpu.upload_overlay(width, height, rgba).ok().flatten());
                 let spinners: Vec<[f32; 4]> = self.chrome_geo.loading_spinners.iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
                 let angle_rad = (self.spinner_origin.elapsed().as_secs_f32() * std::f32::consts::TAU * 1.1) % std::f32::consts::TAU;
@@ -12730,6 +13012,8 @@ impl App {
                     accent_rgb: theme.accent,
                 });
                 gpu.edit_overlay = edit_overlay.clone();
+                gpu.viewport_left_px = left_px;
+                gpu.active_sidebar = sidebar_tex;
                 gpu.viewport_insets = (dt_inset_r, dt_inset_b);
                 let res = if let Some(remote) = &self.remote {
                     let pid = remote.pid();
@@ -12865,17 +13149,18 @@ impl App {
         }
         if let Some(remote) = &self.remote {
             let top_px = ((top_css * scale) as i32).max(0) as usize;
+            let left_u = left_px.max(0) as usize;
             if let Ok(surf) = remote.surface.lock() {
-                surf.blit_to_canvas(&mut self.canvas, top_px);
+                surf.blit_to_canvas_at(&mut self.canvas, left_u, top_px);
             }
             for comp in remote.oopif_composites() {
                 if let Ok(child_surf) = comp.surface.lock() {
-                    child_surf.blit_oopif_to_canvas(&mut self.canvas, top_px, comp.rect, comp.clip);
+                    child_surf.blit_oopif_to_canvas_at(&mut self.canvas, left_u, top_px, comp.rect, comp.clip);
                 }
             }
-            view::paint_selection_at(&mut self.canvas, &edit_overlay.selection, self.scroll_y, scale, page_scale, top_css);
+            view::paint_selection_at_origin(&mut self.canvas, &edit_overlay.selection, self.scroll_y, scale, page_scale, left_px as f32, top_css);
             if let Some((rect, color)) = edit_overlay.caret {
-                view::paint_caret_at(&mut self.canvas, rect, color, self.scroll_y, scale, page_scale, top_css);
+                view::paint_caret_at_origin(&mut self.canvas, rect, color, self.scroll_y, scale, page_scale, left_px as f32, top_css);
             }
             if self.remote_doc_height > 0.0 {
                 let active = self.scrollbar_grab.is_some() || view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, scale) && self.cursor.1 > top_css * scale;
@@ -12884,15 +13169,15 @@ impl App {
         } else if let (Some((_, layout)), Some(page)) = (&self.layout, &self.page) {
             let pictures = view::PageImages { styles: layout.styles.as_ref(), ..page.pictures() };
             let started = Instant::now();
-            view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, self.scroll_y, page_scale, (top_css * scale) as i32);
+            view::paint_viewport_at(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, self.scroll_y, page_scale, left_px, (top_css * scale) as i32);
             if self.load_info.shown_after.is_some() && self.load_info.paint.is_none() && region.is_none() {
                 self.load_info.paint = Some(started.elapsed());
             }
             let current = self.find.as_ref().map_or(usize::MAX, |f| f.1 % matches.len().max(1));
-            view::paint_highlights_at(&mut self.canvas, &matches, current, self.scroll_y, scale, page_scale, top_css);
-            view::paint_selection_at(&mut self.canvas, &selection, self.scroll_y, scale, page_scale, top_css);
+            view::paint_highlights_at_origin(&mut self.canvas, &matches, current, self.scroll_y, scale, page_scale, left_px as f32, top_css);
+            view::paint_selection_at_origin(&mut self.canvas, &selection, self.scroll_y, scale, page_scale, left_px as f32, top_css);
             if let Some((rect, color)) = edit_overlay.caret {
-                view::paint_caret_at(&mut self.canvas, rect, color, self.scroll_y, scale, page_scale, top_css);
+                view::paint_caret_at_origin(&mut self.canvas, rect, color, self.scroll_y, scale, page_scale, left_px as f32, top_css);
             }
             let active = self.scrollbar_grab.is_some() || view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, scale) && self.cursor.1 > top_css * scale;
             chrome::paint_scrollbar(&mut self.canvas, &mut self.chrome_cache, layout.height * visual_zoom, self.scroll_y * visual_zoom, scale, top_css, active, &theme);
@@ -12997,6 +13282,10 @@ impl App {
             theme,
             metrics,
             gpu_loading_overlay: false,
+            vertical_tabs: !self.fullscreen && self.settings.vertical_tabs,
+            vertical_tabs_mode: self.settings.vertical_tabs_mode,
+            sidebar_revealed: self.sidebar_is_revealed(),
+            vertical_tab_scroll: self.vertical_tab_scroll,
         };
         if self.fullscreen {
             self.chrome_geo = chrome::ChromeGeometry::default();
@@ -13006,6 +13295,23 @@ impl App {
         } else {
             chrome::paint_toolbar(&mut self.canvas, &mut self.fonts, &mut self.chrome_cache, &chrome_state, scale, &mut self.chrome_geo);
             self.address_geometry = self.chrome_geo.address;
+            if chrome_state.vertical_tabs {
+                let top_px_f = (top_css * scale).round();
+                let win_w = self.canvas.width as f32;
+                let panel_h = (self.canvas.height as f32 - top_px_f).max(0.0);
+                chrome::paint_vertical_tabs_at(
+                    &mut self.canvas,
+                    &mut self.fonts,
+                    &mut self.chrome_cache,
+                    &chrome_state,
+                    scale,
+                    top_px_f,
+                    top_px_f,
+                    panel_h,
+                    win_w,
+                    &mut self.chrome_geo,
+                );
+            }
         }
 
         // Floating Find-in-Page card (below toolbar, top-right)
@@ -14059,9 +14365,35 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let was_over_bar = view::Scrollbar::hit_x(self.cursor.0, self.canvas.width as f32, self.scale());
-                let was_on_page = self.cursor.1 >= self.toolbar_height() * self.scale();
+                let was_on_page = !self.point_in_chrome(self.cursor.0, self.cursor.1);
                 self.cursor = (position.x as f32, position.y as f32);
-                let on_page = self.cursor.1 >= self.toolbar_height() * self.scale();
+                // Auto-hide vertical tabs: reveal on left-edge hover and dismiss when leaving.
+                if self.settings.vertical_tabs
+                    && self.settings.vertical_tabs_mode == settings::VerticalTabsMode::AutoHide
+                    && !self.fullscreen
+                {
+                    let s = self.scale();
+                    let top_px = self.toolbar_height() * s;
+                    if !self.sidebar_autohide_open
+                        && self.cursor.0 >= 0.0
+                        && self.cursor.0 <= 10.0 * s
+                        && self.cursor.1 >= top_px
+                    {
+                        self.sidebar_autohide_open = true;
+                        self.request_redraw();
+                    } else if self.sidebar_autohide_open
+                        && !self.sidebar_autohide_locked
+                        && self.menu.is_none()
+                        && !self.tab_click.is_dragging()
+                    {
+                        let sb_right = self.chrome_geo.sidebar_rect.map_or(self.metrics().sidebar_expanded_w * s, |r| r.x + r.w);
+                        if self.cursor.0 > sb_right + 10.0 * s || self.cursor.1 < top_px - 2.0 * s {
+                            self.sidebar_autohide_open = false;
+                            self.request_redraw();
+                        }
+                    }
+                }
+                let on_page = !self.point_in_chrome(self.cursor.0, self.cursor.1);
                 if !on_page {
                     self.clear_remote_hover();
                 }
@@ -14108,10 +14440,24 @@ impl ApplicationHandler<UserEvent> for App {
                         self.request_redraw();
                     }
                 }
-                // Dragging a tab along the strip moves it.
+                // Dragging a tab along the strip or vertical sidebar moves it.
                 if self.tab_click.is_dragging() {
                     self.clear_remote_hover();
-                    if let Some(&(target, _, _)) = self.chrome_geo.tabs.iter().find(|(_, r, _)| self.cursor.0 >= r.x && self.cursor.0 < r.x + r.w) {
+                    let found = if self.settings.vertical_tabs {
+                        self.chrome_geo
+                            .tabs
+                            .iter()
+                            .find(|(_, r, _)| r.contains(self.cursor.0, self.cursor.1))
+                            .or_else(|| {
+                                self.chrome_geo
+                                    .tabs
+                                    .iter()
+                                    .find(|&(idx, r, _)| !self.tab_pinned(*idx) && self.cursor.1 >= r.y && self.cursor.1 < r.y + r.h)
+                            })
+                    } else {
+                        self.chrome_geo.tabs.iter().find(|(_, r, _)| self.cursor.0 >= r.x && self.cursor.0 < r.x + r.w)
+                    };
+                    if let Some(&(target, _, _)) = found {
                         if target != self.active && self.tab_pinned(target) == self.pinned {
                             self.tab_click.on_tab_reordered();
                             self.move_tab(self.active, target);
@@ -14154,6 +14500,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.recheck_pointer_over();
                 self.chrome_hover = chrome::ChromeHover::None;
                 self.hover_since = None;
+                if self.sidebar_autohide_open && !self.sidebar_autohide_locked && self.menu.is_none() && !self.tab_click.is_dragging() {
+                    self.sidebar_autohide_open = false;
+                    self.request_redraw();
+                }
                 self.update_hover();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
@@ -14240,7 +14590,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // Element Zapper intercepts page clicks.
                 if self.zapper_mode {
-                    if self.cursor.1 >= self.toolbar_height() * self.scale() {
+                    if !self.point_in_chrome(self.cursor.0, self.cursor.1) {
                         self.zap_node_at_cursor(self.modifiers.shift_key());
                         return;
                     }
@@ -14374,6 +14724,20 @@ impl ApplicationHandler<UserEvent> for App {
                     chrome::ChromeHover::TabAudio(i) => return self.toggle_mute_tab(i),
                     chrome::ChromeHover::NewTab => return self.open_tab(None, true),
                     chrome::ChromeHover::TabOverflowLeft | chrome::ChromeHover::TabOverflowRight => return self.open_tab_switcher(),
+                    chrome::ChromeHover::SidebarToggle => {
+                        match self.settings.vertical_tabs_mode {
+                            settings::VerticalTabsMode::AutoHide => {
+                                let open = !self.sidebar_is_revealed();
+                                self.sidebar_autohide_open = open;
+                                self.sidebar_autohide_locked = open;
+                                self.request_redraw();
+                            }
+                            _ => self.toggle_vertical_tabs_collapse(),
+                        }
+                        return;
+                    }
+                    chrome::ChromeHover::SidebarCollapse => return self.toggle_vertical_tabs_collapse(),
+                    chrome::ChromeHover::SidebarAutoHide => return self.toggle_vertical_tabs_autohide(),
                     chrome::ChromeHover::Nav(view::Button::Back) => return self.go_back(),
                     chrome::ChromeHover::Nav(view::Button::Forward) => return self.go_forward(),
                     chrome::ChromeHover::Nav(view::Button::Reload) if self.loading => return self.stop(),
@@ -14404,11 +14768,16 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     _ => {}
                 }
-                if self.cursor.1 < self.toolbar_height() * self.scale() {
+                if self.point_in_chrome(self.cursor.0, self.cursor.1) {
                     if self.editing {
                         self.stop_editing();
                     }
                     return;
+                }
+                if self.sidebar_autohide_open || self.sidebar_autohide_locked {
+                    self.sidebar_autohide_open = false;
+                    self.sidebar_autohide_locked = false;
+                    self.request_redraw();
                 }
                 if self.editing {
                     self.stop_editing();
@@ -14556,7 +14925,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     chrome::ChromeHover::Nav(view::Button::Reload) => self.duplicate_tab(self.active),
-                    _ if self.cursor.1 >= self.toolbar_height() * self.scale() => {
+                    _ if !self.point_in_chrome(self.cursor.0, self.cursor.1) => {
                         if let Some((url, _)) = self.hovered_link_url() {
                             self.open_tab(Some(url), false);
                         }
@@ -14610,7 +14979,21 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return self.request_redraw();
                 }
-                // Over the tab strip the wheel goes through the tabs.
+                // Over the vertical tab sidebar: scroll the tab list smoothly.
+                if self.settings.vertical_tabs
+                    && self.chrome_geo.sidebar_rect.is_some_and(|r| r.contains(self.cursor.0, self.cursor.1))
+                {
+                    let max_s = self.chrome_geo.sidebar_max_scroll;
+                    if max_s > 0.0 {
+                        let next = (self.vertical_tab_scroll - up * 42.0).clamp(0.0, max_s);
+                        if (next - self.vertical_tab_scroll).abs() > 0.1 {
+                            self.vertical_tab_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                // Over the horizontal tab strip the wheel goes through the tabs.
                 if self.cursor.1 >= 0.0 && self.cursor.1 < self.tab_height() * self.scale() {
                     let n = self.tabs.len();
                     if up.abs() >= 0.5 {
@@ -16502,5 +16885,58 @@ mod tests {
             })
         });
         assert!(has_selected_on, "about:settings must mark zoom_text_only=on selected when enabled");
+    }
+
+    #[test]
+    fn vertical_tabs_settings_ui_and_viewport_left_offset_work() {
+        let theme = theme::Theme::for_mode(settings::ThemeMode::Dark);
+        let mut s = settings::Settings::default();
+        assert!(!s.vertical_tabs, "vertical tabs must be opt-in by default");
+        let p_default = pages::settings_page(&s, None, &theme);
+        assert!(p_default.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_default.dom.element(n).is_some_and(|e| e.is_html("select") && e.attr("name") == Some("vertical_tabs"))
+        }));
+        assert!(p_default.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_default.dom.element(n).is_some_and(|e| e.is_html("select") && e.attr("name") == Some("vertical_tabs_mode"))
+        }));
+
+        s.vertical_tabs = true;
+        s.vertical_tabs_mode = settings::VerticalTabsMode::AutoHide;
+        let p_on = pages::settings_page(&s, None, &theme);
+        let has_vtabs_on = p_on.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_on.dom.element(n).is_some_and(|e| {
+                e.is_html("option")
+                    && e.attr("value") == Some("on")
+                    && e.attr("selected").is_some()
+                    && p_on.dom.text_content(n).contains("Vertikal")
+            })
+        });
+        let has_autohide_sel = p_on.dom.descendants(slop_html::Document::ROOT).any(|n| {
+            p_on.dom.element(n).is_some_and(|e| {
+                e.is_html("option")
+                    && e.attr("value") == Some("autohide")
+                    && e.attr("selected").is_some()
+            })
+        });
+        assert!(has_vtabs_on, "about:settings must select vertical_tabs=on when enabled");
+        assert!(has_autohide_sel, "about:settings must select vertical_tabs_mode=autohide when active");
+
+        // `paint_viewport_at` shifts the rendered page right by `left` px while leaving the sidebar region untouched.
+        let url = Url::parse("https://example.test/vtabs").unwrap();
+        let html = "<!doctype html><style>html,body{margin:0;background:#123456}#box{width:40px;height:40px;background:#fe7c04}</style><div id=box></div>";
+        let page = Page::from_html(url, html);
+        let mut fonts = FontLibrary::new();
+        let layout = page.render(&mut fonts, 140.0, 100.0, 1.0, None);
+        let pictures = view::PageImages { styles: layout.styles.as_ref(), ..page.pictures() };
+        let mut canvas = Canvas::new(200, 120);
+        canvas.clear(0x00112233);
+        let mut scaled = view::ScaledImages::default();
+        view::paint_viewport_at(&mut canvas, &mut fonts, &layout, &pictures, &mut scaled, 0.0, 1.0, 60, 20);
+        // Sidebar area (x=10, y=30) must remain untouched (0x112233).
+        assert_eq!(canvas.pixels[30 * 200 + 10] & 0x00ff_ffff, 0x112233);
+        // Page #box starts at (60, 20) -> pixel (70, 30) must be #fe7c04.
+        assert_eq!(canvas.pixels[30 * 200 + 70] & 0x00ff_ffff, 0xfe7c04);
+        // Page background to the right of #box (x=130, y=30) must be #123456.
+        assert_eq!(canvas.pixels[30 * 200 + 130] & 0x00ff_ffff, 0x123456);
     }
 }

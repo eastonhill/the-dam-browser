@@ -56,6 +56,7 @@ struct SceneKey {
     item_count: usize,
     height_bits: u32,
     page_scale_bits: u32,
+    left_px: i32,
     top_px: i32,
     images_gen: u64,
     mask_atlas_gen: u64,
@@ -208,6 +209,12 @@ pub struct GpuState {
     toolbar_tex: Option<(TextureId, u32, u32)>,
     /// Hash of the toolbar state currently stored in `toolbar_tex`.
     toolbar_hash: u64,
+    /// Persistent texture for the optional vertical tab sidebar (`sidebar_w × (height - top)`).
+    sidebar_tex: Option<(TextureId, u32, u32)>,
+    /// Hash of the vertical sidebar state currently stored in `sidebar_tex`.
+    sidebar_hash: u64,
+    /// Sidebar texture (already uploaded) to composite at `(0, top_px)` on the next frame.
+    pub active_sidebar: Option<(TextureId, u32, u32)>,
     /// Persistent texture for optional floating overlays (menus, console, etc.).
     overlay_tex: Option<(TextureId, u32, u32)>,
     /// Persistent texture for an out-of-process renderer's shared-memory framebuffer.
@@ -220,10 +227,12 @@ pub struct GpuState {
     remote_video_gen: HashMap<u64, u64>,
     /// Per-OOPIF cached RGBA textures uploaded directly from child OOPIF shared memory.
     remote_oopif_tex: HashMap<u64, ((u32, u64, u32, u32), Option<(TextureId, u32, u32)>)>,
-    /// Optional native GPU loading spinners & progress bar drawn over toolbar.
+    /// Optional native GPU loading spinners & progress bar drawn over toolbar/sidebar.
     loading_chrome: LoadingChrome,
     /// The page's caret and (out of process) selection, set before each frame.
     pub edit_overlay: EditOverlay,
+    /// Pixels reserved on the left by a docked vertical tab sidebar.
+    pub viewport_left_px: i32,
     /// Pixels reserved on the right/bottom by docked DevTools `(right_px, bottom_px)`.
     pub viewport_insets: (f32, f32),
     /// Last frame's submission stats.
@@ -234,6 +243,9 @@ impl Drop for GpuState {
     fn drop(&mut self) {
         self.drop_cached_scene();
         if let Some((id, _, _)) = self.toolbar_tex.take() {
+            self.renderer.destroy_texture(id);
+        }
+        if let Some((id, _, _)) = self.sidebar_tex.take() {
             self.renderer.destroy_texture(id);
         }
         if let Some((id, _, _)) = self.overlay_tex.take() {
@@ -271,6 +283,9 @@ impl GpuState {
             cached_scene: None,
             toolbar_tex: None,
             toolbar_hash: 0,
+            sidebar_tex: None,
+            sidebar_hash: 0,
+            active_sidebar: None,
             overlay_tex: None,
             remote_tex: None,
             remote_tex_key: (0, 0, 0, 0),
@@ -279,6 +294,7 @@ impl GpuState {
             remote_oopif_tex: HashMap::new(),
             loading_chrome: LoadingChrome::default(),
             edit_overlay: EditOverlay::default(),
+            viewport_left_px: 0,
             viewport_insets: (0.0, 0.0),
             last_stats: FrameStats::default(),
         }
@@ -564,6 +580,29 @@ impl GpuState {
         Ok(Some((id, w, h)))
     }
 
+    /// Return the cached vertical sidebar texture if `hash` and dimensions match.
+    pub fn cached_sidebar(&self, hash: u64, expected_w: u32, expected_h: u32) -> Option<(TextureId, u32, u32)> {
+        if self.sidebar_hash == hash
+            && let Some((id, w, h)) = self.sidebar_tex
+            && w == expected_w
+            && h == expected_h
+        {
+            return Some((id, w, h));
+        }
+        None
+    }
+
+    /// Upload a vertical sidebar straight-alpha RGBA texture (`w × h`), updating
+    /// the persistent GPU texture in place.
+    pub fn upload_sidebar_rgba(&mut self, w: u32, h: u32, straight_rgba: &[u8], hash: u64) -> Result<Option<(TextureId, u32, u32)>, String> {
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let id = self.renderer.upsert_rgba_texture(&mut self.sidebar_tex, w, h, straight_rgba)?;
+        self.sidebar_hash = hash;
+        Ok(Some((id, w, h)))
+    }
+
     /// Upload a full-window straight-alpha RGBA overlay (used only when floating
     /// chrome like console, timings, menus, suggestions or bug dialog is open).
     pub fn upload_overlay(&mut self, w: u32, h: u32, straight_rgba: &[u8]) -> Result<Option<(TextureId, u32, u32)>, String> {
@@ -710,17 +749,18 @@ impl GpuState {
     ) -> Result<FrameStats, String> {
         self.renderer.resize(width, height)?;
         let (w, h) = (width.max(1), height.max(1));
+        let left_px = self.viewport_left_px.clamp(0, (w as i32).saturating_sub(1));
         let (ir, ib) = self.viewport_insets;
-        let page_w = (w as i32 - ir.round().max(0.0) as i32).max(1);
+        let page_w = (w as i32 - left_px - ir.round().max(0.0) as i32).max(1);
         let page_h = (h as i32 - ib.round().max(0.0) as i32).max(top_px.max(0) + 1);
-        let content_scissor = ScissorRect::new(0, top_px.max(0), page_w, (page_h - top_px.max(0)).max(0));
+        let content_scissor = ScissorRect::new(left_px, top_px.max(0), page_w, (page_h - top_px.max(0)).max(0));
         let bg_rgb = if fit.is_some() { [0; 3] } else { bg_rgb };
         let bg = Color::from_rgba8(bg_rgb[0], bg_rgb[1], bg_rgb[2], 255);
         let mut main_pass = RenderPass::new(PassTarget::Surface, w, h, LoadOp::Clear(bg));
         let has_page = remote_page.is_some();
         let viewport = fit.map_or(content_scissor, |f| {
             let [x, y, w, h] = f.dst;
-            ScissorRect::new(x.round() as i32, top_px + y.round() as i32, w.round() as i32, h.round() as i32)
+            ScissorRect::new(left_px + x.round() as i32, top_px + y.round() as i32, w.round() as i32, h.round() as i32)
         });
         // Videos first: the page goes over them, transparent in the holes
         // the renderer left for them.
@@ -733,7 +773,7 @@ impl GpuState {
                 v: v.yuv.v,
                 is_nv12: v.yuv.is_nv12,
                 instance: YuvInstance {
-                    rect: [x, y + top_px as f32, vw, vh],
+                    rect: [x + left_px as f32, y + top_px as f32, vw, vh],
                     uv: v.uv,
                     radii: [0.0; 4],
                     clip_rect: RoundedClip::NONE.rect,
@@ -755,7 +795,7 @@ impl GpuState {
                 None,
                 true,
                 ImageInstance {
-                    rect: [x, y + top_px as f32, pw, ph],
+                    rect: [x + left_px as f32, y + top_px as f32, pw, ph],
                     uv: [0.0, 0.0, 1.0, 1.0],
                     radii: [0.0; 4],
                     clip_rect: RoundedClip::NONE.rect,
@@ -770,9 +810,9 @@ impl GpuState {
         // Browser-composited child OOPIF surfaces drawn directly on top of the
         // parent page texture (clipped to both content_scissor and layer.clip).
         for o in oopifs {
-            let cx0 = o.clip[0].max(0);
+            let cx0 = (o.clip[0] + left_px).max(left_px);
             let cy0 = (o.clip[1] + top_px).max(top_px.max(0));
-            let cx1 = (o.clip[0] + o.clip[2]).min(w as i32);
+            let cx1 = (o.clip[0] + o.clip[2] + left_px).min(left_px + page_w);
             let cy1 = (o.clip[1] + o.clip[3] + top_px).min(h as i32);
             if cx1 <= cx0 || cy1 <= cy0 {
                 continue;
@@ -784,7 +824,7 @@ impl GpuState {
                 None,
                 true,
                 ImageInstance {
-                    rect: [o.rect[0], o.rect[1] + top_px as f32, o.rect[2], o.rect[3]],
+                    rect: [o.rect[0] + left_px as f32, o.rect[1] + top_px as f32, o.rect[2], o.rect[3]],
                     uv: [0.0, 0.0, 1.0, 1.0],
                     radii: [0.0; 4],
                     clip_rect: RoundedClip::NONE.rect,
@@ -801,6 +841,7 @@ impl GpuState {
             w,
             h,
             content_scissor,
+            left_px,
             top_px,
             scroll_y,
             scale,
@@ -810,6 +851,7 @@ impl GpuState {
             self.edit_overlay.caret,
             scrollbar.filter(|_| fit.is_none()),
             toolbar,
+            self.active_sidebar,
             &self.loading_chrome,
             overlay,
         );
@@ -847,10 +889,11 @@ impl GpuState {
     ) -> Result<FrameStats, String> {
         self.renderer.resize(width, height)?;
         let (w, h) = (width.max(1), height.max(1));
+        let left_px = self.viewport_left_px.clamp(0, (w as i32).saturating_sub(1));
         let (ir, ib) = self.viewport_insets;
-        let page_w = (w as i32 - ir.round().max(0.0) as i32).max(1);
+        let page_w = (w as i32 - left_px - ir.round().max(0.0) as i32).max(1);
         let page_h = (h as i32 - ib.round().max(0.0) as i32).max(top_px.max(0) + 1);
-        let content_scissor = ScissorRect::new(0, top_px.max(0), page_w, (page_h - top_px.max(0)).max(0));
+        let content_scissor = ScissorRect::new(left_px, top_px.max(0), page_w, (page_h - top_px.max(0)).max(0));
 
         // Fast compositor scroll path: bake the full page (including pure 2D
         // transforms as `SpatialKind::Transform` nodes and offscreen filter/
@@ -865,6 +908,7 @@ impl GpuState {
                 item_count: layout.items.len(),
                 height_bits: layout.height.to_bits(),
                 page_scale_bits: page_scale.to_bits(),
+                left_px,
                 top_px,
                 images_gen: self.images_gen,
                 mask_atlas_gen: self.renderer.mask_atlas_generation(),
@@ -886,6 +930,7 @@ impl GpuState {
                         layout,
                         images,
                         page_scale,
+                        left_px,
                         top_px,
                         key,
                     );
@@ -1019,13 +1064,14 @@ impl GpuState {
             (frame, temp_targets)
         };
 
-        // Append native GPU highlights, selection, scrollbar, toolbar & overlays to the final surface pass.
+        // Append native GPU highlights, selection, scrollbar, toolbar, sidebar & overlays to the final surface pass.
         if let Some(main_pass) = frame.passes.last_mut() {
             append_chrome(
                 main_pass,
                 w,
                 h,
                 content_scissor,
+                left_px,
                 top_px,
                 scroll_y,
                 scale,
@@ -1035,6 +1081,7 @@ impl GpuState {
                 self.edit_overlay.caret,
                 scrollbar,
                 toolbar,
+                self.active_sidebar,
                 &self.loading_chrome,
                 overlay,
             );
@@ -1770,6 +1817,7 @@ fn append_chrome(
     w: u32,
     h: u32,
     content_scissor: ScissorRect,
+    left_px: i32,
     top_px: i32,
     scroll_y: f32,
     scale: f32,
@@ -1779,9 +1827,11 @@ fn append_chrome(
     caret: Option<([f32; 4], (u32, u8))>,
     scrollbar: Option<(f32, f32, bool)>,
     toolbar: Option<(TextureId, u32, u32)>,
+    sidebar: Option<(TextureId, u32, u32)>,
     loading_chrome: &LoadingChrome,
     overlay: Option<(TextureId, u32, u32)>,
 ) {
+    let left_f = left_px as f32;
     if let Some((matches, current)) = highlights {
         let top_f = top_px as f32;
         for (i, &(x, y, rw, rh)) in matches.iter().enumerate() {
@@ -1792,7 +1842,7 @@ fn append_chrome(
             let col = if i == current { Color::from_rgb_u32(0xff9632, 180) } else { Color::from_rgb_u32(0xffea00, 140) };
             main_pass.push_rect(
                 content_scissor,
-                rect_instance([x * page_scale, y0, rw * page_scale, rh * page_scale], [0.0; 4], col, RoundedClip::NONE, SpatialId(0)),
+                rect_instance([left_f + x * page_scale, y0, rw * page_scale, rh * page_scale], [0.0; 4], col, RoundedClip::NONE, SpatialId(0)),
             );
         }
     }
@@ -1807,7 +1857,7 @@ fn append_chrome(
             }
             main_pass.push_rect(
                 content_scissor,
-                rect_instance([x * page_scale, y0, rw * page_scale, rh * page_scale], [0.0; 4], sel_col, RoundedClip::NONE, SpatialId(0)),
+                rect_instance([left_f + x * page_scale, y0, rw * page_scale, rh * page_scale], [0.0; 4], sel_col, RoundedClip::NONE, SpatialId(0)),
             );
         }
     }
@@ -1820,7 +1870,7 @@ fn append_chrome(
         if y0 + hh >= top_f && y0 <= h as f32 {
             main_pass.push_rect(
                 content_scissor,
-                rect_instance([(x * page_scale).round(), y0, (cw * page_scale).round().max(1.0), hh], [0.0; 4], Color::from_rgb_u32(rgb, alpha), RoundedClip::NONE, SpatialId(0)),
+                rect_instance([(left_f + x * page_scale).round(), y0, (cw * page_scale).round().max(1.0), hh], [0.0; 4], Color::from_rgb_u32(rgb, alpha), RoundedClip::NONE, SpatialId(0)),
             );
         }
     }
@@ -1884,7 +1934,31 @@ fn append_chrome(
                 ),
             );
         }
-        // Native GPU 60-fps rotating dot-ring spinner inside each loading tab.
+    }
+
+    if let Some((tex, sw, sh)) = sidebar {
+        main_pass.push_image(
+            full_sc,
+            tex,
+            None,
+            true,
+            ImageInstance {
+                rect: [0.0, top_px.max(0) as f32, sw as f32, sh as f32],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                radii: [0.0; 4],
+                clip_rect: RoundedClip::NONE.rect,
+                clip_radii: RoundedClip::NONE.radii,
+                alpha: 1.0,
+                spatial_id: 0,
+                tint_color: [0.0; 4],
+                tint_mode: 0,
+            },
+        );
+    }
+
+    if toolbar.is_some() || sidebar.is_some() {
+        // Native GPU 60-fps rotating dot-ring spinner inside each loading tab
+        // (horizontal strip or vertical sidebar).
         for &[sx, sy, sw, sh] in &loading_chrome.spinners {
             let cx = sx + sw * 0.5;
             let cy = sy + sh * 0.5;
@@ -2047,12 +2121,18 @@ fn build_cached_scene(
     layout: &LayoutResult,
     images: &PageImages<'_>,
     scale: f32,
+    left_px: i32,
     top_px: i32,
     key: SceneKey,
 ) -> CachedPageScene {
     let mut builder = FrameBuilder::new(gpu, node_versions, next_version, 1, 1);
-    let page_spatial = builder.spatials.push(SpatialId(0), SpatialKind::PageScroll { top_px: top_px as f64, scale: scale as f64 });
-    let fixed_spatial = builder.spatials.push(SpatialId(0), SpatialKind::Offset { dx: 0.0, dy: top_px as f64 });
+    let root_sp = if left_px != 0 {
+        builder.spatials.push(SpatialId(0), SpatialKind::Offset { dx: left_px as f64, dy: 0.0 })
+    } else {
+        SpatialId(0)
+    };
+    let page_spatial = builder.spatials.push(root_sp, SpatialKind::PageScroll { top_px: top_px as f64, scale: scale as f64 });
+    let fixed_spatial = builder.spatials.push(root_sp, SpatialKind::Offset { dx: 0.0, dy: top_px as f64 });
     let mut ops: Vec<CachedOp> = Vec::new();
     let mut clip_stack: Vec<BakedClip> = Vec::new();
     builder.bake_items(&mut ops, fonts, &layout.items, images, scale, page_spatial, fixed_spatial, &mut clip_stack, true, None, false);
@@ -3264,7 +3344,12 @@ impl<'a> FrameBuilder<'a> {
         content: ScissorRect,
     ) {
         let mut clips = vec![content];
-        self.paint_list(pass, fonts, &page.items, images, scroll_y, scale, content, &mut clips, SpatialId(0), false);
+        let root_sp = if content.x != 0 {
+            self.spatials.push(SpatialId(0), SpatialKind::Offset { dx: content.x as f64, dy: 0.0 })
+        } else {
+            SpatialId(0)
+        };
+        self.paint_list(pass, fonts, &page.items, images, scroll_y, scale, content, &mut clips, root_sp, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3929,9 +4014,10 @@ impl<'a> FrameBuilder<'a> {
                     }
                 }
                 DisplayItem::PushClip { x, y, w, h, radii, .. } => {
-                    let x0 = (*x * scale).round();
+                    let ox = if in_transform { 0.0 } else { content.x as f32 };
+                    let x0 = ox + (*x * scale).round();
                     let y0 = to_y(*y, cur_scroll).round();
-                    let x1 = ((*x + *w) * scale).round();
+                    let x1 = ox + ((*x + *w) * scale).round();
                     let y1 = to_y(*y + *h, cur_scroll).round();
                     let sc = ScissorRect::new(x0.clamp(-1e6, 1e6) as i32, y0.clamp(-1e6, 1e6) as i32, (x1 - x0).clamp(0.0, 2e6) as i32, (y1 - y0).clamp(0.0, 2e6) as i32);
                     clips.push(scissor.intersect(sc));
@@ -4559,6 +4645,7 @@ fn fix_gradient_stops(stops: &[ColorStop], length: f32) -> Vec<(f32, CssColor)> 
 }
 
 /// Helper for `main.rs` toolbar height in device pixels.
+#[allow(dead_code)]
 pub fn toolbar_height_px(scale: f32) -> i32 {
     (TOOLBAR_HEIGHT * scale) as i32
 }

@@ -7377,19 +7377,27 @@ impl RemoteSurface {
     /// onto `canvas` starting at device row `top_px`. Returns `true` if a frame
     /// was present and blitted.
     pub fn blit_to_canvas(&self, canvas: &mut Canvas, top_px: usize) -> bool {
+        self.blit_to_canvas_at(canvas, 0, top_px)
+    }
+
+    /// Blit the latest shared-memory viewport pixels (`0x00RRGGBB`) directly
+    /// onto `canvas` starting at `(left_px, top_px)`. Returns `true` if a frame
+    /// was present and blitted.
+    pub fn blit_to_canvas_at(&self, canvas: &mut Canvas, left_px: usize, top_px: usize) -> bool {
         let Some(shm_id) = self.active_shm_id else { return false };
         let Some(region) = self.regions.get(&shm_id) else { return false };
         let rw = self.width as usize;
         let rh = self.height as usize;
-        if rw == 0 || rh == 0 || region.len() < rw * rh * 4 || top_px >= canvas.height {
+        if rw == 0 || rh == 0 || region.len() < rw * rh * 4 || left_px >= canvas.width || top_px >= canvas.height {
             return false;
         }
-        let copy_w = rw.min(canvas.width);
+        let copy_w = rw.min(canvas.width - left_px);
         let copy_h = rh.min(canvas.height - top_px);
         let mut row_buf = vec![0u8; copy_w * 4];
         for y in 0..copy_h {
             region.read_range_into(y * rw * 4, &mut row_buf);
-            let dst_row = &mut canvas.pixels[(top_px + y) * canvas.width..(top_px + y) * canvas.width + copy_w];
+            let row_start = (top_px + y) * canvas.width + left_px;
+            let dst_row = &mut canvas.pixels[row_start..row_start + copy_w];
             for (dst_px, chunk) in dst_row.iter_mut().zip(row_buf.chunks_exact(4)) {
                 *dst_px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
@@ -7400,7 +7408,13 @@ impl RemoteSurface {
     /// Blit a child OOPIF's shared-memory framebuffer directly onto the browser
     /// `canvas` at viewport-relative `rect` clipped to `clip` (both in device
     /// pixels, shifted down by `top_px`). The parent renderer never sees these pixels.
+    #[allow(dead_code)]
     pub fn blit_oopif_to_canvas(&self, canvas: &mut Canvas, top_px: usize, rect: [i32; 4], clip: [i32; 4]) -> bool {
+        self.blit_oopif_to_canvas_at(canvas, 0, top_px, rect, clip)
+    }
+
+    /// Same as [`Self::blit_oopif_to_canvas`] with a horizontal offset `left_px`.
+    pub fn blit_oopif_to_canvas_at(&self, canvas: &mut Canvas, left_px: usize, top_px: usize, rect: [i32; 4], clip: [i32; 4]) -> bool {
         let Some(shm_id) = self.active_shm_id else { return false };
         let Some(region) = self.regions.get(&shm_id) else { return false };
         let rw = self.width as usize;
@@ -7410,7 +7424,7 @@ impl RemoteSurface {
         }
         let dst_x0 = clip[0].max(rect[0]).max(0);
         let dst_y0 = clip[1].max(rect[1]).max(0);
-        let dst_x1 = (clip[0] + clip[2]).min(rect[0] + rect[2]).min(canvas.width as i32);
+        let dst_x1 = (clip[0] + clip[2]).min(rect[0] + rect[2]).min((canvas.width as i32 - left_px as i32).max(0));
         let dst_y1 = (clip[1] + clip[3]).min(rect[1] + rect[3]);
         if dst_x1 <= dst_x0 || dst_y1 <= dst_y0 {
             return false;
@@ -7433,8 +7447,12 @@ impl RemoteSurface {
                 if sx < 0 || (sx as usize) >= rw {
                     continue;
                 }
+                let cx = left_px as i32 + vx;
+                if cx < 0 || (cx as usize) >= canvas.width {
+                    continue;
+                }
                 let off = (sx as usize) * 4;
-                canvas.pixels[row_base + vx as usize] = u32::from_le_bytes([
+                canvas.pixels[row_base + cx as usize] = u32::from_le_bytes([
                     row_buf[off],
                     row_buf[off + 1],
                     row_buf[off + 2],

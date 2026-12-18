@@ -1009,7 +1009,10 @@ impl App {
         info.push(("zoom", self.zoom.to_string()));
         info.push(("zoom_mode", if self.settings.zoom_text_only { "text" } else { "full" }.into()));
         info.push(("zoom_text_only", self.settings.zoom_text_only.to_string()));
-        info.push(("toolbar_height_px", (view::TOOLBAR_HEIGHT * scale).to_string()));
+        info.push(("vertical_tabs", self.settings.vertical_tabs.to_string()));
+        info.push(("vertical_tabs_mode", self.settings.vertical_tabs_mode.key().into()));
+        info.push(("sidebar_width_css", self.sidebar_docked_width_css().to_string()));
+        info.push(("toolbar_height_px", (self.toolbar_height() * scale).to_string()));
         info.push(("viewport_css", format!("{vw}x{vh}")));
         info.push(("loaded_for_viewport_css", format!("{}x{}", self.load_viewport.0, self.load_viewport.1)));
         info.push(("scroll_y_css", self.scroll_y.to_string()));
