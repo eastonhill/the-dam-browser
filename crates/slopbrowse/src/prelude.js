@@ -46394,7 +46394,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
               const singleCtx = nodes.length <= 1;
               for (const n of nodes) {
                 if (n.nodeType !== 1 && n.nodeType !== 9 && n.nodeType !== 11) continue;
-                const found = wrapAll(dom.query(n._id, sel, true));
+                const found = wrapAll(sel === tag ? dom.elementsByTag(n._id, tag, true) : dom.query(n._id, sel, true));
                 if (!found.length) continue;
                 const matched = [];
                 for (let i = 0; i < found.length; i++) {
@@ -46469,59 +46469,73 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return compare(e.op, run(e.left, c), run(e.right, c));
     };
     const xpathExprTrees = new WeakMap();
+    const xpathParseCache = new Map();
+    const parseCached = (text, resolver) => {
+      const s = String(text);
+      if (resolver == null) {
+        let ast = xpathParseCache.get(s);
+        if (ast !== undefined) return ast;
+        ast = parse(s, resolver);
+        if (xpathParseCache.size >= 128) xpathParseCache.clear();
+        xpathParseCache.set(s, ast);
+        return ast;
+      }
+      return parse(s, resolver);
+    };
     class XPathResult {
       constructor(value, type) {
         const natural = Array.isArray(value) ? 4 : typeof value === 'number' ? 1 : typeof value === 'string' ? 2 : 3;
         if (type === 0) type = natural;
         if (type < 0 || type > 9) throw new TypeError("Failed to execute 'evaluate': Invalid XPathResult type.");
         if (type >= 4 && !Array.isArray(value)) throw new TypeError("Failed to execute 'evaluate' on 'Document': The result is not a node set, and therefore cannot be converted to the desired type.");
-        const nodes = Array.isArray(value) ? inOrder(value) : [];
-        const isIter = type === 4 || type === 5;
-        const startVer = isIter ? host.domVersion() : 0;
-        let at = 0;
-        Object.defineProperties(this, {
-          resultType: { value: type, enumerable: true },
-          invalidIteratorState: { get() { return isIter && host.domVersion() !== startVer; }, enumerable: true },
-          numberValue: { get() { if (type !== 1) throw new TypeError("Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number."); return toNumber(value); }, enumerable: true },
-          stringValue: { get() { if (type !== 2) throw new TypeError("Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string."); return toString(value); }, enumerable: true },
-          booleanValue: { get() { if (type !== 3) throw new TypeError("Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean."); return toBoolean(value); }, enumerable: true },
-          singleNodeValue: { get() { if (type !== 8 && type !== 9) throw new TypeError("Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node."); return nodes[0] || null; }, enumerable: true },
-          snapshotLength: { get() { if (type !== 6 && type !== 7) throw new TypeError("Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot."); return nodes.length; }, enumerable: true },
-        });
-        this.snapshotItem = k => { if (type !== 6 && type !== 7) throw new TypeError("Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot."); return nodes[k] || null; };
-        this.iterateNext = () => {
-          if (!isIter) throw new TypeError("Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.");
-          if (host.domVersion() !== startVer) throw new DOMException("Failed to execute 'iterateNext' on 'XPathResult': The document has mutated since the result was returned.", 'InvalidStateError');
-          return nodes[at++] || null;
-        };
+        this._type = type;
+        this._value = value;
+        this._nodes = Array.isArray(value) ? (value._ordered ? value : inOrder(value)) : [];
+        this._isIter = type === 4 || type === 5;
+        this._startVer = this._isIter ? host.domVersion() : 0;
+        this._at = 0;
+      }
+      get resultType() { return this._type; }
+      get invalidIteratorState() { return this._isIter && host.domVersion() !== this._startVer; }
+      get numberValue() { if (this._type !== 1) throw new TypeError("Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number."); return toNumber(this._value); }
+      get stringValue() { if (this._type !== 2) throw new TypeError("Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string."); return toString(this._value); }
+      get booleanValue() { if (this._type !== 3) throw new TypeError("Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean."); return toBoolean(this._value); }
+      get singleNodeValue() { if (this._type !== 8 && this._type !== 9) throw new TypeError("Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node."); return this._nodes[0] || null; }
+      get snapshotLength() { if (this._type !== 6 && this._type !== 7) throw new TypeError("Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot."); return this._nodes.length; }
+      snapshotItem(k) { if (this._type !== 6 && this._type !== 7) throw new TypeError("Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot."); return this._nodes[k] || null; }
+      iterateNext() {
+        if (!this._isIter) throw new TypeError("Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.");
+        if (host.domVersion() !== this._startVer) throw new DOMException("Failed to execute 'iterateNext' on 'XPathResult': The document has mutated since the result was returned.", 'InvalidStateError');
+        return this._nodes[this._at++] || null;
       }
     }
     Object.assign(XPathResult, { ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, UNORDERED_NODE_ITERATOR_TYPE: 4, ORDERED_NODE_ITERATOR_TYPE: 5, UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7, ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9 });
     Object.assign(XPathResult.prototype, { ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, UNORDERED_NODE_ITERATOR_TYPE: 4, ORDERED_NODE_ITERATOR_TYPE: 5, UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7, ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9 });
-    class XPathExpression {
-      constructor(text, resolver) { xpathExprTrees.set(this, parse(String(text), resolver)); }
-      evaluate(context, type) {
-        if (!context || typeof context !== 'object' || context.nodeType === undefined) {
-          throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
-        }
-        const ctxDoc = context.nodeType === 9 ? context : context.ownerDocument;
-        const isHtmlDoc = !!(ctxDoc && !ctxDoc._xml);
-        const value = run(xpathExprTrees.get(this), { node: context, position: 1, size: 1, isHtmlDoc });
-        type = type === undefined || type === null ? 0 : Number(type);
-        if (type === 1) return new XPathResult(toNumber(value), 1);
-        if (type === 2) return new XPathResult(toString(value), 2);
-        if (type === 3) return new XPathResult(toBoolean(value), 3);
-        return new XPathResult(value, type);
+    const evalXPathAst = (ast, context, type) => {
+      if (!context || typeof context !== 'object' || context.nodeType === undefined) {
+        throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
       }
+      const ctxDoc = context.nodeType === 9 ? context : context.ownerDocument;
+      const isHtmlDoc = !!(ctxDoc && !ctxDoc._xml);
+      const value = run(ast, { node: context, position: 1, size: 1, isHtmlDoc });
+      type = type === undefined || type === null ? 0 : Number(type);
+      if (type === 1) return new XPathResult(toNumber(value), 1);
+      if (type === 2) return new XPathResult(toString(value), 2);
+      if (type === 3) return new XPathResult(toBoolean(value), 3);
+      return new XPathResult(value, type);
+    };
+    class XPathExpression {
+      constructor(text, resolver) { xpathExprTrees.set(this, parseCached(text, resolver)); }
+      evaluate(context, type) { return evalXPathAst(xpathExprTrees.get(this), context, type); }
     }
     class XPathEvaluator {
       createExpression(text, resolver) { return new XPathExpression(text, resolver); }
       createNSResolver(node) { return node; }
-      evaluate(text, context, resolver, type) { return new XPathExpression(text, resolver).evaluate(context, type); }
+      evaluate(text, context, resolver, type) { return evalXPathAst(parseCached(text, resolver), context, type); }
     }
     Object.assign(global, { XPathResult, XPathExpression, XPathEvaluator });
     for (const proto of [Document.prototype]) {
-      proto.evaluate = function (text, context, resolver, type) { return new XPathExpression(text, resolver).evaluate(context || this, type); };
+      proto.evaluate = function (text, context, resolver, type) { return evalXPathAst(parseCached(text, resolver), context || this, type); };
       proto.createExpression = (text, resolver) => new XPathExpression(text, resolver);
       proto.createNSResolver = node => node;
     }
