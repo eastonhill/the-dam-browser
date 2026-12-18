@@ -6160,6 +6160,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             crate::frames::ToFrame::Message { json, buffers, origin: _, source_name } => {
                                 BrokerRequest::OopifPostMessage { frame_id, json, buffers, source_name }
                             }
+                            crate::frames::ToFrame::Close => break,
                         };
                         if fwd_tx.call(tags::BROKER_RPC, &req.to_bytes()).is_err() {
                             break;
@@ -6182,6 +6183,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                 outbox,
                 src: url.to_string(),
                 size,
+                done: None,
             })
         }));
     }

@@ -13,15 +13,21 @@
 use crate::script::ScriptHost;
 use slop_net::Client;
 use slop_url::Url;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Most workers a page may have running.
-pub const MAX_WORKERS: usize = 32;
-/// The stack of a worker's thread: scripts recurse deeply.
-const STACK: usize = 256 << 20;
+pub const MAX_WORKERS: usize = 64;
+/// The stack of a worker's thread: 32 MiB supports 1500 levels of JS parser /
+/// compiler recursion while keeping virtual address space bounded when pages
+/// spawn dozens of workers (e.g. 26+ OffscreenCanvas workers or 50 sequential
+/// workers under a 6 GiB `RLIMIT_AS`).
+const STACK: usize = 32 << 20;
+/// Maximum time `Handle::drop` waits for a terminated worker thread to exit
+/// cleanly so teardown cannot hang if a worker is blocked on a slow network call.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
 
 /// A SharedArrayBuffer on its way to another agent: its block, and its
 /// fixed length (`None` for a growable one).
@@ -78,14 +84,40 @@ pub struct Handle {
     /// when the worker is terminated, so a script that is running (or
     /// blocked in `Atomics.wait`) stops (HTML 10.2.4, "terminate a worker").
     pub interrupt: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
+    /// Set to `true` and notified once the worker thread has finished all
+    /// teardown (including `ScriptHost` and any GPU resources).
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
-impl Drop for Handle {
-    fn drop(&mut self) {
+impl Handle {
+    /// Ask the worker thread to stop without blocking; `Drop` then waits
+    /// briefly for completion. Calling this on every worker before dropping
+    /// a map lets all workers shut down in parallel.
+    pub fn signal_terminate(&self) {
         self.terminated.store(true, Ordering::SeqCst);
         let _ = self.to.send(ToWorker::Terminate);
         if let Some(flag) = self.interrupt.get() {
             flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.signal_terminate();
+        let (lock, cvar) = &*self.done;
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, res) = cvar.wait_timeout(finished, rem).unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if res.timed_out() {
+                break;
+            }
         }
     }
 }
@@ -137,16 +169,34 @@ pub fn spawn(script: Script, page: Url, client: Arc<Client>) -> Option<Handle> {
     let term_flag = terminated.clone();
     let interrupt = Arc::new(std::sync::OnceLock::new());
     let flag = interrupt.clone();
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_tx = done.clone();
     std::thread::Builder::new()
         .name("worker".into())
         .stack_size(STACK)
         .spawn(move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    crate::canvas_gpu::shutdown_thread();
+                    let (lock, cvar) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done = DoneGuard(done_tx);
+            // Workers cannot zero-copy export 2D FBOs to the window compositor
+            // and always read back CPU pixels (`transferToImageBitmap` /
+            // `postMessage`); keeping 2D OffscreenCanvas on CPU avoids spinning
+            // up dozens of concurrent headless EGL/GL contexts and driver
+            // mutex contention / teardown races.
+            crate::canvas_gpu::disable_on_current_thread();
             run(script, page, client, inbox, &term_flag, &flag, &parent, &busy);
             busy.store(false, Ordering::SeqCst);
             parent.send(FromWorker::Closed);
         })
         .ok()?;
-    Some(Handle { to, from, active, outbox, terminated, interrupt })
+    Some(Handle { to, from, active, outbox, terminated, interrupt, done })
 }
 
 fn run(script: Script, page: Url, client: Arc<Client>, inbox: Receiver<ToWorker>, terminated: &AtomicBool, interrupt: &std::sync::OnceLock<Arc<AtomicBool>>, parent: &Parent, active: &AtomicBool) {

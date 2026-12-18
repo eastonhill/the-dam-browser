@@ -33322,6 +33322,23 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (v instanceof DOMException) return { $: 'domex', n: String(v.name), m: String(v.message), s: typeof v.stack === 'string' ? v.stack : undefined };
       if (v instanceof Error) return { $: 'err', n: String(v.name), m: String(v.message), s: typeof v.stack === 'string' ? v.stack : undefined };
       if (typeof ImageData === 'function' && v instanceof ImageData) return { $: 'imgd', b: buffer(v.data.buffer.slice(v.data.byteOffset, v.data.byteOffset + v.data.byteLength)), w: v.width, h: v.height, cs: v.colorSpace };
+      if (typeof ImageBitmap === 'function' && v instanceof ImageBitmap) {
+        if (!v._clean) return fail('#<ImageBitmap>');
+        const w = v.width | 0, h = v.height | 0;
+        let b = -1;
+        if (w > 0 && h > 0 && v._source != null) {
+          let srcId = typeof v._source === 'number' ? v._source : null;
+          if (srcId === null) {
+            const tmp = documentObject.createElement('canvas');
+            tmp.width = w; tmp.height = h;
+            canvasNative.drawImage(tmp._id, v._source, 0, 0, w, h, 0, 0, w, h);
+            srcId = tmp._id;
+          }
+          const raw = canvasNative.getImageData(srcId, 0, 0, w, h);
+          if (raw) b = buffer(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+        }
+        return { $: 'imgb', w, h, c: v._clean !== false, b };
+      }
       if (typeof DOMPoint === 'function' && v instanceof DOMPoint) return { $: 'pt', r: false, x: v.x, y: v.y, z: v.z, w: v.w };
       if (typeof DOMPointReadOnly === 'function' && v instanceof DOMPointReadOnly) return { $: 'pt', r: true, x: v.x, y: v.y, z: v.z, w: v.w };
       if (typeof DOMRect === 'function' && v instanceof DOMRect) return { $: 'rect', r: false, x: v.x, y: v.y, w: v.width, h: v.height };
@@ -33387,6 +33404,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         case 'domex': { const x = new DOMException(e.m, e.n); if (e.s !== undefined) x.stack = e.s; made.push(x); return x; }
         case 'err': { const C = typeof global[e.n] === 'function' && global[e.n].prototype instanceof Error ? global[e.n] : Error; const x = new C(e.m); if (e.s !== undefined) x.stack = e.s; made.push(x); return x; }
         case 'imgd': { const x = new ImageData(new Uint8ClampedArray(buffer(e.b)), e.w, e.h, e.cs ? { colorSpace: e.cs } : undefined); made.push(x); return x; }
+        case 'imgb': {
+          const c = documentObject.createElement('canvas');
+          c.width = e.w; c.height = e.h;
+          if (e.w > 0 && e.h > 0 && e.b >= 0) {
+            canvasNative.putImageData(c._id, new Uint8ClampedArray(buffer(e.b)), e.w, e.h, 0, 0, 0, 0, e.w, e.h);
+          }
+          const bm = new ImageBitmap(c._id, e.w, e.h, e.c);
+          made.push(bm);
+          return bm;
+        }
         case 'pt': { const x = e.r ? new DOMPointReadOnly(e.x, e.y, e.z, e.w) : new DOMPoint(e.x, e.y, e.z, e.w); made.push(x); return x; }
         case 'rect': { const x = e.r ? new DOMRectReadOnly(e.x, e.y, e.w, e.h) : new DOMRect(e.x, e.y, e.w, e.h); made.push(x); return x; }
         case 'mat': { const x = e.r ? new DOMMatrixReadOnly() : new DOMMatrix(); x._m = e.m.slice(); x.is2D = !!e.d; made.push(x); return x; }

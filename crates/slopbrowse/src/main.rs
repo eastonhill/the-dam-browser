@@ -1024,7 +1024,16 @@ fn main() {
     let args = multiprocess::strip_multiprocess_flag(strip_global_flags(all));
     // The command-line modes load pages on this thread: give them the deep stack.
     let run_cli = |f: Box<dyn FnOnce() -> i32 + Send>| -> ! {
-        let code = std::thread::Builder::new().stack_size(SCRIPT_STACK).spawn(f).expect("could not start").join().unwrap_or(101);
+        let code = std::thread::Builder::new()
+            .stack_size(SCRIPT_STACK)
+            .spawn(move || {
+                let code = f();
+                canvas_gpu::shutdown_thread();
+                code
+            })
+            .expect("could not start")
+            .join()
+            .unwrap_or(101);
         std::process::exit(code)
     };
     let a = args.clone();
@@ -4028,7 +4037,7 @@ fn load_frames(client: &Arc<Client>, top: &Url, dom: &slop_html::Document, base:
     let drawn: Vec<Option<Picture>> = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .iter()
-            .map(|(_, url, w, h)| std::thread::Builder::new().stack_size(SCRIPT_STACK).spawn_scoped(scope, || draw(url, *w, *h)))
+            .map(|(_, url, w, h)| std::thread::Builder::new().stack_size(frames::FRAME_STACK).spawn_scoped(scope, || draw(url, *w, *h)))
             .collect();
         handles.into_iter().map(|h| h.ok().and_then(|h| h.join().ok()).flatten()).collect()
     });

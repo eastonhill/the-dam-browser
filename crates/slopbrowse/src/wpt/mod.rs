@@ -833,8 +833,10 @@ fn child(args: &[String]) -> i32 {
     };
     println!("{RESULT_PREFIX}{}", result.to_text());
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    // Exit immediately so detached background worker threads cannot stall
-    // Windows `ExitProcess` / loader-lock teardown after the result is flushed.
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // Exit immediately so detached background pool threads cannot stall
+    // Windows `ExitProcess` / loader-lock teardown or race with Unix `atexit`
+    // GPU driver destructors after the result is flushed.
     #[cfg(windows)]
     {
         unsafe extern "system" {
@@ -844,6 +846,15 @@ fn child(args: &[String]) -> i32 {
         // and stdout has just been flushed with the complete WPT-RESULT line.
         unsafe { TerminateProcess(-1isize, 0) };
     }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        // SAFETY: stdout and stderr have been flushed with the complete WPT-RESULT line.
+        unsafe { _exit(0) };
+    }
+    #[allow(unreachable_code)]
     std::process::exit(0);
 }
 

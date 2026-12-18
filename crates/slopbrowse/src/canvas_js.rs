@@ -2847,16 +2847,12 @@ pub(super) fn install_canvas(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let (client, page, done) = (st.client.clone(), st.url.borrow().clone(), st.images_done.clone());
         let inflight = crate::begin_inflight_picture(&key);
         st.fetches_pending.set(st.fetches_pending.get() + 1);
-        let spawned = std::thread::Builder::new().name("image".into()).spawn(move || {
+        super::spawn_fetch(move || {
             let (pic, cors) = fetch_picture_cors(&client, &page, &url);
             inflight.finish(pic.clone());
-            done.lock().unwrap().push((key, pic, cors));
+            done.lock().unwrap_or_else(|e| e.into_inner()).push((key, pic, cors));
             crate::multiprocess::notify_script_wake();
         });
-        if spawned.is_err() {
-            st.fetches_pending.set(st.fetches_pending.get() - 1);
-            return Ok(Value::Bool(false));
-        }
         Ok(Value::Null)
     });
     // cacheImageBytes(url, bytes): decode a blob: URL's bytes (one char

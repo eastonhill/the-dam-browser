@@ -19,7 +19,7 @@ use slop_html::NodeId;
 use slop_net::Client;
 use slop_url::Url;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -30,6 +30,12 @@ pub const MAX_FRAMES: usize = 8;
 pub const MAX_HIDDEN: usize = 3;
 /// How deep frames nest: a frame in a frame in the page.
 pub const MAX_DEPTH: usize = 2;
+/// Stack size for live and static iframe threads: 32 MiB supports 1500 levels
+/// of JS parser/compiler recursion while keeping virtual address space bounded
+/// when pages spawn many cross-origin iframes under `RLIMIT_AS`.
+pub const FRAME_STACK: usize = 32 << 20;
+/// Maximum time `Handle::drop` waits for an in-process frame thread to exit.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
 /// How long a frame's scripts may run while it loads.
 const SCRIPT_TIME: Duration = Duration::from_secs(4);
 /// Internal control origin for `ToFrame::Message` carrying a cross-window navigation request.
@@ -53,6 +59,8 @@ pub enum ToFrame {
     Message { json: String, buffers: Vec<Vec<u8>>, origin: String, source_name: Option<String> },
     /// The iframe has a new size.
     Resize(u32, u32),
+    /// The embedding document is tearing down this frame.
+    Close,
 }
 
 pub enum Key {
@@ -85,6 +93,38 @@ pub struct Handle {
     /// The address the frame was started with (the iframe's `src`, resolved).
     pub src: String,
     pub size: (u32, u32),
+    /// Completion signal for in-process frame threads (`None` for OOPIF proxies).
+    pub(crate) done: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl Handle {
+    /// Ask the frame thread to stop without blocking; `Drop` then waits
+    /// briefly for completion.
+    pub fn signal_close(&self) {
+        let _ = self.to.send(ToFrame::Close);
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.signal_close();
+        if let Some(done) = &self.done {
+            let (lock, cvar) = &**done;
+            let deadline = Instant::now() + SHUTDOWN_WAIT;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, res) = cvar.wait_timeout(finished, rem).unwrap_or_else(|e| e.into_inner());
+                finished = guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// One live child frame in its parent document's frame list, shared with
@@ -227,17 +267,23 @@ pub fn spawn(
     let outbox = Arc::new(AtomicUsize::new(0));
     let link = ParentLink { to: out, outbox: outbox.clone(), origin, node, name, siblings, sandbox };
     let (busy, depth, src) = (active.clone(), DEPTH.with(Cell::get) + 1, url.to_string());
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_tx = done.clone();
     std::thread::Builder::new()
         .name("frame".into())
-        .stack_size(crate::SCRIPT_STACK)
+        .stack_size(FRAME_STACK)
         .spawn(move || {
-            struct BusyReset(Arc<AtomicBool>);
+            struct BusyReset(Arc<AtomicBool>, Arc<(Mutex<bool>, Condvar)>);
             impl Drop for BusyReset {
                 fn drop(&mut self) {
+                    crate::canvas_gpu::shutdown_thread();
                     self.0.store(false, Ordering::SeqCst);
+                    let (lock, cvar) = &*self.1;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cvar.notify_all();
                 }
             }
-            let _reset = BusyReset(busy.clone());
+            let _reset = BusyReset(busy.clone(), done_tx);
             PARENT.with(|p| *p.borrow_mut() = Some(link.clone()));
             DEPTH.with(|d| d.set(depth));
             script::set_thread_load_limit(SCRIPT_TIME);
@@ -246,7 +292,7 @@ pub fn spawn(
             }));
         })
         .ok()?;
-    Some(Handle { to, from, active, outbox, src, size })
+    Some(Handle { to, from, active, outbox, src, size, done: Some(done) })
 }
 
 /// One document after another (the frame navigates by its links and
@@ -278,7 +324,11 @@ fn run(client: &Arc<Client>, top: &Url, mut url: Url, mut size: (u32, u32), scri
                 origin: NAV_LOADED_ORIGIN.to_string(),
             });
             active.store(false, Ordering::SeqCst);
-            while inbox.recv().is_ok() {}
+            while let Ok(msg) = inbox.recv() {
+                if matches!(msg, ToFrame::Close) {
+                    break;
+                }
+            }
             return;
         };
         if let Ok(mut list) = parent.siblings.lock()
@@ -533,6 +583,7 @@ fn serve(
                             host.dispatch(None, "resize", false, false);
                         }
                     }
+                    ToFrame::Close => return None,
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

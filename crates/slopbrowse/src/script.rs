@@ -189,6 +189,13 @@ fn fetch_pool() -> &'static FetchPool {
     FETCH_POOL.get_or_init(FetchPool::new)
 }
 
+/// Queue a short-lived background fetch/decode job on the bounded `FETCH_POOL`
+/// (at most `MAX_FETCH_WORKERS` threads, 1 MiB stack each) instead of spawning
+/// an unbounded OS thread per image/resource.
+pub(crate) fn spawn_fetch(job: impl FnOnce() + Send + 'static) {
+    fetch_pool().spawn(job);
+}
+
 /// How much `localStorage` one origin may hold, in UTF-16 code units of keys and values.
 const STORAGE_QUOTA: usize = 5 * 1024 * 1024;
 
@@ -6202,6 +6209,20 @@ impl Drop for ScriptHost {
         if let Ok(mut hub) = BROADCAST_HUB.lock() {
             hub.remove(&self.state.host_id);
         }
+        // Signal all workers and child frames in parallel before dropping them
+        // so dozens of workers/frames shut down concurrently instead of waiting
+        // one by one (and clear `frame_siblings` so frame inboxes disconnect).
+        for worker in self.state.workers.borrow().values() {
+            worker.signal_terminate();
+        }
+        for frame in self.state.frames.borrow().values() {
+            frame.signal_close();
+        }
+        if let Ok(mut list) = self.state.frame_siblings.lock() {
+            list.clear();
+        }
+        self.state.workers.borrow_mut().clear();
+        self.state.frames.borrow_mut().clear();
     }
 }
 
@@ -7987,7 +8008,7 @@ impl ScriptHost {
                 }
                 self.call_global("__frameResize", &[Value::Number(iframe_id as f64)]);
             }
-            crate::frames::ToFrame::Message { .. } => {}
+            crate::frames::ToFrame::Message { .. } | crate::frames::ToFrame::Close => {}
         }
     }
 
@@ -18689,7 +18710,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let (client, page, done) = (st.client.clone(), st.url.borrow().clone(), st.images_done.clone());
         let inflight = crate::begin_inflight_picture(&key);
         st.fetches_pending.set(st.fetches_pending.get() + 1);
-        let spawned = std::thread::Builder::new().name("image".into()).spawn(move || {
+        spawn_fetch(move || {
             let mut options = RequestOptions::default().with_referrer(&page).with_destination(slop_net::Destination::Image);
             options.referrer_policy = referrer_policy;
             options.timeout = Some(FETCH_TIMEOUT);
@@ -18711,10 +18732,6 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             done.lock().unwrap_or_else(|e| e.into_inner()).push((key, pic, cors));
             crate::multiprocess::notify_script_wake();
         });
-        if spawned.is_err() {
-            st.fetches_pending.set(st.fetches_pending.get() - 1);
-            return Ok(Value::Bool(false));
-        }
         Ok(Value::Null)
     });
     // fetchScript(url) -> { text, url } | { error }: a script element's
@@ -19006,7 +19023,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         };
         // SLOP_DEBUG_FETCH_BODY: the whole response body once it has ended.
         let debug_url = debug_body_filter().map(|_| request.url.to_string()).filter(|u| debug_body_filter().is_some_and(|f| u.contains(&f)));
-        let spawned = std::thread::Builder::new().name("fetch stream".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("fetch stream".into()).stack_size(FETCH_WORKER_STACK).spawn(move || {
             use std::io::Read;
             let mut debug_acc: Vec<u8> = Vec::new();
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -29875,6 +29892,78 @@ mod tests {
             h.dom().title().as_deref(),
             Some("sup:true|sha3:true|cshake:true|tshake:true|kt:true|kmac:true,true|cc:true|ocb:true|x448:true|ed448:true,true|a2:true")
         );
+    }
+
+    #[test]
+    fn many_offscreen_canvas_workers_complete_and_shut_down_cleanly() {
+        let script = r#"
+            let done = 0;
+            const total = 26;
+            const src = `self.onmessage = () => {
+                const c = new OffscreenCanvas(40, 30);
+                const ctx = c.getContext('2d');
+                ctx.fillStyle = 'rgb(10, 200, 30)';
+                ctx.fillRect(0, 0, 40, 30);
+                const bm = c.transferToImageBitmap();
+                self.postMessage(bm, [bm]);
+            };`;
+            for (let i = 0; i < total; i++) {
+                const w = new Worker(URL.createObjectURL(new Blob([src])));
+                w.onerror = e => { document.title = 'err:' + e.message; };
+                w.onmessage = e => {
+                    const out = document.createElement('canvas');
+                    out.width = 40; out.height = 30;
+                    const octx = out.getContext('2d');
+                    octx.drawImage(e.data, 0, 0);
+                    const px = octx.getImageData(10, 10, 1, 1).data;
+                    if (px[0] === 10 && px[1] === 200 && px[2] === 30) {
+                        done++;
+                        if (done === total) document.title = 'ok:' + done;
+                    } else {
+                        document.title = 'badpx:' + Array.from(px).join(',');
+                    }
+                };
+                w.postMessage(i);
+            }
+        "#;
+        let (_, title) = run_media("<title>t</title>", script, Duration::from_secs(15));
+        assert_eq!(title, "ok:26");
+    }
+
+    #[test]
+    fn fifty_sequential_workers_without_terminate_succeed() {
+        let script = r#"
+            (async () => {
+                let count = 0;
+                for (let i = 0; i < 49; i++) {
+                    await new Promise((resolve, reject) => {
+                        const w = new Worker(URL.createObjectURL(new Blob(['postMessage(performance.timeOrigin)'])));
+                        w.onerror = e => reject(new Error(e.message || 'worker error'));
+                        w.onmessage = () => { count++; resolve(); };
+                    });
+                }
+                document.title = 'workers:' + count;
+            })().catch(e => { document.title = 'err:' + e.message; });
+        "#;
+        let (_, title) = run_media("<title>t</title>", script, Duration::from_secs(20));
+        assert_eq!(title, "workers:49");
+    }
+
+    #[test]
+    fn worker_32mb_stack_handles_deep_js_nesting() {
+        let script = r#"
+            const expr = '('.repeat(100) + '42' + ')'.repeat(100);
+            const src = `
+                const v = ${expr};
+                function rec(n) { return n <= 0 ? 0 : 1 + rec(n - 1); }
+                postMessage(v + ':' + rec(600));
+            `;
+            const w = new Worker(URL.createObjectURL(new Blob([src])));
+            w.onerror = e => { document.title = 'err:' + e.message; };
+            w.onmessage = e => { document.title = 'deep:' + e.data; };
+        "#;
+        let (_, title) = run_media("<title>t</title>", script, Duration::from_secs(10));
+        assert_eq!(title, "deep:42:600");
     }
 }
 

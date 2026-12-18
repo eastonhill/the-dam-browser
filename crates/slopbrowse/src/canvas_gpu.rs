@@ -65,6 +65,30 @@ fn with_engine<R>(f: impl FnOnce(&mut GpuRenderer) -> R) -> Option<R> {
         .flatten()
 }
 
+/// Disable the thread-local headless GPU renderer on the current thread so
+/// 2D `<canvas>` / `OffscreenCanvas` stays on CPU rasterization without
+/// creating per-thread EGL/GL contexts (e.g. on worker threads, where 2D
+/// canvases cannot zero-copy export to the window compositor and always
+/// read back CPU pixels for `transferToImageBitmap` / `postMessage`).
+pub fn disable_on_current_thread() {
+    let _ = ENGINE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(None);
+        }
+    });
+}
+
+/// Explicitly drop the thread-local headless GPU renderer on the current
+/// thread before thread exit, avoiding EGL/GL driver calls during late TLS
+/// destruction or concurrent process `atexit` teardown.
+pub fn shutdown_thread() {
+    let _ = ENGINE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(None);
+        }
+    });
+}
+
 /// True if a headless GPU renderer can be used for 2D `<canvas>` acceleration.
 pub fn gpu_available() -> bool {
     if GpuRenderer::disabled_by_env() {
