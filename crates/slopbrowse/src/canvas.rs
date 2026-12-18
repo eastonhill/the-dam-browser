@@ -6451,7 +6451,12 @@ impl Canvas2D {
                             sx += 1;
                         }
                     }
-                } else if cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false) && alpha >= 1.0 {
+                } else if cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false) {
+                    let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    let full_alpha = alpha_u32 >= 255;
+                    if alpha_u32 == 0 {
+                        return true;
+                    }
                     let (iw, ih) = (image.width as usize, image.height as usize);
                     let (x_lo, x_hi, y_lo, y_hi) = match *clamp {
                         Some([lx0, ly0, lx1, ly1]) => (
@@ -6510,15 +6515,32 @@ impl Canvas2D {
                             for (dx, &sx) in x_lut.iter().enumerate() {
                                 if sx != usize::MAX {
                                     let sp = &src_row[sx * 4..sx * 4 + 4];
-                                    let sa_u8 = sp[3];
-                                    if sa_u8 == 255 {
+                                    let sa8 = if full_alpha { sp[3] as u32 } else { (sp[3] as u32 * alpha_u32 + 127) / 255 };
+                                    if sa8 >= 255 {
                                         let di = dst_row + (ix0 + dx) * 4;
                                         rgba[di..di + 4].copy_from_slice(sp);
-                                    } else if sa_u8 > 0 {
+                                    } else if sa8 > 0 {
                                         let di = dst_row + (ix0 + dx) * 4;
-                                        let sa = sa_u8 as f32 / 255.0;
-                                        let color = [sp[0] as f32 / 255.0, sp[1] as f32 / 255.0, sp[2] as f32 / 255.0, sa];
-                                        source_over_pixel_fast(&mut rgba[di..di + 4], color, [sp[0], sp[1], sp[2]], sa);
+                                        let da8 = rgba[di + 3] as u32;
+                                        if da8 == 0 {
+                                            rgba[di] = sp[0];
+                                            rgba[di + 1] = sp[1];
+                                            rgba[di + 2] = sp[2];
+                                            rgba[di + 3] = sa8 as u8;
+                                        } else if da8 == 255 {
+                                            let inv = 255 - sa8;
+                                            rgba[di] = ((sp[0] as u32 * sa8 + rgba[di] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 1] = ((sp[1] as u32 * sa8 + rgba[di + 1] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 2] = ((sp[2] as u32 * sa8 + rgba[di + 2] as u32 * inv + 127) / 255) as u8;
+                                        } else {
+                                            let inv = 255 - sa8;
+                                            let da_inv = (da8 * inv + 127) / 255;
+                                            let out_a = sa8 + da_inv;
+                                            rgba[di] = ((sp[0] as u32 * sa8 + rgba[di] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 1] = ((sp[1] as u32 * sa8 + rgba[di + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 2] = ((sp[2] as u32 * sa8 + rgba[di + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 3] = out_a.min(255) as u8;
+                                        }
                                     }
                                 }
                             }
@@ -6559,20 +6581,38 @@ impl Canvas2D {
                                 let a01 = src[p01 + 3] as u32;
                                 let a11 = src[p11 + 3] as u32;
                                 let di = dst_row + (ix0 + dx) * 4;
-                                if (a00 & a10 & a01 & a11) == 255 {
+                                if full_alpha && (a00 & a10 & a01 & a11) == 255 {
                                     rgba[di] = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
                                     rgba[di + 1] = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
                                     rgba[di + 2] = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255) as u8;
                                     rgba[di + 3] = 255;
                                 } else {
-                                    let sa_u8 = ((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 128) >> 8).min(255);
-                                    if sa_u8 > 0 {
-                                        let sr = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
-                                        let sg = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
-                                        let sb = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255) as u8;
-                                        let sa = sa_u8 as f32 / 255.0;
-                                        let color = [sr as f32 / 255.0, sg as f32 / 255.0, sb as f32 / 255.0, sa];
-                                        source_over_pixel_fast(&mut rgba[di..di + 4], color, [sr, sg, sb], sa);
+                                    let raw_a = ((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 128) >> 8).min(255);
+                                    let sa8 = if full_alpha { raw_a } else { (raw_a * alpha_u32 + 127) / 255 };
+                                    if sa8 > 0 {
+                                        let sr = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255);
+                                        let sg = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255);
+                                        let sb = ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255);
+                                        let da8 = rgba[di + 3] as u32;
+                                        if da8 == 0 {
+                                            rgba[di] = sr as u8;
+                                            rgba[di + 1] = sg as u8;
+                                            rgba[di + 2] = sb as u8;
+                                            rgba[di + 3] = sa8 as u8;
+                                        } else if da8 == 255 {
+                                            let inv = 255 - sa8;
+                                            rgba[di] = ((sr * sa8 + rgba[di] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * inv + 127) / 255) as u8;
+                                            rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * inv + 127) / 255) as u8;
+                                        } else {
+                                            let inv = 255 - sa8;
+                                            let da_inv = (da8 * inv + 127) / 255;
+                                            let out_a = sa8 + da_inv;
+                                            rgba[di] = ((sr * sa8 + rgba[di] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 1] = ((sg * sa8 + rgba[di + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 2] = ((sb * sa8 + rgba[di + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                            rgba[di + 3] = out_a.min(255) as u8;
+                                        }
                                     }
                                 }
                             }
