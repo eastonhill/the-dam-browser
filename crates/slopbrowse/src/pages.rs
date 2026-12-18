@@ -567,6 +567,10 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
          <select name=https_only><option value=off{}>Avstängd (tillåt HTTP och HTTPS)</option><option value=on{}>På (uppgradera till HTTPS, varna vid HTTP)</option></select>\
          <p>Lokala adresser (<code>localhost</code> / <code>127.0.0.1</code>) är alltid undantagna.</p></div>\
          </div>\
+         <div class=cols>\
+         <div class=field><div class=field-title>Inbyggd lösenordshanterare</div>\
+         <select name=password_manager><option value=on{}>På (fråga om spara &amp; Ctrl+Skift+L)</option><option value=off{}>Avstängd (för Bitwarden / KeePassXC / OS-autofyll)</option></select>\
+         <p>Stäng av helt om du använder en extern lösenordshanterare så att inga spara-rutor eller <code>Ctrl+Skift+L</code> kolliderar.</p></div>\
          <div class=field><div class=field-title>Automatisk uppspelning (Autoplay)</div><select name=autoplay>",
         if s.adblock { " selected" } else { "" },
         if s.adblock { "" } else { " selected" },
@@ -581,13 +585,15 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
         if s.hide_cookie_banners { " selected" } else { "" },
         if s.hide_cookie_banners { "" } else { " selected" },
         if !s.https_only { " selected" } else { "" },
-        if s.https_only { " selected" } else { "" }
+        if s.https_only { " selected" } else { "" },
+        if s.password_manager { " selected" } else { "" },
+        if !s.password_manager { " selected" } else { "" }
     ));
     for p in crate::media::AutoplayPolicy::ALL {
         let sel = if p == s.autoplay { " selected" } else { "" };
         html.push_str(&format!("<option value={}{sel}>{}</option>", p.key(), p.name()));
     }
-    html.push_str("</select></div><ul class=lists>");
+    html.push_str("</select></div></div><ul class=lists>");
     for (_, name, address) in adblock::LISTS {
         html.push_str(&format!("<li><b>{}</b>: {}</li>", escape(name), escape(address)));
     }
@@ -622,6 +628,7 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
 /// search, masked reveal toggle, manual add, remove and never-save exclusions.
 pub fn passwords_page(
     store: &passwords::PasswordStore,
+    enabled: bool,
     query: &str,
     reveal_idx: Option<usize>,
     notice: Option<&str>,
@@ -631,6 +638,10 @@ pub fn passwords_page(
     let extra = "<style>\
         .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}\
         .searchform{display:flex;gap:8px;flex:1;max-width:380px}\
+        .pwstatus{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin-bottom:16px}\
+        .pwstatus.off{border-color:var(--danger);background:var(--danger-soft)}\
+        .pwstatus a{display:inline-block;padding:6px 12px;border-radius:8px;background:var(--accent-soft);color:var(--accent-text);font-size:12.5px;font-weight:600;white-space:nowrap}\
+        .pwstatus a.offbtn{background:var(--danger-soft);color:var(--danger)}\
         .prow{display:flex;align-items:center;gap:14px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin-bottom:8px;box-shadow:var(--shadow)}\
         .pinfo{min-width:0;flex:1}\
         .porigin{font-size:14.5px;font-weight:600;color:var(--text);word-break:break-word}\
@@ -645,10 +656,15 @@ pub fn passwords_page(
         </style>";
     let q_trimmed = query.trim();
     let q_lower = q_trimmed.to_lowercase();
+    let subtitle = if enabled {
+        "Lagras krypterat lokalt med AEAD + OS-nyckel. Tryck <kbd>Ctrl+Skift+L</kbd> på en inloggningssida för att fylla i manuellt."
+    } else {
+        "Inbyggd lösenordshanterare är avstängd — inga spara-rutor, autofyll-tips eller <kbd>Ctrl+Skift+L</kbd> fångas av webbläsaren."
+    };
     let mut html = format!(
         "<!doctype html><title>Lösenord</title>{css}{extra}<div class=wrap>\
          <div class=top>\
-           <div><h1>Lösenord</h1><p>Lagras krypterat lokalt med AEAD + OS-nyckel. Tryck <kbd>Ctrl+Skift+L</kbd> på en inloggningssida för att fylla i manuellt.</p></div>\
+           <div><h1>Lösenord</h1><p>{subtitle}</p></div>\
            <form class=searchform action=\"{PASSWORDS}\">\
              <input type=text name=q value=\"{qv}\" placeholder=\"Sök webbplats eller användare …\">\
              <button>Sök</button>\
@@ -656,6 +672,21 @@ pub fn passwords_page(
          </div>",
         qv = attr(q_trimmed),
     );
+    if enabled {
+        html.push_str(&format!(
+            "<div class=pwstatus>\
+               <span>Använder du Bitwarden, KeePassXC eller OS-autofyll? Du kan stänga av den inbyggda lösenordshanteraren helt.</span>\
+               <a class=offbtn href=\"{PASSWORDS}?enabled=off\">Stäng av lösenordshanteraren</a>\
+             </div>"
+        ));
+    } else {
+        html.push_str(&format!(
+            "<div class=\"pwstatus off\">\
+               <span><b>Inbyggd lösenordshanterare är avstängd.</b> Befintliga poster nedan kan fortfarande visas eller rensas.</span>\
+               <a href=\"{PASSWORDS}?enabled=on\">Aktivera igen</a>\
+             </div>"
+        ));
+    }
     if let Some(msg) = notice {
         html.push_str(&format!("<div class=banner>✓ {}</div>", escape(msg)));
     }
@@ -675,7 +706,11 @@ pub fn passwords_page(
     html.push_str(&format!("<h2>Sparade inloggningar ({})</h2>", filtered.len()));
     if filtered.is_empty() {
         let msg = if store.is_empty() {
-            "Inga sparade lösenord än. När du loggar in på en HTTPS-sida (eller lokal värd) frågar SlopBrowse om du vill spara."
+            if enabled {
+                "Inga sparade lösenord än. När du loggar in på en HTTPS-sida (eller lokal värd) frågar SlopBrowse om du vill spara."
+            } else {
+                "Inga sparade lösenord. Den inbyggda lösenordshanteraren är avstängd."
+            }
         } else {
             "Inga sparade inloggningar matchade sökningen."
         };

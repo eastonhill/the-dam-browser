@@ -399,7 +399,14 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
 
 /// What the browser menu offers. `bookmarked`: whether the page shown is
 /// bookmarked (None: it cannot be).
-pub fn app_commands(bookmarked: Option<bool>, zoom_pct: u32, theme: ThemeMode, density: Density, update: Option<&crate::update::ReleaseInfo>) -> Vec<Command> {
+pub fn app_commands(
+    bookmarked: Option<bool>,
+    zoom_pct: u32,
+    theme: ThemeMode,
+    density: Density,
+    password_manager: bool,
+    update: Option<&crate::update::ReleaseInfo>,
+) -> Vec<Command> {
     let mut out = Vec::new();
     if let Some(rel) = update {
         out.push(Command::OpenUpdate(rel.tag.clone(), rel.url.clone()));
@@ -414,8 +421,10 @@ pub fn app_commands(bookmarked: Option<bool>, zoom_pct: u32, theme: ThemeMode, d
         Command::Page("about:history"),
         Command::Page("about:downloads"),
         Command::Page("about:passwords"),
-        Command::FillPassword,
     ]);
+    if password_manager {
+        out.push(Command::FillPassword);
+    }
     if let Some(marked) = bookmarked {
         out.push(Command::Bookmark(marked));
     }
@@ -581,10 +590,13 @@ mod tests {
         let m = Menu::new(commands, (990.0, 790.0), (1000.0, 800.0), 1.0);
         assert!(m.origin.0 + WIDTH <= 1000.0);
         assert!(m.origin.1 + Menu::total_height(&m.commands) <= 800.0);
-        let app = app_commands(Some(true), 100, ThemeMode::Light, Density::Normal, None);
-        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)) && app.contains(&Command::BookmarkAllTabs));
-        assert!(!app_commands(None, 100, ThemeMode::Light, Density::Normal, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
-        assert!(app_commands(None, 100, ThemeMode::Light, Density::Normal, None).contains(&Command::BookmarkAllTabs));
+        let app = app_commands(Some(true), 100, ThemeMode::Light, Density::Normal, true, None);
+        assert!(app.contains(&Command::Page("about:settings")) && app.contains(&Command::Page("about:bookmarks")) && app.contains(&Command::Bookmark(true)) && app.contains(&Command::BookmarkAllTabs) && app.contains(&Command::FillPassword));
+        assert!(!app_commands(None, 100, ThemeMode::Light, Density::Normal, true, None).iter().any(|c| matches!(c, Command::Bookmark(_))));
+        assert!(app_commands(None, 100, ThemeMode::Light, Density::Normal, true, None).contains(&Command::BookmarkAllTabs));
+        let no_pw = app_commands(Some(false), 100, ThemeMode::Light, Density::Normal, false, None);
+        assert!(!no_pw.contains(&Command::FillPassword));
+        assert!(no_pw.contains(&Command::Page("about:passwords")));
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");
         assert_eq!(Command::Page("about:bookmarks").label(), "Bokmärken\tCtrl+Skift+O");
         assert_eq!(Command::BookmarkAllTabs.label(), "Bokmärk alla flikar\tCtrl+Skift+D");

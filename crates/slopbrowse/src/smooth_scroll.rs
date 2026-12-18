@@ -17,10 +17,22 @@ const TAU_SECS: f32 = 0.032;
 /// for zero-latency responsiveness before the smooth tail glides to rest.
 const INITIAL_KICK: f32 = 0.25;
 
+/// One frame step produced by [`SmoothScroll::tick_step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollStep {
+    /// Relative scroll delta (wheel / keyboard scroll; may target inner scrollers).
+    Delta(f32),
+    /// Absolute vertical scroll offset for the main document (e.g. click active tab to top).
+    DocumentY(f32),
+}
+
 #[derive(Clone, Debug)]
 pub struct SmoothScroll {
     /// Remaining signed pixel delta to glide through.
     remaining: f32,
+    /// When set, `SmoothScroll` glides the main document to an absolute Y offset
+    /// rather than dispatching cursor-targeted relative deltas.
+    doc_pos: Option<f32>,
     last_tick: Instant,
     pub enabled: bool,
     pub reduced_motion: bool,
@@ -30,6 +42,7 @@ impl Default for SmoothScroll {
     fn default() -> Self {
         Self {
             remaining: 0.0,
+            doc_pos: None,
             last_tick: Instant::now(),
             enabled: true,
             reduced_motion: false,
@@ -50,16 +63,23 @@ impl SmoothScroll {
 
     pub fn cancel(&mut self) {
         self.remaining = 0.0;
+        self.doc_pos = None;
     }
 
     pub fn is_active(&self) -> bool {
         self.remaining.abs() >= 0.5
     }
 
+    /// True while smoothly gliding the main document upward (e.g. click-active-tab scroll to top).
+    pub fn is_scrolling_document_up(&self) -> bool {
+        self.doc_pos.is_some() && self.remaining < -0.5
+    }
+
     /// Queue a relative scroll `delta`. Returns the immediate pixel step to
     /// apply on this very frame (100% when disabled/reduced-motion, or a
     /// snappy 25% kick when smooth scrolling is active).
     pub fn push_delta(&mut self, delta: f32, now: Instant) -> f32 {
+        self.doc_pos = None;
         if !delta.is_finite() || delta.abs() < 0.01 {
             return 0.0;
         }
@@ -82,6 +102,43 @@ impl SmoothScroll {
         let clamped = dest.clamp(0.0, max_scroll.max(0.0));
         self.cancel();
         self.push_delta(clamped - current, now)
+    }
+
+    /// Smoothly glide the main document from `current` to absolute offset `dest`
+    /// (clamped to `0.0..=max_scroll`). Returns the immediate absolute Y offset
+    /// to apply on this frame, or `None` if already at `dest`.
+    pub fn scroll_document_to(&mut self, current: f32, dest: f32, max_scroll: f32, now: Instant) -> Option<f32> {
+        let target = dest.clamp(0.0, max_scroll.max(0.0));
+        let delta = target - current;
+        self.cancel();
+        if !delta.is_finite() || delta.abs() < 0.01 {
+            return None;
+        }
+        if !self.enabled || self.reduced_motion || delta.abs() < 2.0 {
+            return Some(target);
+        }
+        let kick = delta * INITIAL_KICK;
+        let pos = (current + kick).clamp(0.0, max_scroll.max(0.0));
+        self.remaining = target - pos;
+        self.doc_pos = Some(pos);
+        self.last_tick = now;
+        Some(pos)
+    }
+
+    /// Advance the smooth scroll animation to `now`, distinguishing relative
+    /// pointer scrolls from absolute main-document glides.
+    pub fn tick_step(&mut self, now: Instant) -> Option<ScrollStep> {
+        let dy = self.tick(now)?;
+        if let Some(pos) = &mut self.doc_pos {
+            *pos = (*pos + dy).max(0.0);
+            let out = *pos;
+            if !self.is_active() {
+                self.doc_pos = None;
+            }
+            Some(ScrollStep::DocumentY(out))
+        } else {
+            Some(ScrollStep::Delta(dy))
+        }
     }
 
     /// Advance the smooth scroll animation to `now`. Returns the incremental
@@ -183,6 +240,65 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(sc.push_delta(150.0, t0), 150.0);
         assert!(!sc.is_active());
+    }
+
+    #[test]
+    fn scroll_document_to_glides_cleanly_to_exact_top_and_back() {
+        let mut sc = SmoothScroll::default();
+        let t0 = Instant::now();
+        let first = sc.scroll_document_to(800.0, 0.0, 2000.0, t0).expect("initial kick");
+        assert!((first - 600.0).abs() < 0.01, "expected 25% kick toward 0, got {first}");
+        assert!(sc.is_active());
+        assert!(sc.is_scrolling_document_up());
+
+        let mut pos = first;
+        let mut t = t0;
+        for _ in 0..40 {
+            if !sc.is_active() {
+                break;
+            }
+            t += FRAME_INTERVAL;
+            if let Some(step) = sc.tick_step(t) {
+                let ScrollStep::DocumentY(y) = step else {
+                    panic!("expected DocumentY step, got {step:?}");
+                };
+                assert!(y <= pos);
+                pos = y;
+            }
+        }
+        assert!(!sc.is_active());
+        assert!(!sc.is_scrolling_document_up());
+        assert!((pos - 0.0).abs() < 0.001, "must settle at exact top 0.0, got {pos}");
+
+        // Second click restores smoothly back to previous scroll position (clamped to max_scroll).
+        let back_first = sc.scroll_document_to(0.0, 800.0, 600.0, t).expect("restore kick");
+        assert!((back_first - 150.0).abs() < 0.01);
+        assert!(!sc.is_scrolling_document_up());
+        let mut back_pos = back_first;
+        for _ in 0..40 {
+            if !sc.is_active() {
+                break;
+            }
+            t += FRAME_INTERVAL;
+            if let Some(ScrollStep::DocumentY(y)) = sc.tick_step(t) {
+                back_pos = y;
+            }
+        }
+        assert!(!sc.is_active());
+        assert!((back_pos - 600.0).abs() < 0.001, "must settle at clamped max_scroll 600.0, got {back_pos}");
+    }
+
+    #[test]
+    fn scroll_document_to_jumps_immediately_when_smooth_disabled_or_reduced_motion() {
+        let t0 = Instant::now();
+        let mut disabled = SmoothScroll::new(false);
+        assert_eq!(disabled.scroll_document_to(500.0, 0.0, 1000.0, t0), Some(0.0));
+        assert!(!disabled.is_active());
+
+        let mut reduced = SmoothScroll::new(true).with_reduced_motion(true);
+        assert_eq!(reduced.scroll_document_to(500.0, 0.0, 1000.0, t0), Some(0.0));
+        assert!(!reduced.is_active());
+        assert_eq!(reduced.scroll_document_to(0.0, 0.0, 1000.0, t0), None);
     }
 }
 

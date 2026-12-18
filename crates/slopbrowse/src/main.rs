@@ -1214,7 +1214,7 @@ fn cli_builtin_page(
         BOOKMARKS => Some(pages::bookmarks_page(&profile::Bookmarks::load(), "", None, theme)),
         "about:history" => Some(pages::history_page(&profile::History::load(), "", theme)),
         DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), theme)),
-        PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), "", None, None, theme)),
+        PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), settings.password_manager, "", None, None, theme)),
         SETTINGS => Some(pages::settings_page(settings, None, theme)),
         HTTPS_ONLY => Some(pages::https_only_status_page(settings.https_only, theme)),
         _ => None,
@@ -1811,7 +1811,7 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
         chrome::paint_toolbar(&mut canvas, &mut fonts, &mut cache, &state, 1.0, &mut geo);
         // SLOP_SHOW_MENU=1: with the browser menu open.
         if std::env::var_os("SLOP_SHOW_MENU").is_some() {
-            let commands = menu::app_commands(Some(false), 100, theme_mode, settings.density, fake_update.as_ref());
+            let commands = menu::app_commands(Some(false), 100, theme_mode, settings.density, settings.password_manager, fake_update.as_ref());
             let m = menu::Menu::new(commands, (width as f32 - 4.0, metrics.total_height - 2.0), (width as f32, height as f32), 1.0);
             chrome::paint_menu(&mut canvas, &mut fonts, &mut cache, &m, Some(3), (0.0, 0.0), &theme, 1.0);
         }
@@ -7026,13 +7026,20 @@ impl App {
     }
 
     fn toggle_active_tab_scroll(&mut self) {
-        if self.scroll_y > 1.0 {
+        let scrolling_up = self.smooth_scroll.is_scrolling_document_up();
+        if self.scroll_y > 1.0 && !(scrolling_up && self.prev_scroll_y.is_some()) {
             let prev = self.scroll_y;
-            self.scroll_by(-self.scroll_y);
             self.prev_scroll_y = Some(prev);
+            let max = self.max_scroll();
+            if let Some(y) = self.smooth_scroll.scroll_document_to(self.scroll_y, 0.0, max, Instant::now()) {
+                self.scroll_document_to_y(y);
+            }
             self.show_toast("Scrollade till toppen (klicka igen för att återgå)");
         } else if let Some(prev) = self.prev_scroll_y.take() {
-            self.scroll_by(prev - self.scroll_y);
+            let max = self.max_scroll();
+            if let Some(y) = self.smooth_scroll.scroll_document_to(self.scroll_y, prev, max, Instant::now()) {
+                self.scroll_document_to_y(y);
+            }
             self.show_toast("Återgick till scrollposition");
         }
     }
@@ -7455,9 +7462,11 @@ impl App {
             menu::Command::Page("about:history"),
             menu::Command::Page("about:downloads"),
             menu::Command::Page("about:passwords"),
-            menu::Command::FillPassword,
             menu::Command::Page("about:settings"),
         ];
+        if self.settings.password_manager {
+            cmds.push(menu::Command::FillPassword);
+        }
         if let Some(marked) = self.bookmarkable().map(|u| self.bookmarks.contains(&u)) {
             cmds.insert(0, menu::Command::Bookmark(marked));
         }
@@ -7745,7 +7754,19 @@ impl App {
         let bookmarked = self.bookmarkable().map(|u| self.bookmarks.contains(&u));
         let zoom_pct = (self.zoom * 100.0).round() as u32;
         let at = (self.canvas.width as f32 - 8.0 * s, self.toolbar_height() * s + 2.0 * s);
-        let mut m = menu::Menu::new(menu::app_commands(bookmarked, zoom_pct, self.settings.theme, self.settings.density, self.available_update.as_ref()), at, (self.canvas.width as f32, self.canvas.height as f32), s);
+        let mut m = menu::Menu::new(
+            menu::app_commands(
+                bookmarked,
+                zoom_pct,
+                self.settings.theme,
+                self.settings.density,
+                self.settings.password_manager,
+                self.available_update.as_ref(),
+            ),
+            at,
+            (self.canvas.width as f32, self.canvas.height as f32),
+            s,
+        );
         m.app = true;
         self.site_popover = false;
         self.press = None;
@@ -8541,6 +8562,7 @@ impl App {
             DOWNLOADS => Some(pages::downloads_page(&self.downloads, &theme)),
             PASSWORDS => Some(pages::passwords_page(
                 &self.passwords,
+                self.settings.password_manager,
                 &self.passwords_query,
                 self.passwords_reveal,
                 self.passwords_notice.as_deref(),
@@ -8672,7 +8694,22 @@ impl App {
             }
             "passwords" => {
                 self.passwords_notice = None;
-                if let Some(q) = field("q") {
+                if let Some(enabled) = field("enabled") {
+                    match enabled {
+                        "on" => {
+                            self.settings.password_manager = true;
+                            self.settings.save();
+                            self.passwords_notice = Some("Inbyggd lösenordshanterare aktiverad.".into());
+                        }
+                        "off" => {
+                            self.settings.password_manager = false;
+                            self.settings.save();
+                            self.dismiss_pending_password_save_dialog();
+                            self.passwords_notice = Some("Inbyggd lösenordshanterare avstängd.".into());
+                        }
+                        _ => {}
+                    }
+                } else if let Some(q) = field("q") {
                     self.passwords_query = q.to_string();
                     self.passwords_reveal = None;
                 } else if let Some(rev) = field("reveal") {
@@ -8761,6 +8798,9 @@ impl App {
                             for t in &mut self.tabs {
                                 t.https_only.clear_all();
                             }
+                        }
+                        if !self.settings.password_manager {
+                            self.dismiss_pending_password_save_dialog();
                         }
                         if self.settings.adblock != blocking {
                             adblock::start(self.settings.adblock, false);
@@ -9122,8 +9162,19 @@ impl App {
         self.sync_a11y();
     }
 
+    /// Dismiss any open "Save password?" modal if the user turned the built-in
+    /// password manager off.
+    fn dismiss_pending_password_save_dialog(&mut self) {
+        if matches!(self.security_dialog, Some((_, _, PendingSecurityAction::SavePassword { .. }))) {
+            self.security_dialog = None;
+        }
+    }
+
     /// Ask the user whether to save or update submitted credentials for `origin`.
     fn prompt_save_password(&mut self, origin: String, username: String, password: String) {
+        if !self.settings.password_manager {
+            return;
+        }
         let Some(origin) = passwords::normalize_origin(&origin) else { return };
         if password.is_empty() {
             return;
@@ -9169,6 +9220,12 @@ impl App {
     /// fields are populated. When `overwrite` is `true` (`Ctrl+Shift+L` / menu),
     /// cycles through multiple saved accounts for the same origin.
     fn autofill_login(&mut self, overwrite: bool) {
+        if !self.settings.password_manager {
+            if overwrite {
+                self.show_toast("Inbyggd lösenordshanterare är avstängd (about:settings)");
+            }
+            return;
+        }
         let Some(origin) = self.current.as_ref().and_then(passwords::canonical_origin) else {
             if overwrite {
                 self.show_toast("Lösenordsifyllning kräver HTTPS eller lokal värd");
@@ -9179,6 +9236,12 @@ impl App {
     }
 
     fn autofill_login_for_origin(&mut self, origin: &str, overwrite: bool) {
+        if !self.settings.password_manager {
+            if overwrite {
+                self.show_toast("Inbyggd lösenordshanterare är avstängd (about:settings)");
+            }
+            return;
+        }
         let site_lock = self.remote.as_ref().and_then(|r| r.site_lock());
         // Never send plaintext credentials automatically without an explicit
         // user gesture (`overwrite == true`, e.g. `Ctrl+Shift+L` or menu click),
@@ -9722,8 +9785,11 @@ impl App {
                 ));
                 self.request_redraw();
             } else {
-                let saved_creds = passwords::canonical_origin(&page.url)
-                    .and_then(|origin| forms::extract_login_credentials(&page.dom, Some(form)).map(|c| (origin, c)));
+                let saved_creds = self
+                    .settings
+                    .password_manager
+                    .then(|| passwords::canonical_origin(&page.url).and_then(|origin| forms::extract_login_credentials(&page.dom, Some(form)).map(|c| (origin, c))))
+                    .flatten();
                 drafts::clear_url(&page.url);
                 self.navigate_from_page(s.url, s.post);
                 if let Some((origin, creds)) = saved_creds {
@@ -11129,6 +11195,30 @@ impl App {
         true
     }
 
+    /// Scroll the main document directly to absolute vertical offset `y` (CSS px),
+    /// bypassing pointer hit-testing of inner overflow containers and OOPIFs.
+    fn scroll_document_to_y(&mut self, y: f32) {
+        let clamped = y.clamp(0.0, self.max_scroll());
+        if let Some(remote) = &self.remote {
+            self.scroll_y = clamped;
+            let _ = remote.send(&slop_ipc::BrowserToRenderer::ScrollTo { scroll_y: clamped });
+            self.request_redraw();
+            return;
+        }
+        if self.layout.is_none() {
+            return;
+        }
+        if (clamped - self.scroll_y).abs() < 0.01 && !(clamped == 0.0 && self.scroll_y > 0.0) {
+            return;
+        }
+        self.scroll_y = clamped;
+        if let (true, Some(events)) = (self.live, &self.page_events) {
+            let _ = events.send(PageEvent::Scrolled(self.scroll_y));
+        }
+        self.update_hover();
+        self.request_redraw();
+    }
+
     fn scroll_by(&mut self, dy: f32) {
         if self.send_remote_scroll(0.0, dy, None) {
             return;
@@ -11674,8 +11764,8 @@ impl App {
             Key::Character(c) if ctrl && !shift && c.eq_ignore_ascii_case("k") => return self.open_command_palette(""),
             Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("c") => return self.copy_clean_current_url(),
             Key::Named(NamedKey::ArrowUp) if alt => return self.go_up_one_level(),
-            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("l") => return self.autofill_login(true),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("l") => return self.begin_editing(),
+            Key::Character(c) if self.settings.password_manager && ctrl && shift && c.eq_ignore_ascii_case("l") => return self.autofill_login(true),
+            Key::Character(c) if ctrl && !shift && c.eq_ignore_ascii_case("l") => return self.begin_editing(),
             Key::Character(c) if alt && c.eq_ignore_ascii_case("d") => return self.begin_editing(),
             Key::Character(c) if alt && !ctrl && c.eq_ignore_ascii_case("f") => return self.start_link_hints(),
             Key::Character(c) if alt && !ctrl && c.eq_ignore_ascii_case("p") => return self.toggle_pip(),
@@ -13203,7 +13293,7 @@ impl App {
                 let auto_host = page.url.host().map(str::to_string);
                 self.show(page);
                 self.scroll_y = scrolled;
-                if self.page.as_ref().is_some_and(|p| forms::has_login_form(&p.dom)) {
+                if self.settings.password_manager && self.page.as_ref().is_some_and(|p| forms::has_login_form(&p.dom)) {
                     self.autofill_login(false);
                 }
                 if self.suppress_auto_reader {
@@ -13341,8 +13431,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Compositor-paced smooth scroll tick (~120 Hz while gliding).
         if self.smooth_scroll.is_active() {
-            if let Some(dy) = self.smooth_scroll.tick(now) {
-                self.scroll_by(dy);
+            if let Some(step) = self.smooth_scroll.tick_step(now) {
+                match step {
+                    smooth_scroll::ScrollStep::Delta(dy) => self.scroll_by(dy),
+                    smooth_scroll::ScrollStep::DocumentY(y) => self.scroll_document_to_y(y),
+                }
                 self.request_redraw();
             }
             if let Some(due) = self.smooth_scroll.next_frame_due(now) {
@@ -14024,7 +14117,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let clicked_active_tab = std::mem::take(&mut self.active_tab_click);
                 if self.chrome_pressed.take().is_some() || self.tab_drag {
                     self.tab_drag = false;
-                    if clicked_active_tab {
+                    if clicked_active_tab
+                        && matches!(self.chrome_geo.hit(self.cursor.0, self.cursor.1), chrome::ChromeHover::Tab(i) if i == self.active)
+                    {
                         self.toggle_active_tab_scroll();
                     }
                     self.request_redraw();
@@ -14510,7 +14605,7 @@ mod tests {
         let mut store = passwords::PasswordStore::default();
         store.save_credential("https://bank.example", "alice@bank.example", "TopSecret#99");
         let theme = theme::Theme::for_mode(settings::ThemeMode::Light);
-        let masked = pages::passwords_page(&store, "", None, None, &theme);
+        let masked = pages::passwords_page(&store, true, "", None, None, &theme);
         let masked_html = bugreport::dom_markup(&masked.dom);
         assert!(masked_html.contains("https://bank.example"));
         assert!(masked_html.contains("alice@bank.example"));
@@ -14519,8 +14614,18 @@ mod tests {
         let masked_links: Vec<&str> = masked.dom.descendants(slop_html::Document::ROOT).filter_map(|n| masked.dom.attribute(n, "href")).collect();
         assert!(masked_links.contains(&"about:passwords?reveal=0"), "{masked_links:?}");
         assert!(masked_links.contains(&"about:passwords?remove=0"), "{masked_links:?}");
-        let revealed = pages::passwords_page(&store, "", Some(0), None, &theme);
+        assert!(masked_links.contains(&"about:passwords?enabled=off"), "{masked_links:?}");
+        let revealed = pages::passwords_page(&store, true, "", Some(0), None, &theme);
         assert!(bugreport::dom_markup(&revealed.dom).contains("TopSecret#99"));
+        let disabled = pages::passwords_page(&store, false, "", None, None, &theme);
+        let disabled_html = bugreport::dom_markup(&disabled.dom);
+        assert!(disabled_html.contains("avstängd"));
+        assert!(disabled_html.contains("about:passwords?enabled=on"));
+        let mut s_off = settings::Settings::default();
+        s_off.password_manager = false;
+        let settings_off_html = bugreport::dom_markup(&pages::settings_page(&s_off, None, &theme).dom);
+        assert!(settings_off_html.contains("name=\"password_manager\""));
+        assert!(settings_off_html.contains("Bitwarden"));
 
         // The bookmarks page exposes one-click Netscape HTML import/export links,
         // per-item delete links, dated folder sections (Ctrl+Shift+D) with
@@ -15701,7 +15806,7 @@ mod tests {
     fn passwords_page_manual_add_uses_post_never_url_query() {
         let store = passwords::PasswordStore::default();
         let theme = theme::Theme::for_mode(settings::ThemeMode::Light);
-        let page = pages::passwords_page(&store, "", None, None, &theme);
+        let page = pages::passwords_page(&store, true, "", None, None, &theme);
         let dom = &page.dom;
         let add_form = dom
             .descendants(slop_html::Document::ROOT)

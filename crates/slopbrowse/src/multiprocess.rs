@@ -6295,7 +6295,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                     }
                     BrowserToRenderer::ScrollTo { scroll_y } => {
                         let clamped = scroll_y.clamp(0.0, state.max_scroll());
-                        if (clamped - state.scroll_y).abs() >= 0.5 {
+                        if (clamped - state.scroll_y).abs() >= 0.5 || (clamped == 0.0 && state.scroll_y > 0.0) {
                             state.scroll_y = clamped;
                             state.last_scroll_input = Some(Instant::now());
                             if state.live {

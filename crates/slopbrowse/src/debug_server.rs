@@ -1083,7 +1083,7 @@ impl crate::App {
                             let _ = reply.send(done("Ctrl+J opened downloads".into()));
                             return self.request_redraw();
                         }
-                        "l" | "L" if ctrl && shift && !alt => {
+                        "l" | "L" if self.settings.password_manager && ctrl && shift && !alt => {
                             self.autofill_login(true);
                             let _ = reply.send(done("Ctrl+Shift+L autofill login".into()));
                             return self.request_redraw();
