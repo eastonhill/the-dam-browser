@@ -17,6 +17,7 @@ pub type SvgValues = Vec<(&'static str, Box<str>)>;
 
 /// The properties whose computed values are kept here (the style engine
 /// has no typed field for them).
+#[cfg(test)]
 const PROPERTIES: &[&str] = &[
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stop-color", "stop-opacity", "flood-color", "flood-opacity",
@@ -32,11 +33,80 @@ const COLOR_PROPERTIES: &[&str] = &["fill", "stroke", "stop-color", "flood-color
 
 /// The name as kept here, if it is one of [`PROPERTIES`].
 pub fn handled(name: &str) -> Option<&'static str> {
-    PROPERTIES.iter().find(|p| **p == name).copied()
+    Some(match name {
+        "fill" => "fill",
+        "fill-opacity" => "fill-opacity",
+        "fill-rule" => "fill-rule",
+        "stroke" => "stroke",
+        "stroke-width" => "stroke-width",
+        "stroke-opacity" => "stroke-opacity",
+        "stroke-linecap" => "stroke-linecap",
+        "stroke-linejoin" => "stroke-linejoin",
+        "stroke-miterlimit" => "stroke-miterlimit",
+        "stroke-dasharray" => "stroke-dasharray",
+        "stroke-dashoffset" => "stroke-dashoffset",
+        "stop-color" => "stop-color",
+        "stop-opacity" => "stop-opacity",
+        "flood-color" => "flood-color",
+        "flood-opacity" => "flood-opacity",
+        "lighting-color" => "lighting-color",
+        "marker-start" => "marker-start",
+        "marker-mid" => "marker-mid",
+        "marker-end" => "marker-end",
+        "paint-order" => "paint-order",
+        "shape-rendering" => "shape-rendering",
+        "text-rendering" => "text-rendering",
+        "dominant-baseline" => "dominant-baseline",
+        "alignment-baseline" => "alignment-baseline",
+        "baseline-shift" => "baseline-shift",
+        "color-interpolation" => "color-interpolation",
+        "color-interpolation-filters" => "color-interpolation-filters",
+        "color-rendering" => "color-rendering",
+        "vector-effect" => "vector-effect",
+        "text-anchor" => "text-anchor",
+        "clip-rule" => "clip-rule",
+        "mask-type" => "mask-type",
+        "image-rendering" => "image-rendering",
+        "cx" => "cx",
+        "cy" => "cy",
+        "x" => "x",
+        "y" => "y",
+        "r" => "r",
+        "rx" => "rx",
+        "ry" => "ry",
+        "d" => "d",
+        _ => return None,
+    })
 }
 
 fn inherited(name: &str) -> bool {
-    crate::syntax::property(name).is_some_and(|p| p.inherited)
+    matches!(
+        name,
+        "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "paint-order"
+            | "shape-rendering"
+            | "text-rendering"
+            | "dominant-baseline"
+            | "color-interpolation"
+            | "color-interpolation-filters"
+            | "color-rendering"
+            | "text-anchor"
+            | "clip-rule"
+            | "image-rendering"
+    )
 }
 
 fn lookup<'a>(s: &'a crate::ComputedStyle, name: &str) -> Option<&'a str> {
@@ -63,6 +133,83 @@ fn set(s: &mut crate::ComputedStyle, name: &'static str, value: Option<String>) 
     }
 }
 
+/// Fast computed-value serialization for common SVG property values, avoiding
+/// generic CSS grammar evaluation (`syntax::computed_with_accent`) on every
+/// SVG shape attribute. Returns `None` to fall back to the full grammar path.
+fn fast_compute(name: &'static str, raw: &[CV]) -> Option<String> {
+    let mut single: Option<&CV> = None;
+    for cv in raw {
+        if cv.is_whitespace() {
+            continue;
+        }
+        if single.is_some() {
+            return None;
+        }
+        single = Some(cv);
+    }
+    let cv = single?;
+    match name {
+        "cx" | "cy" | "x" | "y" | "r" | "rx" | "ry" | "stroke-width" | "stroke-dashoffset" => {
+            let n = match cv {
+                CV::Token(Token::Dimension(n, u)) if u.eq_ignore_ascii_case("px") => *n,
+                CV::Token(Token::Number(n, _)) => *n,
+                _ => return None,
+            };
+            if !n.is_finite() {
+                return None;
+            }
+            let n = if NON_NEGATIVE.contains(&name) { n.max(0.0) } else { n };
+            Some(format!("{}px", if n == 0.0 { 0.0 } else { n }))
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => {
+            let n = match cv {
+                CV::Token(Token::Number(n, _)) => *n,
+                CV::Token(Token::Percentage(p)) => *p / 100.0,
+                _ => return None,
+            };
+            if !n.is_finite() {
+                return None;
+            }
+            let n = n.clamp(0.0, 1.0);
+            Some(format!("{}", if n == 0.0 { 0.0 } else { n }))
+        }
+        "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color" => match cv {
+            CV::Token(Token::Ident(k)) if k.eq_ignore_ascii_case("none") && matches!(name, "fill" | "stroke") => {
+                Some("none".to_string())
+            }
+            CV::Token(Token::Url(u))
+                if matches!(name, "fill" | "stroke")
+                    && !u.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7F) =>
+            {
+                Some(format!("url(\"{u}\")"))
+            }
+            CV::Token(Token::Hash(..)) => match crate::values::parse_color(std::slice::from_ref(cv)) {
+                Some(crate::values::ColorValue::Color(c)) => Some(crate::cssom::color(c)),
+                _ => None,
+            },
+            CV::Token(Token::Ident(k)) if !k.eq_ignore_ascii_case("currentcolor") => {
+                match crate::values::parse_color(std::slice::from_ref(cv)) {
+                    Some(crate::values::ColorValue::Color(c)) => Some(crate::cssom::color(c)),
+                    _ => None,
+                }
+            }
+            CV::Function { name: fname, values }
+                if matches!(
+                    fname.to_ascii_lowercase().as_str(),
+                    "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
+                ) && !values.iter().any(|v| matches!(v, CV::Token(Token::Ident(i)) if i.eq_ignore_ascii_case("from") || i.eq_ignore_ascii_case("none"))) =>
+            {
+                match crate::values::parse_color(std::slice::from_ref(cv)) {
+                    Some(crate::values::ColorValue::Color(c)) => Some(crate::cssom::color(c)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Compute the declared SVG properties of an element (`spec`, after the
 /// cascade) into `s`, which starts with its parent's inherited values.
 pub(crate) fn compute<'a>(s: &mut crate::ComputedStyle, parent: &crate::ComputedStyle, spec: impl Iterator<Item = (&'static str, &'a [CV])>, ctx: &Ctx) {
@@ -74,9 +221,11 @@ pub(crate) fn compute<'a>(s: &mut crate::ComputedStyle, parent: &crate::Computed
             Some("unset" | "revert" | "revert-layer") => if inherited(name) { lookup(parent, name).map(str::to_string) } else { None },
             Some("currentcolor") if COLOR_PROPERTIES.contains(&name) => Some("currentcolor".to_string()),
             _ if name == "d" => Some(computed_d(raw)),
-            _ => crate::syntax::computed_with_accent(name, raw, ctx, s.color, s.color_rich, s.is_dark_scheme(), s.accent)
-                .or_else(|| Some(raw.iter().map(crate::syntax::serialize_raw).collect::<String>().trim().to_string()))
-                .map(|text| finish(name, text)),
+            _ => fast_compute(name, raw).or_else(|| {
+                crate::syntax::computed_with_accent(name, raw, ctx, s.color, s.color_rich, s.is_dark_scheme(), s.accent)
+                    .or_else(|| Some(raw.iter().map(crate::syntax::serialize_raw).collect::<String>().trim().to_string()))
+                    .map(|text| finish(name, text))
+            }),
         };
         set(s, name, value);
     }
@@ -219,21 +368,6 @@ fn initial(name: &'static str) -> String {
 
 // ----- Presentation attributes ----------------------------------------------------------------
 
-/// The presentation attributes every SVG element has (SVG 2 §6.6, the
-/// table of presentation attributes; `transform` and the geometry
-/// properties are handled apart).
-const PRESENTATION: &[&str] = &[
-    "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation",
-    "color-interpolation-filters", "color-rendering", "cursor", "direction", "display", "dominant-baseline", "fill",
-    "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity", "font-family", "font-size", "font-size-adjust",
-    "font-stretch", "font-style", "font-variant", "font-weight", "image-rendering", "letter-spacing", "lighting-color",
-    "marker-end", "marker-mid", "marker-start", "mask", "mask-type", "opacity", "overflow", "paint-order", "pointer-events",
-    "shape-rendering", "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap",
-    "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-width", "text-anchor", "text-decoration",
-    "text-overflow", "text-rendering", "transform-origin", "unicode-bidi", "vector-effect", "visibility", "white-space",
-    "word-spacing", "writing-mode",
-];
-
 /// The property an attribute of an SVG element (`element` its local name)
 /// is the presentation attribute of, if it is one.
 pub fn presentation_property(element: &str, attr: &str) -> Option<&'static str> {
@@ -242,20 +376,78 @@ pub fn presentation_property(element: &str, attr: &str) -> Option<&'static str> 
     if attr == "fill" && matches!(element, "animate" | "animateMotion" | "animateTransform" | "set" | "animateColor") {
         return None;
     }
-    if let Some(p) = PRESENTATION.iter().find(|p| **p == attr) {
-        return Some(p);
-    }
-    // The geometry properties, on the elements SVG 2 §10 lists for each.
-    let geometry = match attr {
-        "cx" | "cy" => matches!(element, "circle" | "ellipse"),
-        "r" => element == "circle",
-        "rx" | "ry" => matches!(element, "ellipse" | "rect"),
-        "x" | "y" | "width" | "height" => matches!(element, "rect" | "image" | "foreignObject"),
-        "d" => element == "path",
-        _ => false,
-    };
-    if geometry {
-        return PROPERTIES.iter().chain(["width", "height"].iter()).find(|p| **p == attr).copied();
+    match attr {
+        "alignment-baseline" => return Some("alignment-baseline"),
+        "baseline-shift" => return Some("baseline-shift"),
+        "clip-path" => return Some("clip-path"),
+        "clip-rule" => return Some("clip-rule"),
+        "color" => return Some("color"),
+        "color-interpolation" => return Some("color-interpolation"),
+        "color-interpolation-filters" => return Some("color-interpolation-filters"),
+        "color-rendering" => return Some("color-rendering"),
+        "cursor" => return Some("cursor"),
+        "direction" => return Some("direction"),
+        "display" => return Some("display"),
+        "dominant-baseline" => return Some("dominant-baseline"),
+        "fill" => return Some("fill"),
+        "fill-opacity" => return Some("fill-opacity"),
+        "fill-rule" => return Some("fill-rule"),
+        "filter" => return Some("filter"),
+        "flood-color" => return Some("flood-color"),
+        "flood-opacity" => return Some("flood-opacity"),
+        "font-family" => return Some("font-family"),
+        "font-size" => return Some("font-size"),
+        "font-size-adjust" => return Some("font-size-adjust"),
+        "font-stretch" => return Some("font-stretch"),
+        "font-style" => return Some("font-style"),
+        "font-variant" => return Some("font-variant"),
+        "font-weight" => return Some("font-weight"),
+        "image-rendering" => return Some("image-rendering"),
+        "letter-spacing" => return Some("letter-spacing"),
+        "lighting-color" => return Some("lighting-color"),
+        "marker-end" => return Some("marker-end"),
+        "marker-mid" => return Some("marker-mid"),
+        "marker-start" => return Some("marker-start"),
+        "mask" => return Some("mask"),
+        "mask-type" => return Some("mask-type"),
+        "opacity" => return Some("opacity"),
+        "overflow" => return Some("overflow"),
+        "paint-order" => return Some("paint-order"),
+        "pointer-events" => return Some("pointer-events"),
+        "shape-rendering" => return Some("shape-rendering"),
+        "stop-color" => return Some("stop-color"),
+        "stop-opacity" => return Some("stop-opacity"),
+        "stroke" => return Some("stroke"),
+        "stroke-dasharray" => return Some("stroke-dasharray"),
+        "stroke-dashoffset" => return Some("stroke-dashoffset"),
+        "stroke-linecap" => return Some("stroke-linecap"),
+        "stroke-linejoin" => return Some("stroke-linejoin"),
+        "stroke-miterlimit" => return Some("stroke-miterlimit"),
+        "stroke-opacity" => return Some("stroke-opacity"),
+        "stroke-width" => return Some("stroke-width"),
+        "text-anchor" => return Some("text-anchor"),
+        "text-decoration" => return Some("text-decoration"),
+        "text-overflow" => return Some("text-overflow"),
+        "text-rendering" => return Some("text-rendering"),
+        "transform-origin" => return Some("transform-origin"),
+        "unicode-bidi" => return Some("unicode-bidi"),
+        "vector-effect" => return Some("vector-effect"),
+        "visibility" => return Some("visibility"),
+        "white-space" => return Some("white-space"),
+        "word-spacing" => return Some("word-spacing"),
+        "writing-mode" => return Some("writing-mode"),
+        // The geometry properties, on the elements SVG 2 §10 lists for each.
+        "cx" if matches!(element, "circle" | "ellipse") => return Some("cx"),
+        "cy" if matches!(element, "circle" | "ellipse") => return Some("cy"),
+        "r" if element == "circle" => return Some("r"),
+        "rx" if matches!(element, "ellipse" | "rect") => return Some("rx"),
+        "ry" if matches!(element, "ellipse" | "rect") => return Some("ry"),
+        "x" if matches!(element, "rect" | "image" | "foreignObject") => return Some("x"),
+        "y" if matches!(element, "rect" | "image" | "foreignObject") => return Some("y"),
+        "width" if matches!(element, "rect" | "image" | "foreignObject") => return Some("width"),
+        "height" if matches!(element, "rect" | "image" | "foreignObject") => return Some("height"),
+        "d" if element == "path" => return Some("d"),
+        _ => {}
     }
     // `transform` is spelt differently on gradients and patterns (SVG 2 §8.5).
     let transform = match element {
@@ -294,6 +486,56 @@ pub(crate) fn hints(e: &ElementData) -> Vec<Declaration> {
     out
 }
 
+/// Parse a strict CSS `<number>` (already trimmed, no whitespace or trailing characters).
+fn parse_plain_css_number(text: &str) -> Option<f32> {
+    let b = text.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_frac = i > frac_start;
+        if !has_frac {
+            return None;
+        }
+    }
+    if !has_int && !has_frac {
+        return None;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    let v: f32 = text.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
 /// An attribute's value as the property's value, or `None` when it is not
 /// valid for the property (the attribute is then ignored).
 fn parse_attribute(property: &str, text: &str) -> Option<Vec<CV>> {
@@ -301,15 +543,68 @@ fn parse_attribute(property: &str, text: &str) -> Option<Vec<CV>> {
     if text.is_empty() {
         return None;
     }
-    let mut value = match property {
+    // Fast paths for the common SVG presentation attributes (avoiding CSS
+    // tokenization + generic grammar backtracking on every SVG node).
+    match property {
         "d" => {
-            // Path data, not CSS (SVG 2 §9.3.2): the property's `path()`.
-            absolute_path(text)?;
-            vec![CV::Function { name: "path".into(), values: vec![CV::Token(Token::Str(text.to_string()))] }]
+            // Path data, not CSS (SVG 2 §9.3.2): already validated by `absolute_path`.
+            let path = absolute_path(text)?;
+            return Some(vec![CV::Function { name: "path".into(), values: vec![CV::Token(Token::Str(path))] }]);
         }
-        "transform" => transform_value(text)?,
-        _ => slop_css::parser::parse_component_values(text),
-    };
+        "transform" => {
+            // `transform_value` produces strictly valid CSS transform functions.
+            return transform_value(text);
+        }
+        "cx" | "cy" | "x" | "y" | "r" | "rx" | "ry" | "width" | "height" | "stroke-width" | "stroke-dashoffset" => {
+            if let Some(n) = parse_plain_css_number(text) {
+                if n < 0.0 && matches!(property, "r" | "rx" | "ry" | "width" | "height" | "stroke-width") {
+                    return None;
+                }
+                return Some(vec![CV::Token(Token::Dimension(n, "px".into()))]);
+            }
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" | "opacity" => {
+            if let Some(n) = parse_plain_css_number(text) {
+                return Some(vec![CV::Token(Token::Number(n, false))]);
+            }
+        }
+        "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color" => {
+            if matches!(property, "fill" | "stroke") && text.eq_ignore_ascii_case("none") {
+                return Some(vec![CV::Token(Token::Ident("none".into()))]);
+            }
+            if text.eq_ignore_ascii_case("currentcolor") {
+                return Some(vec![CV::Token(Token::Ident("currentcolor".into()))]);
+            }
+            if matches!(property, "fill" | "stroke")
+                && text.len() > 5
+                && text.as_bytes()[..4].eq_ignore_ascii_case(b"url(")
+                && text.ends_with(')')
+            {
+                let inner = text[4..text.len() - 1].trim_matches(|c: char| c.is_ascii_whitespace());
+                if !inner.is_empty()
+                    && !inner.bytes().any(|b| {
+                        matches!(b, b'"' | b'\'' | b'(' | b')' | b'\\' | b' ' | b'\t' | b'\n' | b'\r' | b'!' | b';' | b'{' | b'}')
+                    })
+                {
+                    return Some(vec![CV::Token(Token::Url(inner.to_string()))]);
+                }
+            }
+            if !text.as_bytes().iter().any(|&b| matches!(b, b'!' | b';' | b'{' | b'}')) {
+                let mut value = slop_css::parser::parse_component_values(text);
+                slop_css::parser::trim_whitespace(&mut value);
+                let bad = |v: &CV| match v {
+                    CV::Token(Token::Delim('!') | Token::Semicolon | Token::LBrace | Token::RBrace | Token::BadString | Token::BadUrl) => true,
+                    CV::Function { name, .. } => ["var", "env", "attr"].iter().any(|f| name.eq_ignore_ascii_case(f)),
+                    _ => false,
+                };
+                if !value.is_empty() && !value.iter().any(bad) && crate::values::parse_color(&value).is_some() {
+                    return Some(value);
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut value = slop_css::parser::parse_component_values(text);
     slop_css::parser::trim_whitespace(&mut value);
     // Only the property's own grammar: no `!important`, no substitution
     // functions (they belong to style sheets), nothing after a `;`.
@@ -588,5 +883,54 @@ mod tests {
         assert_eq!(finish("r", "-10px".into()), "0px");
         assert_eq!(finish("cx", "0".into()), "0px");
         assert_eq!(finish("fill-opacity", "3".into()), "1");
+    }
+
+    #[test]
+    fn inherited_and_handled_match_registry() {
+        for &p in PROPERTIES {
+            assert_eq!(handled(p), Some(p), "handled({p})");
+            let expected = crate::syntax::property(p).is_some_and(|prop| prop.inherited);
+            assert_eq!(inherited(p), expected, "inherited({p}) mismatch vs syntax::property");
+        }
+    }
+
+    #[test]
+    fn fast_compute_matches_syntax_computed() {
+        let ctx = Ctx {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_width: 800.0,
+            viewport_height: 600.0,
+            container_width: 800.0,
+            container_height: 600.0,
+            line_height: 19.2,
+            ch: 8.0,
+            ex: 8.0,
+            zoom: 1.0,
+        };
+        let cases = [
+            ("cx", "12.5"),
+            ("cy", "-0"),
+            ("r", "8.25"),
+            ("rx", "3"),
+            ("stroke-width", "1.5"),
+            ("fill-opacity", "0.45"),
+            ("stroke-opacity", "1.5"),
+            ("fill", "none"),
+            ("fill", "url(#studioGrad)"),
+            ("fill", "#4f9cff"),
+            ("fill", "hsl(120, 75%, 60%)"),
+            ("stroke", "rgb(100, 120, 240)"),
+            ("stroke", "rgba(10, 20, 30, 0.5)"),
+            ("stop-color", "rebeccapurple"),
+        ];
+        for (prop, val) in cases {
+            let parsed = parse_attribute(prop, val).unwrap_or_else(|| panic!("parse_attribute({prop}, {val})"));
+            let fast = fast_compute(prop, &parsed).unwrap_or_else(|| panic!("fast_compute({prop}, {val}) returned None"));
+            let slow = crate::syntax::computed_with_accent(prop, &parsed, &ctx, Color::BLACK, None, false, None)
+                .map(|t| finish(prop, t))
+                .unwrap_or_else(|| panic!("syntax::computed({prop}, {val}) returned None"));
+            assert_eq!(fast, slow, "fast_compute vs syntax::computed for {prop}: {val}");
+        }
     }
 }

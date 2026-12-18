@@ -2571,6 +2571,10 @@ pub struct ComputedStyle {
     /// Extra computed CSS text for properties without dedicated CSSOM fields
     /// (allocated only when non-empty).
     pub extra_computed: Option<Box<Vec<(String, String)>>>,
+    /// True when any non-inherited declaration on this element resolved to
+    /// `inherit` (including via `var()`), so a parent's non-inherited change
+    /// must restyle this child.
+    pub(crate) inherits_non_inherited: bool,
     /// CSS Ruby Layout 1 properties (all inherited).
     pub ruby_position: RubyPosition,
     pub ruby_align: RubyAlign,
@@ -3102,6 +3106,7 @@ impl ComputedStyle {
             background_image_text: None,
             background_image_raw: None,
             extra_computed: None,
+            inherits_non_inherited: false,
             ruby_position: RubyPosition::Alternate,
             ruby_align: RubyAlign::SpaceAround,
             ruby_merge: RubyMerge::Separate,
@@ -3246,6 +3251,138 @@ impl ComputedStyle {
             }),
             ..initial.clone()
         }
+    }
+
+    /// True when every property that propagates to descendants (either by CSS
+    /// inheritance, display/blockification, `in_transform`, `paint_opacity`,
+    /// `baseline_raise`, `legacy_box`, or container/containment state) is
+    /// identical to `other`. When true on a shallow restyle root whose direct
+    /// element children do not explicitly use `inherit` on a non-inherited
+    /// property, descendants do not need restyling.
+    fn inherited_for_children_eq(&self, other: &Self) -> bool {
+        let in_xform = |s: &Self| {
+            s.in_transform || (s.has_transform() && s.display != Display::Inline && s.table_column == 0)
+        };
+        self.display == other.display
+            && self.table_column == other.table_column
+            && self.legacy_box == other.legacy_box
+            && self.container == other.container
+            && self.container_type == other.container_type
+            && self.container_names == other.container_names
+            && self.contain_size == other.contain_size
+            && self.contain_layout == other.contain_layout
+            && self.contain_paint == other.contain_paint
+            && self.contain_style == other.contain_style
+            && self.content_hidden == other.content_hidden
+            && self.content_auto == other.content_auto
+            && in_xform(self) == in_xform(other)
+            && self.baseline_raise.to_bits() == other.baseline_raise.to_bits()
+            && self.visible == other.visible
+            && self.pointer_events == other.pointer_events
+            && self.inert == other.inert
+            && self.interactivity_inert == other.interactivity_inert
+            && self.caret_color == other.caret_color
+            && self.caret_color_second == other.caret_color_second
+            && self.caret_color_auto == other.caret_color_auto
+            && self.caret_shape == other.caret_shape
+            && self.caret_animation == other.caret_animation
+            && self.user_select_none == other.user_select_none
+            && self.cursor == other.cursor
+            && self.cursor_full == other.cursor_full
+            && self.paint_opacity.to_bits() == other.paint_opacity.to_bits()
+            && self.color == other.color
+            && self.color_rich == other.color_rich
+            && (Arc::ptr_eq(&self.font_family, &other.font_family) || self.font_family == other.font_family)
+            && self.font_size.to_bits() == other.font_size.to_bits()
+            && self.effective_zoom.to_bits() == other.effective_zoom.to_bits()
+            && self.font_weight == other.font_weight
+            && self.italic == other.italic
+            && self.line_height == other.line_height
+            && self.text_align == other.text_align
+            && self.underline == other.underline
+            && self.overline == other.overline
+            && self.line_through == other.line_through
+            && self.decoration_color == other.decoration_color
+            && self.accent == other.accent
+            && self.accent_current == other.accent_current
+            && self.color_scheme == other.color_scheme
+            && self.list_marker == other.list_marker
+            && self.block_ellipsis == other.block_ellipsis
+            && self.text_box_edge == other.text_box_edge
+            && self.text_shadow == other.text_shadow
+            && self.decoration_thickness == other.decoration_thickness
+            && self.decoration_thickness_spec == other.decoration_thickness_spec
+            && self.decoration_style == other.decoration_style
+            && self.underline_offset == other.underline_offset
+            && self.underline_offset_spec == other.underline_offset_spec
+            && self.underline_position == other.underline_position
+            && self.decoration_skip_ink == other.decoration_skip_ink
+            && self.emphasis_style == other.emphasis_style
+            && self.emphasis_color == other.emphasis_color
+            && self.emphasis_position == other.emphasis_position
+            && self.ruby_position == other.ruby_position
+            && self.ruby_align == other.ruby_align
+            && self.ruby_merge == other.ruby_merge
+            && self.ruby_overhang == other.ruby_overhang
+            && self.line_height_step.to_bits() == other.line_height_step.to_bits()
+            && self.decoration_font_size.to_bits() == other.decoration_font_size.to_bits()
+            && self.decoration_baseline_raise.to_bits() == other.decoration_baseline_raise.to_bits()
+            && self.decoration_inset == other.decoration_inset
+            && self.ancestor_decorations == other.ancestor_decorations
+            && self.text_transform == other.text_transform
+            && self.text_transform_flags == other.text_transform_flags
+            && self.small_caps == other.small_caps
+            && self.resolved_font_alternates == other.resolved_font_alternates
+            && self.quotes == other.quotes
+            && self.white_space == other.white_space
+            && self.word_break == other.word_break
+            && self.writing_mode == other.writing_mode
+            && self.text_orientation == other.text_orientation
+            && self.image_orientation == other.image_orientation
+            && self.image_rendering == other.image_rendering
+            && self.text_orientation_sideways == other.text_orientation_sideways
+            && self.text_combine_upright == other.text_combine_upright
+            && self.overflow_wrap == other.overflow_wrap
+            && self.line_break_anywhere == other.line_break_anywhere
+            && self.line_break_strictness == other.line_break_strictness
+            && self.cjk_lang == other.cjk_lang
+            && self.zh_lang == other.zh_lang
+            && self.lang_case == other.lang_case
+            && self.list_style == other.list_style
+            && self.list_inside == other.list_inside
+            && self.text_indent == other.text_indent
+            && self.text_indent_hanging == other.text_indent_hanging
+            && self.text_indent_each_line == other.text_indent_each_line
+            && self.border_spacing.to_bits() == other.border_spacing.to_bits()
+            && self.border_spacing_v.to_bits() == other.border_spacing_v.to_bits()
+            && self.caption_bottom == other.caption_bottom
+            && self.border_collapse == other.border_collapse
+            && self.empty_cells_hide == other.empty_cells_hide
+            && self.letter_spacing.to_bits() == other.letter_spacing.to_bits()
+            && self.letter_spacing_len == other.letter_spacing_len
+            && self.letter_spacing_pct == other.letter_spacing_pct
+            && self.hanging_punctuation == other.hanging_punctuation
+            && self.tab_size == other.tab_size
+            && self.word_spacing.to_bits() == other.word_spacing.to_bits()
+            && self.word_spacing_len == other.word_spacing_len
+            && self.justify_all == other.justify_all
+            && self.text_align_last == other.text_align_last
+            && self.text_justify == other.text_justify
+            && self.hyphens == other.hyphens
+            && self.word_spacing_pct == other.word_spacing_pct
+            && self.direction == other.direction
+            && self.orphans == other.orphans
+            && self.widows == other.widows
+            && self.scrollbar_thumb == other.scrollbar_thumb
+            && self.scrollbar_track == other.scrollbar_track
+            && self.justify_items_legacy == other.justify_items_legacy
+            && (Arc::ptr_eq(&self.custom, &other.custom) || self.custom == other.custom)
+            && match (&self.svg_inherited, &other.svg_inherited) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+            && self.extra_computed == other.extra_computed
     }
 
     pub fn extra_computed_value(&self, name: &str) -> Option<&str> {
@@ -3677,6 +3814,7 @@ impl ComputedStyle {
             background_image_text: _,
             background_image_raw: _,
             extra_computed: _,
+            inherits_non_inherited: _,
             color_rich: _,
             background_color_rich: _,
             ruby_position,
@@ -7311,6 +7449,15 @@ fn cascaded_style_ex(
         }
         _ => Vec::new(),
     };
+    // Mark whether any non-inherited declaration on this element explicitly
+    // asked for `inherit` (including via `var()`), so parent shallow-restyle
+    // pruning knows whether non-inherited parent changes can reach this child.
+    for (&prop, &val) in &specified {
+        if global(val) == Some(Global::Inherit) && !syntax::property(prop).is_some_and(|p| p.inherited) {
+            style.inherits_non_inherited = true;
+            break;
+        }
+    }
     let mut after_change_out: Option<ComputedStyle> = None;
     let transitioning = timeline.as_ref().is_some_and(|t| t.has_transitions(key));
     if anim_specs.is_empty() && transition_specs.is_empty() && !transitioning {
@@ -7859,7 +8006,12 @@ fn cascaded_style_ex(
             }
             let text = match global(&val) {
                 Some(Global::Initial) => Some(pinfo.initial.clone()),
-                Some(Global::Inherit) => parent_style.extra_computed_value(&prop).map(str::to_string).or_else(|| Some(pinfo.initial.clone())),
+                Some(Global::Inherit) => {
+                    if !pinfo.inherited {
+                        style.inherits_non_inherited = true;
+                    }
+                    parent_style.extra_computed_value(&prop).map(str::to_string).or_else(|| Some(pinfo.initial.clone()))
+                }
                 Some(Global::Unset) => {
                     if pinfo.inherited {
                         parent_style.extra_computed_value(&prop).map(str::to_string).or_else(|| Some(pinfo.initial.clone()))
@@ -13970,13 +14122,27 @@ fn restyle_subtrees_prepared(
         let mut root_pending = shallow;
         for el in std::iter::once(root).chain(doc.composed_descendants(root)) {
             if root_pending && el != root {
-                // A shallow root's descendants keep their styles if it kept its own.
+                // A shallow root's descendants keep their styles if it kept its own,
+                // or (for non-root, non-shadow-host, non-<slot> elements) if only
+                // non-inherited properties changed and no direct element child uses
+                // explicit `inherit` on a non-inherited property.
                 root_pending = false;
                 if same_style(&old_root, &map.nodes[root]) {
                     break;
                 }
                 if Some(root) == doc_el {
                     return None;
+                }
+                if doc.shadow_root(root).is_none()
+                    && !doc.element(root).is_some_and(|e| e.is_html("slot"))
+                    && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
+                    && old.inherited_for_children_eq(new)
+                    && doc.children(root).iter().all(|&c| {
+                        doc.element(c).is_none()
+                            || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                    })
+                {
+                    break;
                 }
             }
             if !visited.insert(el) {
@@ -22733,5 +22899,52 @@ mod tests {
         let path_em = with_text_zoom(1.5, || prepared.style_element_path(&doc, id("em"), &HashMap::new(), |_| None));
         let path_em_style = path_em.iter().find(|(n, _)| *n == id("em")).unwrap().1.clone();
         approx(path_em_style.font_size, 45.0, "style_element_path matches style_document");
+    }
+
+    #[test]
+    fn shallow_root_skips_descendants_on_non_inherited_change_unless_child_inherits() {
+        let mut doc = slop_html::parse(
+            "<div id='box' style='transform:translate(1px, 2px); background: rgb(10,20,30); color: rgb(1,2,3)'>\
+               <span id='normal'>hi</span>\
+             </div>\
+             <div id='box2' style='background: rgb(10,20,30)'>\
+               <span id='inh' style='background-color: inherit'>hi</span>\
+             </div>",
+        );
+        let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+        let prepared = PreparedSheets::new(Rc::new(Vec::new()), &env, false, true);
+        let find = |d: &Document, want: &str| {
+            d.descendants(Document::ROOT)
+                .find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(want))
+                .unwrap()
+        };
+        let box1 = find(&doc, "box");
+        let normal = find(&doc, "normal");
+        let box2 = find(&doc, "box2");
+        let inh = find(&doc, "inh");
+
+        let mut map = prepared.style(&doc, &HashMap::new(), None);
+        let before_normal = map[normal].as_ref().unwrap().clone();
+        assert!(!before_normal.inherits_non_inherited);
+        assert!(map[inh].as_ref().unwrap().inherits_non_inherited);
+
+        // Mutating non-inherited transform + background on `box1` keeps `normal` untouched (same Rc).
+        doc.set_attribute(box1, "style", "transform:translate(9px, 8px); background: rgb(40,50,60); color: rgb(1,2,3)");
+        assert!(prepared.restyle_subtrees(&doc, &mut map, &[box1 | SHALLOW_ROOT]));
+        assert!(
+            Rc::ptr_eq(&before_normal, map[normal].as_ref().unwrap()),
+            "non-inherited shallow change should skip restyling child"
+        );
+        assert_eq!(map[box1].as_ref().unwrap().background_color, Color::rgb(40, 50, 60));
+
+        // Mutating an inherited property (`color`) on `box1` MUST restyle `normal`.
+        doc.set_attribute(box1, "style", "transform:translate(9px, 8px); background: rgb(40,50,60); color: rgb(7,8,9)");
+        assert!(prepared.restyle_subtrees(&doc, &mut map, &[box1 | SHALLOW_ROOT]));
+        assert_eq!(map[normal].as_ref().unwrap().color, Color::rgb(7, 8, 9));
+
+        // Mutating non-inherited `background` on `box2` MUST restyle `inh` because it uses `background-color: inherit`.
+        doc.set_attribute(box2, "style", "background: rgb(90,80,70)");
+        assert!(prepared.restyle_subtrees(&doc, &mut map, &[box2 | SHALLOW_ROOT]));
+        assert_eq!(map[inh].as_ref().unwrap().background_color, Color::rgb(90, 80, 70));
     }
 }

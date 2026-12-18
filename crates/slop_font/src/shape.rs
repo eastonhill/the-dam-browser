@@ -150,6 +150,45 @@ pub(crate) struct Layout {
     var_store: Option<usize>,
 }
 
+/// Lazily built single-glyph and pairwise ASCII (`0x21..=0x7E`) horizontal
+/// advance deltas for default-instance GPOS `SinglePos` / `PairPos` and legacy
+/// `kern` tables, enabling O(N) zero-allocation width measurement on
+/// proportional Latin fonts.
+pub(crate) struct AsciiKern {
+    single: [i16; 94],
+    pairs: Box<[i16; 94 * 94]>,
+    /// Any ASCII byte that cannot use the table (e.g. a `PairPos` subtable
+    /// had a non-zero second value record that skips the next pair, or delta
+    /// overflowed `i16`).
+    complex_mask: u128,
+}
+
+fn first_input_coverage(d: &[u8], kind: u16, chained: bool, t: usize) -> Option<usize> {
+    if !matches!(kind, 5 | 6 | 7 | 8) {
+        let cov_off = rd_u16(d, t + 2)? as usize;
+        return Some(t + cov_off);
+    }
+    let format = rd_u16(d, t)?;
+    match format {
+        1 | 2 => Some(t + rd_u16(d, t + 2)? as usize),
+        3 => {
+            let input_at = if chained {
+                let bc = rd_u16(d, t + 2)? as usize;
+                t + 4 + 2 * bc
+            } else {
+                t + 2
+            };
+            let input_count = rd_u16(d, input_at)? as usize;
+            if input_count == 0 {
+                return None;
+            }
+            let first = if chained { input_at + 2 } else { input_at + 4 };
+            Some(t + rd_u16(d, first)? as usize)
+        }
+        _ => None,
+    }
+}
+
 impl Layout {
     pub(crate) fn load(
         d: &[u8],
@@ -226,17 +265,23 @@ impl Layout {
 
     /// Precompute bitmasks over printable ASCII bytes (`0x21..=0x7E`) whose
     /// glyph appears in the first-glyph coverage of any default active GSUB or
-    /// GPOS lookup (falling back to `u128::MAX` if contextual lookups are active).
-    pub(crate) fn ascii_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128]) -> (u128, u128) {
+    /// GPOS lookup, plus `complex_gpos_mask` for bytes touched by non-`SinglePos`/
+    /// non-`PairPos` GPOS lookups or ignored by any active GPOS lookup.
+    pub(crate) fn ascii_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128]) -> (u128, u128, u128) {
         let mut gsub_mask = 0u128;
         for lookup in self.gsub.active() {
-            if !matches!(lookup.kind, 1..=4) {
+            let chained = lookup.kind == 6;
+            if !matches!(lookup.kind, 1..=6) {
                 gsub_mask = u128::MAX;
                 break;
             }
             for &t in &lookup.subtables {
-                let Some(cov_off) = rd_u16(d, t + 2) else { continue };
-                let cov = t + cov_off as usize;
+                let Some(cov) = first_input_coverage(d, lookup.kind, chained, t) else {
+                    if matches!(lookup.kind, 5 | 6) && rd_u16(d, t).is_none_or(|f| !matches!(f, 1..=3)) {
+                        gsub_mask = u128::MAX;
+                    }
+                    continue;
+                };
                 for b in 0x21u8..=0x7E {
                     let g = ascii_glyphs[b as usize];
                     if g != 0 && (gsub_mask & (1u128 << b)) == 0 && coverage(d, cov, g).is_some() {
@@ -246,23 +291,148 @@ impl Layout {
             }
         }
         let mut gpos_mask = 0u128;
+        let mut complex_gpos_mask = 0u128;
         for lookup in self.gpos.active() {
-            if !matches!(lookup.kind, 1 | 2 | 4 | 5 | 6) {
+            let chained = lookup.kind == 8;
+            let simple_kind = matches!(lookup.kind, 1 | 2);
+            if !matches!(lookup.kind, 1 | 2 | 4 | 5 | 6 | 7 | 8) {
                 gpos_mask = u128::MAX;
+                complex_gpos_mask = u128::MAX;
                 break;
             }
-            for &t in &lookup.subtables {
-                let Some(cov_off) = rd_u16(d, t + 2) else { continue };
-                let cov = t + cov_off as usize;
+            // If a lookup's flag skips an ASCII printable glyph (e.g. a mark),
+            // `self.next()` in PairPos would jump over it; exclude it from the
+            // flat pairwise table.
+            if lookup.flag != 0 {
                 for b in 0x21u8..=0x7E {
                     let g = ascii_glyphs[b as usize];
-                    if g != 0 && (gpos_mask & (1u128 << b)) == 0 && coverage(d, cov, g).is_some() {
+                    if g != 0 && self.ignores(d, lookup, g) {
+                        complex_gpos_mask |= 1u128 << b;
+                    }
+                }
+            }
+            for &t in &lookup.subtables {
+                let Some(cov) = first_input_coverage(d, lookup.kind, chained, t) else {
+                    if matches!(lookup.kind, 7 | 8) && rd_u16(d, t).is_none_or(|f| !matches!(f, 1..=3)) {
+                        gpos_mask = u128::MAX;
+                        complex_gpos_mask = u128::MAX;
+                    }
+                    continue;
+                };
+                for b in 0x21u8..=0x7E {
+                    let g = ascii_glyphs[b as usize];
+                    if g != 0 && coverage(d, cov, g).is_some() {
                         gpos_mask |= 1u128 << b;
+                        if !simple_kind {
+                            complex_gpos_mask |= 1u128 << b;
+                        }
                     }
                 }
             }
         }
-        (gsub_mask, gpos_mask)
+        (gsub_mask, gpos_mask, complex_gpos_mask)
+    }
+
+    /// Build the default-instance ASCII `SinglePos` + `PairPos` + legacy `kern`
+    /// horizontal advance delta table.
+    pub(crate) fn build_ascii_kern(&self, d: &[u8], ascii_glyphs: &[u16; 128]) -> Option<AsciiKern> {
+        let mut single = [0i32; 94];
+        let mut pairs = vec![0i32; 94 * 94];
+        let mut complex_mask = 0u128;
+        let var = Var { store: self.var_store, coords: &[] };
+
+        for lookup in self.gpos.active() {
+            match lookup.kind {
+                1 => {
+                    for b in 0x21u8..=0x7E {
+                        let g = ascii_glyphs[b as usize];
+                        if g == 0 || self.ignores(d, lookup, g) {
+                            continue;
+                        }
+                        let mut pos = Position::default();
+                        if lookup.subtables.iter().any(|&t| single_adjust(d, var, t, g, &mut pos).is_some()) {
+                            single[(b - 0x21) as usize] += pos.x_advance;
+                        }
+                    }
+                }
+                2 => {
+                    for b1 in 0x21u8..=0x7E {
+                        let g1 = ascii_glyphs[b1 as usize];
+                        if g1 == 0 || self.ignores(d, lookup, g1) {
+                            continue;
+                        }
+                        // Quick check: does any subtable of this lookup cover g1?
+                        let any_cov = lookup.subtables.iter().any(|&t| {
+                            rd_u16(d, t + 2).is_some_and(|off| coverage(d, t + off as usize, g1).is_some())
+                        });
+                        if !any_cov {
+                            continue;
+                        }
+                        let row = (b1 - 0x21) as usize * 94;
+                        for b2 in 0x21u8..=0x7E {
+                            let g2 = ascii_glyphs[b2 as usize];
+                            if g2 == 0 || self.ignores(d, lookup, g2) {
+                                continue;
+                            }
+                            let glyphs = [
+                                Glyph { glyph: g1, cluster: 0, mask: 0 },
+                                Glyph { glyph: g2, cluster: 1, mask: 0 },
+                            ];
+                            let mut pos = [Position::default(); 2];
+                            if let Some(both) = lookup
+                                .subtables
+                                .iter()
+                                .find_map(|&t| pair_adjust(d, var, t, &glyphs, &mut pos, 0, 1))
+                            {
+                                if both {
+                                    // Non-zero second ValueRecord steps by 2 in OpenType,
+                                    // which can suppress the next pair; mark byte complex.
+                                    complex_mask |= (1u128 << b1) | (1u128 << b2);
+                                } else {
+                                    pairs[row + (b2 - 0x21) as usize] += pos[0].x_advance;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(kern) = self.kern {
+            for b1 in 0x21u8..=0x7E {
+                let g1 = ascii_glyphs[b1 as usize];
+                if g1 == 0 {
+                    continue;
+                }
+                let row = (b1 - 0x21) as usize * 94;
+                for b2 in 0x21u8..=0x7E {
+                    let g2 = ascii_glyphs[b2 as usize];
+                    if g2 == 0 {
+                        continue;
+                    }
+                    if let Some(k) = legacy_kerning(d, kern, g1, g2) {
+                        pairs[row + (b2 - 0x21) as usize] += k;
+                    }
+                }
+            }
+        }
+        let mut single_i16 = [0i16; 94];
+        for i in 0..94 {
+            match i16::try_from(single[i]) {
+                Ok(v) => single_i16[i] = v,
+                Err(_) => complex_mask |= 1u128 << (i as u8 + 0x21),
+            }
+        }
+        let mut pairs_i16 = Box::new([0i16; 94 * 94]);
+        for i in 0..94 {
+            for j in 0..94 {
+                match i16::try_from(pairs[i * 94 + j]) {
+                    Ok(v) => pairs_i16[i * 94 + j] = v,
+                    Err(_) => complex_mask |= (1u128 << (i as u8 + 0x21)) | (1u128 << (j as u8 + 0x21)),
+                }
+            }
+        }
+        Some(AsciiKern { single: single_i16, pairs: pairs_i16, complex_mask })
     }
 
     fn plan(&self, tag: &[u8; 4]) -> Option<&ScriptPlan> {
@@ -1744,6 +1914,28 @@ impl Font {
                 w += self.ascii_advances[b as usize] as f32 * scale;
             }
             return Some(w);
+        }
+        if !need_gsub && (word_mask & self.ascii_complex_gpos_mask) == 0 {
+            let kern = self
+                .ascii_kern
+                .get_or_init(|| self.layout.build_ascii_kern(&self.data, &self.ascii_glyphs))
+                .as_ref();
+            if let Some(kern) = kern
+                && (word_mask & kern.complex_mask) == 0
+            {
+                let mut w = 0.0f32;
+                let mut prev = (bytes[0] - 0x21) as usize;
+                let mut adv = self.ascii_advances[bytes[0] as usize] as i32 + kern.single[prev] as i32;
+                for &b in &bytes[1..] {
+                    let cur = (b - 0x21) as usize;
+                    adv += kern.pairs[prev * 94 + cur] as i32;
+                    w += adv as f32 * scale;
+                    adv = self.ascii_advances[b as usize] as i32 + kern.single[cur] as i32;
+                    prev = cur;
+                }
+                w += adv as f32 * scale;
+                return Some(w);
+            }
         }
         let d = &self.data[..];
         if !need_gsub && bytes.len() <= 64 {

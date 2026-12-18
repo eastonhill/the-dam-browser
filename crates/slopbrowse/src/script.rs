@@ -10058,14 +10058,14 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
     if affects_styles {
         st.bump_style_rev(&dom, id);
     }
-    let (same_text, text_only) = match &mut dom.nodes[id].data {
+    let (same_text, text_only, changed_nodes) = match &mut dom.nodes[id].data {
         NodeData::Text(t) | NodeData::Comment(t) => {
             if *t == value {
                 return;
             }
             let text_only = !affects_styles && !t.is_empty() && !value.is_empty();
             *t = value;
-            (false, text_only)
+            (false, text_only, Vec::new())
         }
         NodeData::Document | NodeData::Doctype { .. } => return,
         _ => {
@@ -10094,9 +10094,17 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
                     st.ui_resources_dirty.set(true);
                 }
             }
+            let mut changed = if !same_text && !text_only && !affects_styles {
+                dom.children(id).to_vec()
+            } else {
+                Vec::new()
+            };
             dom.set_text_content(id, &value);
+            if !same_text && !text_only && !affects_styles {
+                changed.extend_from_slice(dom.children(id));
+            }
             st.bump_tree();
-            (same_text, text_only)
+            (same_text, text_only, changed)
         }
     };
     if same_text && !affects_styles {
@@ -10104,7 +10112,7 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
     } else if text_only {
         st.touch_text_only();
     } else if !affects_styles {
-        st.touch_tree_change(&dom, id, None, None, false, false, false, true);
+        st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, false, true);
     } else if dom.element(id).is_some_and(|e| e.name == "style") && dom.parent(id).is_none_or(|p| !text_affects_styles(&dom, p)) {
         st.touch_sheet_text();
     } else {
@@ -12431,6 +12439,15 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         } else {
             (false, false)
         };
+        let has_content = |d: &Document, p: NodeId| {
+            d.children(p).iter().any(|&c| match &d.nodes[c].data {
+                NodeData::Element(_) => true,
+                NodeData::Text(t) => !t.is_empty(),
+                _ => false,
+            })
+        };
+        let was_content = connected && has_content(&dom, id);
+        let mut changed_nodes: Vec<NodeId> = if connected { dom.children(id).to_vec() } else { Vec::new() };
         if allow_dsd {
             dom.set_html_unsafe(id, &html);
         } else {
@@ -12513,7 +12530,14 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             if has_resources {
                 st.ui_resources_dirty.set(true);
             }
-            st.touch_tree_change(&dom, id, None, None, false, false, has_sheet, true);
+            changed_nodes.extend_from_slice(dom.children(id));
+            if changed_nodes.is_empty() {
+                st.bump_tree_only();
+                st.touch_detached();
+            } else {
+                let empty_changed = was_content != has_content(&dom, id);
+                st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, has_sheet, empty_changed);
+            }
         } else {
             st.bump_tree_only();
             st.touch_detached();

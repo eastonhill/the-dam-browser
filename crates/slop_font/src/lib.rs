@@ -155,9 +155,15 @@ pub struct Font {
     ascii_glyphs: [u16; 128],
     ascii_advances: [u16; 128],
     /// Bitmasks over ASCII bytes `0x21..=0x7E` whose glyph can trigger default
-    /// active GSUB / GPOS lookups (conservatively `u128::MAX` if contextual lookups exist).
+    /// active GSUB / GPOS lookups.
     ascii_gsub_mask: u128,
     ascii_gpos_mask: u128,
+    /// Subset of `ascii_gpos_mask` that requires full GPOS evaluation (e.g.
+    /// mark attachment, contextual GPOS, ignored ASCII glyphs, or two-glyph
+    /// `PairPos` with non-zero second value record). Bytes NOT in this mask
+    /// can be positioned via the lazily built `ascii_kern` table.
+    ascii_complex_gpos_mask: u128,
+    ascii_kern: std::sync::Arc<std::sync::OnceLock<Option<shape::AsciiKern>>>,
     color: color::ColorTables,
 }
 
@@ -306,6 +312,8 @@ impl Font {
             ascii_advances: [0; 128],
             ascii_gsub_mask: u128::MAX,
             ascii_gpos_mask: u128::MAX,
+            ascii_complex_gpos_mask: u128::MAX,
+            ascii_kern: std::sync::Arc::new(std::sync::OnceLock::new()),
             color,
         };
         for b in 0u8..128 {
@@ -313,9 +321,10 @@ impl Font {
             font.ascii_glyphs[b as usize] = g;
             font.ascii_advances[b as usize] = font.advance_width(g);
         }
-        let (gsub_mask, gpos_mask) = font.layout.ascii_masks(&font.data, &font.ascii_glyphs);
+        let (gsub_mask, gpos_mask, complex_gpos_mask) = font.layout.ascii_masks(&font.data, &font.ascii_glyphs);
         font.ascii_gsub_mask = gsub_mask;
         font.ascii_gpos_mask = gpos_mask;
+        font.ascii_complex_gpos_mask = complex_gpos_mask;
         Ok(font)
     }
 
@@ -1353,23 +1362,49 @@ mod tests {
     #[test]
     fn measure_ascii_width_matches_shape_on_system_font() {
         let candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             "C:\\Windows\\Fonts\\arial.ttf",
         ];
-        let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else { return };
-        let font = Font::from_bytes(data).unwrap();
-        for &word in &["#1234", "@567m", "User", "AVToWa", "office", "multi-line", "tag-9", "overflow-y:auto"] {
-            for &px in &[12.0f32, 13.0, 16.0] {
-                let shaped_w: f32 = font.shape(word, px).iter().map(|g| g.x_advance).sum();
-                let fast_w = font.measure_ascii_width(word, px).expect("printable ASCII word should take fast path");
-                assert_eq!(fast_w.to_bits(), shaped_w.to_bits(), "word={word:?} px={px}: fast={fast_w} shaped={shaped_w}");
+        let words = [
+            "#1234",
+            "@567m",
+            "User",
+            "AVToWaTaYoVA",
+            "office",
+            "workflow",
+            "multi-line",
+            "tag-9",
+            "overflow-y:auto",
+            "computeFrame_12(viewport,",
+            "1.25,",
+            "\"SlopBrowse\"",
+            "W.T.F.",
+            "LT-42",
+        ];
+        let mut tested = 0;
+        for path in candidates {
+            let Ok(data) = std::fs::read(path) else { continue };
+            let font = Font::from_bytes(data).unwrap();
+            for &word in &words {
+                for &px in &[12.0f32, 13.0, 16.0] {
+                    let shaped_w: f32 = font.shape(word, px).iter().map(|g| g.x_advance).sum();
+                    let fast_w = font.measure_ascii_width(word, px).expect("printable ASCII word should take fast path");
+                    assert_eq!(
+                        fast_w.to_bits(),
+                        shaped_w.to_bits(),
+                        "font={path} word={word:?} px={px}: fast={fast_w} shaped={shaped_w}"
+                    );
+                }
             }
+            assert!(font.measure_ascii_width("a b", 13.0).is_none());
+            assert!(font.measure_ascii_width("åäö", 13.0).is_none());
+            tested += 1;
         }
-        // Space or non-ASCII returns None so caller falls back to full shaping.
-        assert!(font.measure_ascii_width("a b", 13.0).is_none());
-        assert!(font.measure_ascii_width("åäö", 13.0).is_none());
+        let _ = tested;
     }
 }
 
