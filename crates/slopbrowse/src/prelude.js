@@ -5566,16 +5566,19 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (isCharData(ec)) ec.replaceData(0, eo, '');
       this._sc = this._ec = newNode; this._so = this._eo = newOffset;
     }
-    _copy(extract) {
-      const fragment = new DocumentFragment();
+    _copy(extract, target) {
+      const fragment = target || new DocumentFragment();
       if (this.collapsed) return fragment;
       const sc = this._sc, so = this._so, ec = this._ec, eo = this._eo;
+      const fastInsert = !extract && !hasCE && !nodeDocs.size && fragment._id !== undefined;
       if (sc === ec && isCharData(sc)) {
         if (sc._kind === 3 && sc._id !== undefined) {
           const sliced = dom.data(sc._id).slice(so, eo);
           dom.insertBefore(fragment._id, dom.createText(sliced), null);
         } else {
-          const c = sc.cloneNode(false); c.data = sc.substringData(so, eo - so); fragment.appendChild(c);
+          const c = sc.cloneNode(false); c.data = sc.substringData(so, eo - so);
+          if (fastInsert && c._id !== undefined) dom.insertBefore(fragment._id, c._id, null);
+          else fragment.appendChild(c);
         }
         if (extract) sc.replaceData(so, eo - so, '');
         return fragment;
@@ -5606,7 +5609,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           if (k.nodeType === 10) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
           contained.push(k);
         }
-        for (const k of contained) fragment.appendChild(extract ? k : k.cloneNode(true));
+        for (const k of contained) {
+          const n = extract ? k : k.cloneNode(true);
+          if (fastInsert && n._id !== undefined) dom.insertBefore(fragment._id, n._id, null);
+          else fragment.appendChild(n);
+        }
         if (extract) this._eo = so;
         return fragment;
       }
@@ -5626,14 +5633,32 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
       if (contained.some(k => k.nodeType === 10)) throw new DOMException('A doctype cannot be moved.', 'HierarchyRequestError');
       const [newNode, newOffset] = extract ? this._collapsePoint() : [null, 0];
-      const part = (node, s0, s1, e0, e1) => { const r = new Range(); r._sc = s0; r._so = s1; r._ec = e0; r._eo = e1; const c = node.cloneNode(false); fragment.appendChild(c); c.appendChild(r._copy(extract)); };
+      const append = n => {
+        if (fastInsert && n._id !== undefined) dom.insertBefore(fragment._id, n._id, null);
+        else fragment.appendChild(n);
+      };
+      const part = (node, s0, s1, e0, e1) => {
+        const r = Object.create(Range.prototype);
+        r._sc = s0; r._so = s1; r._ec = e0; r._eo = e1;
+        const c = node.cloneNode(false);
+        append(c);
+        r._copy(extract, c);
+      };
       if (first && isCharData(first)) {
-        const c = sc.cloneNode(false); c.data = sc.substringData(so, nodeLength(sc) - so); fragment.appendChild(c);
+        if (fastInsert && sc._kind === 3 && sc._id !== undefined) {
+          dom.insertBefore(fragment._id, dom.createText(dom.data(sc._id).slice(so)), null);
+        } else {
+          const c = sc.cloneNode(false); c.data = sc.substringData(so, nodeLength(sc) - so); append(c);
+        }
         if (extract) sc.replaceData(so, nodeLength(sc) - so, '');
       } else if (first) part(first, sc, so, first, nodeLength(first));
-      for (const k of contained) fragment.appendChild(extract ? k : k.cloneNode(true));
+      for (const k of contained) append(extract ? k : k.cloneNode(true));
       if (last && isCharData(last)) {
-        const c = ec.cloneNode(false); c.data = ec.substringData(0, eo); fragment.appendChild(c);
+        if (fastInsert && ec._kind === 3 && ec._id !== undefined) {
+          dom.insertBefore(fragment._id, dom.createText(dom.data(ec._id).slice(0, eo)), null);
+        } else {
+          const c = ec.cloneNode(false); c.data = ec.substringData(0, eo); append(c);
+        }
         if (extract) ec.replaceData(0, eo, '');
       } else if (last) part(last, last, 0, ec, eo);
       if (extract) { this._sc = this._ec = newNode; this._so = this._eo = newOffset; }

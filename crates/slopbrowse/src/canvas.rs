@@ -5659,7 +5659,7 @@ impl Canvas2D {
             let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
             let inner_y_top = ry + 1.0;
             let inner_y_bot = ry + rh - 1.0;
-            let axis_aligned_img = cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false);
+            let axis_aligned_img = cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6;
             let (iw, ih) = (image.width as usize, image.height as usize);
             let src = &image.rgba;
             let stride = iw * 4;
@@ -5674,33 +5674,54 @@ impl Canvas2D {
             };
             let x_max_idx = (x_hi.ceil() as usize).min(iw - 1);
             let y_max_idx = (y_hi.ceil() as usize).min(ih - 1);
-            // Precompute 1D x_lut for axis-aligned bilinear/nearest rounded-clip drawImage.
+            // Precompute 1D x_lut for axis-aligned bilinear/nearest rounded-clip drawImage & patterns.
             let (cx0_f, cy0_f, cx1_f, cy1_f) = clamp.map_or(
                 (0.0f32, 0.0f32, iw as f32, ih as f32),
                 |c| (c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()),
             );
-            let bilinear_lut: Vec<(usize, usize, u32)> = if axis_aligned_img && *smooth && x1 > x0 {
+            let unit_aligned_nearest = axis_aligned_img
+                && (cm[0] - 1.0).abs() < 1e-5
+                && (cm[3] - 1.0).abs() < 1e-5
+                && (cm[4] - cm[4].round()).abs() < 1e-4
+                && (cm[5] - cm[5].round()).abs() < 1e-4;
+            let use_nearest_lut = axis_aligned_img && (!*smooth || unit_aligned_nearest);
+            let use_bilinear_lut = axis_aligned_img && *smooth && !unit_aligned_nearest;
+            let bilinear_lut: Vec<(usize, usize, u32)> = if use_bilinear_lut && x1 > x0 {
                 let mut v = Vec::with_capacity(x1 - x0);
                 let mut px_f = (x0 as f32 + 0.5) * cm[0] + cm[4];
                 for _ in x0..x1 {
-                    let sx = (px_f - 0.5).clamp(x_lo, x_hi);
-                    let sx0 = sx.floor() as usize;
-                    let sx1 = (sx0 + 1).min(x_max_idx);
-                    let fx = ((sx - sx0 as f32) * 256.0 + 0.5) as u32;
-                    v.push((sx0 * 4, sx1 * 4, fx));
+                    if repeat.0 {
+                        let sx = px_f - 0.5;
+                        let sx0_i = sx.floor() as i64;
+                        let sx0 = sx0_i.rem_euclid(iw as i64) as usize;
+                        let sx1 = (sx0_i + 1).rem_euclid(iw as i64) as usize;
+                        let fx = ((sx - sx0_i as f32) * 256.0 + 0.5) as u32;
+                        v.push((sx0 * 4, sx1 * 4, fx));
+                    } else {
+                        let sx = (px_f - 0.5).clamp(x_lo, x_hi);
+                        let sx0 = sx.floor() as usize;
+                        let sx1 = (sx0 + 1).min(x_max_idx);
+                        let fx = ((sx - sx0 as f32) * 256.0 + 0.5) as u32;
+                        v.push((sx0 * 4, sx1 * 4, fx));
+                    }
                     px_f += cm[0];
                 }
                 v
             } else {
                 Vec::new()
             };
-            let nearest_lut: Vec<usize> = if axis_aligned_img && !*smooth && x1 > x0 {
+            let nearest_lut: Vec<usize> = if use_nearest_lut && x1 > x0 {
                 let mut v = Vec::with_capacity(x1 - x0);
                 let lo_i = (cx0_f as i64).max(0);
                 let hi_i = (cx1_f as i64 - 1).min(iw as i64 - 1);
                 let mut px_f = (x0 as f32 + 0.5) * cm[0] + cm[4];
                 for _ in x0..x1 {
-                    if !px_f.is_finite() || px_f < cx0_f || px_f >= cx1_f {
+                    if !px_f.is_finite() {
+                        v.push(usize::MAX);
+                    } else if repeat.0 {
+                        let sx = (px_f.floor() as i64).rem_euclid(iw as i64) as usize;
+                        v.push(sx * 4);
+                    } else if px_f < cx0_f || px_f >= cx1_f {
                         v.push(usize::MAX);
                     } else {
                         let sx = (px_f.floor() as i64).clamp(lo_i, hi_i) as usize;
@@ -5871,10 +5892,15 @@ impl Canvas2D {
                 let iy_y = cm[3] * (pf_y + 0.5) + cm[5];
                 let full_y = cy_cov >= 1.0 - 1e-6;
                 if !bilinear_lut.is_empty() && full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
-                    let sy = (iy_y - 0.5).clamp(y_lo, y_hi);
-                    let sy0 = sy.floor() as usize;
-                    let sy1 = (sy0 + 1).min(y_max_idx);
-                    let fy = ((sy - sy0 as f32) * 256.0 + 0.5) as u32;
+                    let (sy0, sy1, fy) = if repeat.1 {
+                        let sy = iy_y - 0.5;
+                        let sy0_i = sy.floor() as i64;
+                        (sy0_i.rem_euclid(ih as i64) as usize, (sy0_i + 1).rem_euclid(ih as i64) as usize, ((sy - sy0_i as f32) * 256.0 + 0.5) as u32)
+                    } else {
+                        let sy = (iy_y - 0.5).clamp(y_lo, y_hi);
+                        let sy0 = sy.floor() as usize;
+                        (sy0, (sy0 + 1).min(y_max_idx), ((sy - sy0 as f32) * 256.0 + 0.5) as u32)
+                    };
                     if full_x0 > x0 {
                         blend_img_sdf(rgba, row, x0, full_x0, y, cy_cov, ix_y, iy_y);
                     }
@@ -5883,10 +5909,15 @@ impl Canvas2D {
                         blend_img_sdf(rgba, row, full_x1, x1, y, cy_cov, ix_y, iy_y);
                     }
                 } else if !bilinear_lut.is_empty() && full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
-                    let sy = (iy_y - 0.5).clamp(y_lo, y_hi);
-                    let sy0 = sy.floor() as usize;
-                    let sy1 = (sy0 + 1).min(y_max_idx);
-                    let fy = ((sy - sy0 as f32) * 256.0 + 0.5) as u32;
+                    let (sy0, sy1, fy) = if repeat.1 {
+                        let sy = iy_y - 0.5;
+                        let sy0_i = sy.floor() as i64;
+                        (sy0_i.rem_euclid(ih as i64) as usize, (sy0_i + 1).rem_euclid(ih as i64) as usize, ((sy - sy0_i as f32) * 256.0 + 0.5) as u32)
+                    } else {
+                        let sy = (iy_y - 0.5).clamp(y_lo, y_hi);
+                        let sy0 = sy.floor() as usize;
+                        (sy0, (sy0 + 1).min(y_max_idx), ((sy - sy0 as f32) * 256.0 + 0.5) as u32)
+                    };
                     if corner_x0 > x0 {
                         blend_img_sdf(rgba, row, x0, corner_x0, y, cy_cov, ix_y, iy_y);
                     }
@@ -5898,7 +5929,10 @@ impl Canvas2D {
                     if full_x0 > x0 {
                         blend_img_sdf(rgba, row, x0, full_x0, y, cy_cov, ix_y, iy_y);
                     }
-                    if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
+                    if repeat.1 && iy_y.is_finite() {
+                        let sy = (iy_y.floor() as i64).rem_euclid(ih as i64) as usize;
+                        blend_img_flat_nearest(rgba, row, full_x0, full_x1, sy * stride);
+                    } else if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
                         let sy = (iy_y.floor() as i64).clamp(y_lo_i, y_hi_i) as usize;
                         blend_img_flat_nearest(rgba, row, full_x0, full_x1, sy * stride);
                     }
@@ -5909,7 +5943,10 @@ impl Canvas2D {
                     if corner_x0 > x0 {
                         blend_img_sdf(rgba, row, x0, corner_x0, y, cy_cov, ix_y, iy_y);
                     }
-                    if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
+                    if repeat.1 && iy_y.is_finite() {
+                        let sy = (iy_y.floor() as i64).rem_euclid(ih as i64) as usize;
+                        blend_img_flat_nearest(rgba, row, corner_x0, corner_x1, sy * stride);
+                    } else if iy_y.is_finite() && iy_y >= cy0_f && iy_y < cy1_f {
                         let sy = (iy_y.floor() as i64).clamp(y_lo_i, y_hi_i) as usize;
                         blend_img_flat_nearest(rgba, row, corner_x0, corner_x1, sy * stride);
                     }
@@ -7576,6 +7613,116 @@ impl Canvas2D {
                     }
                     return;
                 }
+            }
+        }
+        // Analytical rect / rounded-rect `gpu_clip` fast path for `clearRect`
+        // (avoids full path rasterization + clip-mask allocation).
+        if [x, y, w, h].iter().all(|v| v.is_finite())
+            && self.state.clip.is_none()
+            && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+        {
+            let t = self.state.transform.0;
+            if t[1] == 0.0 && t[2] == 0.0 && t[0] > 0.0 && t[3] > 0.0 {
+                let (ax0, ax1) = if w >= 0.0 { (x * t[0] + t[4], (x + w) * t[0] + t[4]) } else { ((x + w) * t[0] + t[4], x * t[0] + t[4]) };
+                let (ay0, ay1) = if h >= 0.0 { (y * t[3] + t[5], (y + h) * t[3] + t[5]) } else { ((y + h) * t[3] + t[5], y * t[3] + t[5]) };
+                if !(rw > 0.0 && rh > 0.0) || ax1 <= ax0 || ay1 <= ay0 {
+                    return;
+                }
+                self.ensure_cpu();
+                self.cpu_dirty_for_gpu = true;
+                self.gpu_clear_first = false;
+                let (cw, ch) = (self.width(), self.height());
+                let x0 = ((ax0.max(rx - 1.0)).floor().max(0.0) as usize).min(cw);
+                let y0 = ((ay0.max(ry - 1.0)).floor().max(0.0) as usize).min(ch);
+                let x1 = ((ax1.min(rx + rw + 1.0)).ceil().max(0.0) as usize).min(cw);
+                let y1 = ((ay1.min(ry + rh + 1.0)).ceil().max(0.0) as usize).min(ch);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                let rr = slop_svg::fit_radii(rw, rh, radii);
+                let (hx, hy) = (rw * 0.5, rh * 0.5);
+                let (cx, cy) = (rx + hx, ry + hy);
+                let rgba = &mut self.image.rgba;
+                let full_x0 = (ax0.max(rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                let full_x1 = (ax1.min(rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
+                let corner_x0 = (ax0.max(rx + rr[0].max(rr[3]) + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+                let corner_x1 = (ax1.min(rx + rw - rr[1].max(rr[2]) - 1.0).floor().max(0.0) as usize).clamp(corner_x0, x1);
+                let mid_y_top = ry + rr[0].max(rr[1]) + 1.0;
+                let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
+                let inner_y_top = ry + 1.0;
+                let inner_y_bot = ry + rh - 1.0;
+                let clear_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32, cy_cov: f32| {
+                    for px in rx0..rx1 {
+                        let pf_x = px as f32;
+                        let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
+                        if !(cx_cov > 0.0) {
+                            continue;
+                        }
+                        let x_rel = pf_x + 0.5 - cx;
+                        let rad = if x_rel > 0.0 {
+                            if y_rel < 0.0 { rr[1] } else { rr[2] }
+                        } else if y_rel < 0.0 {
+                            rr[0]
+                        } else {
+                            rr[3]
+                        };
+                        let qx = x_rel.abs() - hx + rad;
+                        let qy = y_rel.abs() - hy + rad;
+                        let out_d = if qx > 0.0 && qy > 0.0 {
+                            (qx * qx + qy * qy).sqrt()
+                        } else {
+                            qx.max(0.0).max(qy.max(0.0))
+                        };
+                        let d = qx.max(qy).min(0.0) + out_d - rad;
+                        let clip_cov = (0.5 - d).clamp(0.0, 1.0);
+                        let a8 = (cx_cov * cy_cov * clip_cov * 255.0 + 0.5) as u32;
+                        if a8 == 0 {
+                            continue;
+                        }
+                        let idx = row + px * 4;
+                        if a8 >= 255 {
+                            rgba[idx..idx + 4].fill(0);
+                        } else {
+                            let inv = 255 - a8;
+                            let na = ((rgba[idx + 3] as u32 * inv + 127) / 255) as u8;
+                            rgba[idx + 3] = na;
+                            if na == 0 {
+                                rgba[idx..idx + 3].fill(0);
+                            }
+                        }
+                    }
+                };
+                for py in y0..y1 {
+                    let pf_y = py as f32;
+                    let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                    if !(cy_cov > 0.0) {
+                        continue;
+                    }
+                    let y_rel = pf_y + 0.5 - cy;
+                    let row = py * cw * 4;
+                    let full_y = cy_cov >= 1.0 - 1e-6;
+                    if full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                        if full_x0 > x0 {
+                            clear_sdf_range(rgba, row, x0, full_x0, y_rel, cy_cov);
+                        }
+                        rgba[row + full_x0 * 4..row + full_x1 * 4].fill(0);
+                        if x1 > full_x1 {
+                            clear_sdf_range(rgba, row, full_x1, x1, y_rel, cy_cov);
+                        }
+                    } else if full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                        if corner_x0 > x0 {
+                            clear_sdf_range(rgba, row, x0, corner_x0, y_rel, cy_cov);
+                        }
+                        rgba[row + corner_x0 * 4..row + corner_x1 * 4].fill(0);
+                        if x1 > corner_x1 {
+                            clear_sdf_range(rgba, row, corner_x1, x1, y_rel, cy_cov);
+                        }
+                    } else {
+                        clear_sdf_range(rgba, row, x0, x1, y_rel, cy_cov);
+                    }
+                }
+                self.mark_dirty();
+                return;
             }
         }
         let eraser = Brush { paint: Paint::Color([0.0, 0.0, 0.0, 1.0]), alpha: 1.0, op: Composite::DestinationOut };

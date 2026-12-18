@@ -16456,6 +16456,9 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        let is_flex = style.as_ref().is_some_and(|s| s.display.is_flex());
+        let negate_x = is_rtl ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
+        let negate_y = is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse);
         let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
@@ -16463,10 +16466,11 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         let at = st.element_scroll.borrow().get(&id).copied().unwrap_or_default().clamp(max);
         let overflow = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
-        let scroll_left = if is_rtl && at.x > 0.0 { -at.x } else { at.x };
+        let scroll_top = if negate_y && at.y > 0.0 { -at.y } else { at.y };
+        let scroll_left = if negate_x && at.x > 0.0 { -at.x } else { at.x };
         let inv_z = 1.0 / z;
         let n = |v: f32| Value::Number(f64::from(v * inv_z));
-        Ok(rt.new_array(vec![n(at.y), n(max.y), n(overflow.y.max(max.y)), n(scroll_left), n(max.x), n(overflow.x.max(max.x))]))
+        Ok(rt.new_array(vec![n(scroll_top), n(max.y), n(overflow.y.max(max.y)), n(scroll_left), n(max.x), n(overflow.x.max(max.x))]))
     });
     // elementScrollTo(node, y, relative) and elementScrollToXY(node, x, y,
     // relative): a coordinate that is not a number keeps its axis where it is.
@@ -16480,6 +16484,9 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut max = st.scroll_extents.borrow().get(&id).copied().unwrap_or_default();
         let style = st.computed_style_in(id, None);
         let is_rtl = style.as_ref().is_some_and(|s| s.direction == slop_style::Direction::Rtl);
+        let is_flex = style.as_ref().is_some_and(|s| s.display.is_flex());
+        let negate_x = is_rtl ^ (is_flex && style.as_ref().is_some_and(|s| !s.flex_column && s.flex_reverse));
+        let negate_y = is_flex && style.as_ref().is_some_and(|s| s.flex_column && s.flex_reverse);
         let z = style.as_ref().map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         if style.as_ref().is_some_and(|s| s.overflow_scroll_container) {
             let ov = st.overflow_extents.borrow().get(&id).copied().unwrap_or_default();
@@ -16494,7 +16501,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                     if negate { -px } else { px }
                 })
         };
-        let dest = ScrollOffset::new(coord(rt, x, now.x, is_rtl), coord(rt, y, now.y, false)).clamp(max);
+        let dest = ScrollOffset::new(coord(rt, x, now.x, negate_x), coord(rt, y, now.y, negate_y)).clamp(max);
         let intent = if relative.is_some_and(|v| rt.to_bool(v)) { crate::snap::Intent::Direction } else { crate::snap::Intent::End };
         let [x, y] = st.snap_dest(Some(id), [now.x, now.y], [dest.x, dest.y], intent);
         let to = ScrollOffset::new(x, y).clamp(max);
