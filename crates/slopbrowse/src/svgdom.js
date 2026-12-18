@@ -793,8 +793,17 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           if (l.ro) throw readOnlyError();
           const item = take(l, newItem);
           syncList(l);
+          const wasEmpty = l.items.length === 0;
           l.items.push(item);
-          commitList(l);
+          if (l.el && l.text !== undefined) {
+            const val = l.kind.strings ? item : slots.get(item).own;
+            const part = l.kind.serialize([val]);
+            const sep = l.kind.sep || ' ';
+            l.text = (wasEmpty || !l.text) ? part : (l.text + sep + part);
+            setAttr(l.el, l.attr, l.text);
+          } else {
+            commitList(l);
+          }
           return item;
         }
       }
@@ -889,28 +898,36 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     const SVGStringList = listClass('SVGStringList', stringListKind);
     const commaStringListKind = {
       strings: true,
+      sep: ', ',
       parse: text => trimWsp(text) === '' ? [] : text.split(',').map(trimWsp),
       serialize: values => values.join(', '),
     };
 
     // Points: the items are DOMPoints whose x and y are kept here.
     function parsePoints(text) {
-      const re = /^[\t\n\f\r ]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
-      const sep = /^[\t\n\f\r ]*,?[\t\n\f\r ]*/;
-      let s = String(text);
+      const s = String(text);
+      const len = s.length;
+      if (len === 0 || trimWsp(s) === '') return [];
+      const re = /[\t\n\f\r ]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/y;
+      const sep = /[\t\n\f\r ]*,?[\t\n\f\r ]*/y;
       const nums = [];
-      if (trimWsp(s) === '') return [];
+      let pos = 0;
       for (;;) {
+        re.lastIndex = pos;
         const m = re.exec(s);
         if (!m) break;
         nums.push(Number(m[1]));
-        s = s.slice(m[0].length);
-        const sm = sep.exec(s);
-        s = s.slice(sm[0].length);
-        if (s === '') break;
+        pos = re.lastIndex;
+        sep.lastIndex = pos;
+        sep.exec(s);
+        pos = sep.lastIndex;
+        if (pos >= len) break;
       }
-      if (trimWsp(s) !== '' && nums.length % 2 === 0) return nums.length && /^[+-]?\d|^\./.test(trimWsp(s)) ? pairsOf(nums) : (nums.length ? [] : []);
-      if (trimWsp(s) !== '') return [];
+      if (pos < len) {
+        const rem = trimWsp(s.slice(pos));
+        if (rem !== '' && nums.length % 2 === 0) return nums.length && /^[+-]?\d|^\./.test(rem) ? pairsOf(nums) : (nums.length ? [] : []);
+        if (rem !== '') return [];
+      }
       return pairsOf(nums);
     }
     const pairsOf = nums => {
