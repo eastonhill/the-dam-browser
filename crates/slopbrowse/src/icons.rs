@@ -60,9 +60,10 @@ pub fn app_window_icon() -> Option<winit::window::Icon> {
 /// / `app_id`. Install them cleanly if missing or outdated.
 #[cfg(target_os = "linux")]
 pub fn ensure_desktop_icon() {
-    // The global launcher always starts the default profile. A window
-    // using an explicit profile must not point it at a different binary.
-    if std::env::var_os("SLOP_PROFILE").is_some() {
+    // The global launcher always starts the default profile. A window using
+    // an explicit profile or portable mode must not touch ~/.local/share or
+    // point the desktop launcher at a temporary/portable binary.
+    if std::env::var_os("SLOP_PROFILE").is_some_and(|v| !v.is_empty()) || crate::profile::is_portable() {
         return;
     }
     let Some(data_home) = std::env::var_os("XDG_DATA_HOME")

@@ -1146,7 +1146,7 @@ fn cli_client() -> Arc<Client> {
     // (and fetched into the profile, if missing) before the page loads.
     adblock::start(std::env::var_os("SLOP_ADBLOCK").is_some_and(|v| v != "0"), true);
     let mut client = Client::new().with_gate(adblock::gate());
-    if std::env::var_os("SLOP_PROFILE").is_some() {
+    if std::env::var_os("SLOP_PROFILE").is_some_and(|v| !v.is_empty()) {
         if let Some(dir) = profile::directory() {
             client = client
                 .with_alt_svc_file(dir.join("altsvc.tsv"))
@@ -1201,13 +1201,38 @@ fn dom(target: &str, scripts: bool) -> i32 {
     }
 }
 
+fn cli_builtin_page(
+    target: &str,
+    settings: &settings::Settings,
+    theme: &theme::Theme,
+    fake_update: Option<&update::ReleaseInfo>,
+) -> Option<Page> {
+    match target {
+        NEW_TAB => Some(pages::new_tab_page(&profile::History::load(), &profile::Bookmarks::load(), theme, &build_info(), fake_update)),
+        BOOKMARKS => Some(pages::bookmarks_page(&profile::Bookmarks::load(), "", None, theme)),
+        "about:history" => Some(pages::history_page(&profile::History::load(), "", theme)),
+        DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), theme)),
+        PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), "", None, None, theme)),
+        SETTINGS => Some(pages::settings_page(settings, None, theme)),
+        _ => None,
+    }
+}
+
 fn dump(target: &str, scripts: bool) -> i32 {
-    let how = LoadOptions { reload: false, scripts, viewport: (1000.0, 800.0), post: None, wait: offscreen_wait(), frames: true, window: false, progress: None, preview: None, video_threads: false, initiator: None, frame: false, hard: false };
-    let page = match parse_user_url(target).and_then(|url| load_following(&cli_client(), &url, how)) {
-        Ok(p) => p.page,
-        Err(e) => {
-            eprintln!("slopbrowse: {e}");
-            return 1;
+    let settings = settings::Settings::load();
+    let theme = theme::Theme::for_mode(settings.theme);
+    let fake_update = update::fake_release_from_env();
+    let page = match cli_builtin_page(target, &settings, &theme, fake_update.as_ref()) {
+        Some(page) => page,
+        None => {
+            let how = LoadOptions { reload: false, scripts, viewport: (1000.0, 800.0), post: None, wait: offscreen_wait(), frames: true, window: false, progress: None, preview: None, video_threads: false, initiator: None, frame: false, hard: false };
+            match parse_user_url(target).and_then(|url| load_following(&cli_client(), &url, how)) {
+                Ok(p) => p.page,
+                Err(e) => {
+                    eprintln!("slopbrowse: {e}");
+                    return 1;
+                }
+            }
         }
     };
     let mut fonts = FontLibrary::new();
@@ -1641,15 +1666,7 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
     let metrics = theme::Metrics::for_density(settings.density);
     let fake_update = update::fake_release_from_env();
     // The browser's own pages, made from the profile as the window makes them.
-    let builtin = match target.as_str() {
-        NEW_TAB => Some(pages::new_tab_page(&profile::History::load(), &profile::Bookmarks::load(), &theme, &build_info(), fake_update.as_ref())),
-        BOOKMARKS => Some(pages::bookmarks_page(&profile::Bookmarks::load(), "", None, &theme)),
-        "about:history" => Some(pages::history_page(&profile::History::load(), "", &theme)),
-        DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), &theme)),
-        PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), "", None, None, &theme)),
-        SETTINGS => Some(pages::settings_page(&settings, None, &theme)),
-        _ => None,
-    };
+    let builtin = cli_builtin_page(target.as_str(), &settings, &theme, fake_update.as_ref());
     let page = match builtin {
         Some(page) => page,
         None => match parse_user_url(target).and_then(|url| load_following(&client, &url, how)) {

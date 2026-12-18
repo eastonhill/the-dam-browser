@@ -48,17 +48,31 @@ jobs:
           echo "$out"
           echo "$out" | grep -q "jit:1999000"
 
-      - name: Package tarball + checksum
+      - name: Package standard & portable tarballs + checksums
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           STAGE="the-dam-browser-${TAG}-linux-x86_64"
-          mkdir -p "dist/${STAGE}"
+          PORTABLE="${STAGE}-portable"
+          mkdir -p "dist/${STAGE}" "dist/${PORTABLE}"
           cp target/release/slopbrowse "dist/${STAGE}/slopbrowse"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md icon.svg "dist/${STAGE}/"
           chmod +x "dist/${STAGE}/slopbrowse"
+          cp -a "dist/${STAGE}/." "dist/${PORTABLE}/"
+          cat > "dist/${PORTABLE}/portable.txt" <<'EOF'
+          Portable mode marker for The Dam Browser (TDB).
+          While this file sits next to the slopbrowse binary, the entire profile
+          (settings, bookmarks, history, cookies, cache, logs) is stored in ./profile/
+          instead of ~/.local/share/slopbrowse. Delete this file to use the standard
+          per-user profile directory.
+          EOF
+          out=$(SLOP_PROFILE= SLOP_NO_BYTECODE_CACHE=1 "./dist/${PORTABLE}/slopbrowse" --dump about:settings)
+          echo "$out" | grep -F "${PORTABLE}/profile"
+          echo "$out" | grep -F "portabelt"
+          rm -rf "dist/${PORTABLE}/profile"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          tar -C dist -czf "dist/${PORTABLE}.tar.gz" "${PORTABLE}"
+          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256" && sha256sum "${PORTABLE}.tar.gz" > "${PORTABLE}.tar.gz.sha256")
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
@@ -105,17 +119,37 @@ jobs:
           Write-Output $out
           if ($out -notmatch "jit:1999000") { throw "JS/JIT smoke test failed: $out" }
 
-      - name: Package zip + checksum
+      - name: Package standard & portable zips + checksums
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $stage = "the-dam-browser-$tag-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "dist\$stage" | Out-Null
+          $portable = "$stage-portable"
+          New-Item -ItemType Directory -Force -Path "dist\$stage", "dist\$portable" | Out-Null
           Copy-Item target\release\slopbrowse.exe "dist\$stage\slopbrowse.exe"
           Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md, icon.svg "dist\$stage\"
+          Copy-Item "dist\$stage\*" "dist\$portable\"
+          @"
+          Portable mode marker for The Dam Browser (TDB).
+          While this file sits next to slopbrowse.exe, the entire profile
+          (settings, bookmarks, history, cookies, cache, logs) is stored in .\profile\
+          instead of %LOCALAPPDATA%\SlopBrowse. Delete this file to use the standard
+          per-user profile directory.
+          "@ | Out-File -Encoding utf8 -FilePath "dist\$portable\portable.txt"
+          Remove-Item Env:SLOP_PROFILE -ErrorAction SilentlyContinue
+          $env:SLOP_NO_BYTECODE_CACHE = "1"
+          $pout = & ".\dist\$portable\slopbrowse.exe" --dump about:settings | Out-String
+          Remove-Item Env:SLOP_NO_BYTECODE_CACHE -ErrorAction SilentlyContinue
+          if (-not ($pout -like "*$portable\profile*" -and $pout -like "*portabelt*")) {
+            throw "Portable mode smoke test failed: $pout"
+          }
+          Remove-Item -Recurse -Force "dist\$portable\profile" -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip" -Force
+          Compress-Archive -Path "dist\$portable" -DestinationPath "dist\$portable.zip" -Force
           $hash = (Get-FileHash "dist\$stage.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "dist\$stage.zip.sha256"
+          $phash = (Get-FileHash "dist\$portable.zip" -Algorithm SHA256).Hash.ToLower()
+          "$phash  $portable.zip" | Out-File -Encoding ascii -NoNewline "dist\$portable.zip.sha256"
           Get-ChildItem dist\
 
       - uses: actions/upload-artifact@v4

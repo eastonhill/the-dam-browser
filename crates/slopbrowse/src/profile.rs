@@ -8,17 +8,57 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Where the profile lives: `SLOP_PROFILE` if set, else the platform's
-/// per-user data directory. None when neither can be found.
-pub fn directory() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("SLOP_PROFILE") {
+/// Marker file next to the `slopbrowse` executable that activates portable mode.
+pub const PORTABLE_MARKER: &str = "portable.txt";
+/// Profile subdirectory name used next to the executable in portable mode.
+pub const PORTABLE_PROFILE_DIR: &str = "profile";
+
+/// If `portable.txt` sits as a file next to `exe`, return `<exe_dir>/profile`.
+pub fn portable_dir_for_exe(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.join(PORTABLE_MARKER).is_file() {
+        Some(dir.join(PORTABLE_PROFILE_DIR))
+    } else {
+        None
+    }
+}
+
+fn is_portable_with(env_profile: Option<&std::ffi::OsStr>, exe: Option<&Path>) -> bool {
+    if env_profile.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    exe.and_then(portable_dir_for_exe).is_some()
+}
+
+/// Whether this run is using portable mode (`portable.txt` sits next to the
+/// binary and `SLOP_PROFILE` does not override the profile location).
+pub fn is_portable() -> bool {
+    let env_profile = std::env::var_os("SLOP_PROFILE");
+    let exe = std::env::current_exe().ok();
+    is_portable_with(env_profile.as_deref(), exe.as_deref())
+}
+
+fn directory_with(env_profile: Option<&std::ffi::OsStr>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = env_profile.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = exe.and_then(portable_dir_for_exe) {
+        return Some(dir);
     }
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
         return env("LOCALAPPDATA").map(|d| d.join("SlopBrowse"));
     }
     env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("slopbrowse"))
+}
+
+/// Where the profile lives: `SLOP_PROFILE` if set (and non-empty), else
+/// `<exe_dir>/profile` when `portable.txt` sits next to the binary, else the
+/// platform's per-user data directory. None when none can be found.
+pub fn directory() -> Option<PathBuf> {
+    let env_profile = std::env::var_os("SLOP_PROFILE");
+    let exe = std::env::current_exe().ok();
+    directory_with(env_profile.as_deref(), exe.as_deref())
 }
 
 /// Write `contents` to `path` atomically: a temporary file next to it, then a rename.
@@ -843,5 +883,42 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         assert!(!path.with_extension("tmp").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portable_mode_detects_marker_and_respects_slop_profile_override() {
+        let root = std::env::temp_dir().join(format!("slop-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("slopbrowse");
+
+        // Without portable.txt, portable mode is inactive.
+        assert_eq!(portable_dir_for_exe(&exe), None);
+        assert!(!is_portable_with(None, Some(&exe)));
+        assert_ne!(directory_with(None, Some(&exe)), Some(root.join("profile")));
+
+        // A directory named portable.txt must not trigger portable mode.
+        std::fs::create_dir_all(root.join(PORTABLE_MARKER)).unwrap();
+        assert_eq!(portable_dir_for_exe(&exe), None);
+        assert!(!is_portable_with(None, Some(&exe)));
+        std::fs::remove_dir(root.join(PORTABLE_MARKER)).unwrap();
+
+        // A portable.txt file next to the binary selects <exe_dir>/profile.
+        std::fs::write(root.join(PORTABLE_MARKER), "portable\n").unwrap();
+        assert_eq!(portable_dir_for_exe(&exe), Some(root.join("profile")));
+        assert!(is_portable_with(None, Some(&exe)));
+        assert_eq!(directory_with(None, Some(&exe)), Some(root.join("profile")));
+
+        // Empty SLOP_PROFILE="" falls back to portable mode.
+        let empty = std::ffi::OsStr::new("");
+        assert!(is_portable_with(Some(empty), Some(&exe)));
+        assert_eq!(directory_with(Some(empty), Some(&exe)), Some(root.join("profile")));
+
+        // Explicit SLOP_PROFILE overrides portable mode.
+        let custom = root.join("override-profile");
+        assert!(!is_portable_with(Some(custom.as_os_str()), Some(&exe)));
+        assert_eq!(directory_with(Some(custom.as_os_str()), Some(&exe)), Some(custom));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

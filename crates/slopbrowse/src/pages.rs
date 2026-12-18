@@ -549,13 +549,18 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
     html.push_str("</div><button>Spara inställningar</button></form>");
 
     // 5. Integritet
+    let profile_loc = match profile::directory() {
+        Some(dir) if profile::is_portable() => format!("{} (portabelt läge)", escape(&dir.to_string_lossy())),
+        Some(dir) => escape(&dir.to_string_lossy()),
+        None => "(ingen mapp)".into(),
+    };
     html.push_str(&format!(
         "<h2>Integritet</h2><div class=card><div class=actions>\
          <a href=\"{PASSWORDS}\" style='display:inline-block;padding:8px 14px;border-radius:8px;background:var(--accent-soft);color:var(--accent-text);font-weight:600'>Hantera sparade lösenord</a>\
          <form action=\"{SETTINGS}\"><input type=hidden name=clear value=history><button class=danger>Rensa historiken</button></form>\
          <form action=\"{SETTINGS}\"><input type=hidden name=clear value=cookies><button class=danger>Rensa cookies och cache</button></form>\
          </div><p style='margin-top:10px'>Profilen lagras lokalt i {}.</p></div></div>",
-        escape(&profile::directory().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "(ingen mapp)".into()))
+        profile_loc
     ));
     Page::from_html(Url::parse(SETTINGS).unwrap(), &html)
 }

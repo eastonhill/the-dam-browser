@@ -104,7 +104,15 @@ pub fn init() {
         s.path = Some(path);
         s.written = written;
     }
-    log("browser", &format!("---- start: {} (pid {}) ----", crate::build_info(), std::process::id()));
+    log(
+        "browser",
+        &format!(
+            "---- start: {} (pid {}{}) ----",
+            crate::build_info(),
+            std::process::id(),
+            if crate::profile::is_portable() { ", portable" } else { "" }
+        ),
+    );
 }
 
 /// `slopbrowse.log` → `.1` → `.2` …, the oldest dropped.

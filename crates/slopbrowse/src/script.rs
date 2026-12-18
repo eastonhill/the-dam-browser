@@ -384,6 +384,11 @@ fn bytecode_cache_path(tag: &str) -> Option<std::path::PathBuf> {
     if let Some(dir) = STORAGE_DIR.lock().ok().and_then(|d| d.clone()) {
         return Some(dir.join(file));
     }
+    if crate::profile::is_portable() {
+        if let Some(dir) = crate::profile::directory() {
+            return Some(dir.join(file));
+        }
+    }
     #[cfg(not(test))]
     {
         return Some(std::env::temp_dir().join("slopbrowse-bc-cache").join(file));

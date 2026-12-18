@@ -47,7 +47,11 @@ An open web needs independent browser engines, not just more skins on top of Bli
 
 ## Download & Build from Source
 
-Pre-built binaries for **Linux (x86_64)** and **Windows (x86_64)** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases).
+Pre-built binaries for **Linux (x86_64)** and **Windows (x86_64)** are published under [**Releases**](https://github.com/eastonhill/the-dam-browser/releases) in both standard and **portable** (`-portable`) archives.
+
+### Portable mode
+
+Place a `portable.txt` file next to the `slopbrowse` binary (already included in the `-portable` release archives) to store the entire browser profile (settings, bookmarks, history, cookies, cache, logs) in `./profile/` beside the binary instead of your OS user data folder (`%LOCALAPPDATA%\SlopBrowse` on Windows, `~/.local/share/slopbrowse` on Linux). Setting `SLOP_PROFILE` still overrides both.
 
 ### Build from source
 
