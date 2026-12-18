@@ -6103,6 +6103,20 @@ impl Canvas2D {
                             ),
                             None => (0isize, iw as isize - 1, 0isize, ih as isize - 1),
                         };
+                        let mut x_lut: Vec<usize> = Vec::with_capacity(ix1 - ix0);
+                        let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
+                        for _ in ix0..ix1 {
+                            let sx_i = px.floor() as isize;
+                            let sx_enc = if clamp.is_some() {
+                                sx_i.clamp(nn_x_lo, nn_x_hi) as usize
+                            } else if sx_i >= 0 && sx_i < iw as isize {
+                                sx_i as usize
+                            } else {
+                                usize::MAX
+                            };
+                            x_lut.push(sx_enc);
+                            px += cm[0];
+                        }
                         for y in iy0..iy1 {
                             let py = y as f32 + 0.5;
                             let sy_f = py * cm[3] + cm[5];
@@ -6116,33 +6130,33 @@ impl Canvas2D {
                             };
                             let src_row = &src[sy * stride..(sy + 1) * stride];
                             let dst_row = y * w * 4;
-                            let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
-                            for x in ix0..ix1 {
-                                let sx_i = px.floor() as isize;
-                                let sx_opt = if clamp.is_some() {
-                                    Some(sx_i.clamp(nn_x_lo, nn_x_hi) as usize)
-                                } else if sx_i >= 0 && sx_i < iw as isize {
-                                    Some(sx_i as usize)
-                                } else {
-                                    None
-                                };
-                                if let Some(sx) = sx_opt {
+                            for (dx, &sx) in x_lut.iter().enumerate() {
+                                if sx != usize::MAX {
                                     let sp = &src_row[sx * 4..sx * 4 + 4];
                                     let sa_u8 = sp[3];
                                     if sa_u8 == 255 {
-                                        let di = dst_row + x * 4;
+                                        let di = dst_row + (ix0 + dx) * 4;
                                         rgba[di..di + 4].copy_from_slice(sp);
                                     } else if sa_u8 > 0 {
-                                        let di = dst_row + x * 4;
+                                        let di = dst_row + (ix0 + dx) * 4;
                                         let sa = sa_u8 as f32 / 255.0;
                                         let color = [sp[0] as f32 / 255.0, sp[1] as f32 / 255.0, sp[2] as f32 / 255.0, sa];
                                         source_over_pixel_fast(&mut rgba[di..di + 4], color, [sp[0], sp[1], sp[2]], sa);
                                     }
                                 }
-                                px += cm[0];
                             }
                         }
                     } else if iy1 > iy0 && ix1 > ix0 {
+                        let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(ix1 - ix0);
+                        let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
+                        for _ in ix0..ix1 {
+                            let sx = (px - 0.5).clamp(x_lo, x_hi);
+                            let x0 = sx.floor() as usize;
+                            let x1 = (x0 + 1).min(x_max_idx);
+                            let fx = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
+                            x_lut.push((x0 * 4, x1 * 4, fx));
+                            px += cm[0];
+                        }
                         for y in iy0..iy1 {
                             let py = y as f32 + 0.5;
                             let sy = (py * cm[3] + cm[5] - 0.5).clamp(y_lo, y_hi);
@@ -6153,17 +6167,12 @@ impl Canvas2D {
                             let r0_off = y0 * stride;
                             let r1_off = y1 * stride;
                             let dst_row = y * w * 4;
-                            let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
-                            for x in ix0..ix1 {
-                                let sx = (px - 0.5).clamp(x_lo, x_hi);
-                                let x0 = sx.floor() as usize;
-                                let x1 = (x0 + 1).min(x_max_idx);
-                                let fx = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
+                            for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
                                 let ifx = 256 - fx;
-                                let p00 = r0_off + x0 * 4;
-                                let p10 = r0_off + x1 * 4;
-                                let p01 = r1_off + x0 * 4;
-                                let p11 = r1_off + x1 * 4;
+                                let p00 = r0_off + x0_off;
+                                let p10 = r0_off + x1_off;
+                                let p01 = r1_off + x0_off;
+                                let p11 = r1_off + x1_off;
                                 let w00 = (ifx * ify) >> 8;
                                 let w10 = (fx * ify) >> 8;
                                 let w01 = (ifx * fy) >> 8;
@@ -6172,7 +6181,7 @@ impl Canvas2D {
                                 let a10 = src[p10 + 3] as u32;
                                 let a01 = src[p01 + 3] as u32;
                                 let a11 = src[p11 + 3] as u32;
-                                let di = dst_row + x * 4;
+                                let di = dst_row + (ix0 + dx) * 4;
                                 if (a00 & a10 & a01 & a11) == 255 {
                                     rgba[di] = ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255) as u8;
                                     rgba[di + 1] = ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255) as u8;
@@ -6189,7 +6198,6 @@ impl Canvas2D {
                                         source_over_pixel_fast(&mut rgba[di..di + 4], color, [sr, sg, sb], sa);
                                     }
                                 }
-                                px += cm[0];
                             }
                         }
                     }

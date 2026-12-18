@@ -2278,6 +2278,48 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (ver >= 0) rectHitCache.set(el, info);
       return info;
     }
+    let shapeHitCacheVer = -1;
+    let shapeHitCache = new WeakMap();
+    function getShapeHitInfo(el) {
+      let ver = -1;
+      if (domVersion) {
+        ver = domVersion();
+        if (ver !== shapeHitCacheVer) {
+          shapeHitCacheVer = ver;
+          shapeHitCache = new WeakMap();
+        } else {
+          const hit = shapeHitCache.get(el);
+          if (hit !== undefined) return hit;
+        }
+      }
+      const path = pathOf(el);
+      if (path.empty) {
+        const res = { empty: true };
+        if (ver >= 0) shapeHitCache.set(el, res);
+        return res;
+      }
+      const polys = path.polygons();
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const { pts } of polys) {
+        for (let i = 0; i < pts.length; i++) {
+          const px = pts[i][0], py = pts[i][1];
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+      }
+      const res = {
+        empty: false,
+        path,
+        polys,
+        evenodd: prop(el, 'fill-rule') === 'evenodd',
+        minX, minY, maxX, maxY,
+        strokeReady: false,
+      };
+      if (ver >= 0) shapeHitCache.set(el, res);
+      return res;
+    }
     function pointInFill(el, x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
       if (el.localName === 'circle') {
@@ -2297,12 +2339,13 @@ Object.defineProperty(globalThis, '__svgDomModule', {
         if (r.empty) return false;
         if (!r.rounded) return x >= r.x0 - 1e-6 && x <= r.x1 + 1e-6 && y >= r.y0 - 1e-6 && y <= r.y1 + 1e-6;
       }
-      const path = pathOf(el);
-      if (path.empty) return false;
-      const polys = path.polygons();
+      const sh = getShapeHitInfo(el);
+      if (sh.empty) return false;
+      if (x < sh.minX - 1e-6 || x > sh.maxX + 1e-6 || y < sh.minY - 1e-6 || y > sh.maxY + 1e-6) return false;
+      const polys = sh.polys;
       if (onOutline(polys, x, y)) return true;
       const { wind, crossings } = windingAt(polys, x, y);
-      return prop(el, 'fill-rule') === 'evenodd' ? crossings % 2 === 1 : wind !== 0;
+      return sh.evenodd ? crossings % 2 === 1 : wind !== 0;
     }
     function distToSegment(x, y, a, b) {
       const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
@@ -2397,14 +2440,25 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           return !inInner;
         }
       }
-      const path = pathOf(el);
-      if (path.empty) return false;
-      const nonScaling = prop(el, 'vector-effect') === 'non-scaling-stroke';
-      let testX = x, testY = y, hw;
-      let outlines = strokeOutline(path);
+      const sh = getShapeHitInfo(el);
+      if (sh.empty) return false;
+      if (!sh.strokeReady) {
+        sh.nonScaling = prop(el, 'vector-effect') === 'non-scaling-stroke';
+        sh.hw = strokeWidth(el) / 2;
+        sh.cap = prop(el, 'stroke-linecap') || 'butt';
+        sh.join = prop(el, 'stroke-linejoin') || 'miter';
+        sh.limit = parseFloat(prop(el, 'stroke-miterlimit')) || 4;
+        sh.outlines = strokeOutline(sh.path);
+        sh.total = sh.outlines.reduce((a, o) => a + o.total, 0);
+        sh.dash = dashIntervals(el, sh.total);
+        sh.strokeReady = true;
+      }
+      const nonScaling = sh.nonScaling;
+      let testX = x, testY = y, hw = sh.hw;
+      let outlines = sh.outlines;
+      if (!(hw > 0)) return false;
       if (nonScaling) {
         const m = screenM || ctm(el, true);
-        hw = strokeWidth(el) / 2;
         if (m) {
           testX = m[0] * x + m[2] * y + m[4];
           testY = m[1] * x + m[3] * y + m[5];
@@ -2420,15 +2474,14 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           });
         }
       } else {
-        hw = strokeWidth(el) / 2;
+        const pad = hw * Math.max(1.5, sh.join === 'miter' ? sh.limit : 1.5) + 1e-4;
+        if (x < sh.minX - pad || x > sh.maxX + pad || y < sh.minY - pad || y > sh.maxY + pad) return false;
       }
-      if (!(hw > 0)) return false;
-      const cap = prop(el, 'stroke-linecap') || 'butt';
-      const join = prop(el, 'stroke-linejoin') || 'miter';
-      const limit = parseFloat(prop(el, 'stroke-miterlimit')) || 4;
+      const cap = sh.cap;
+      const join = sh.join;
+      const limit = sh.limit;
       const eps = 1e-6;
-      const total = outlines.reduce((a, o) => a + o.total, 0);
-      const dash = dashIntervals(el, total);
+      const dash = nonScaling ? dashIntervals(el, outlines.reduce((a, o) => a + o.total, 0)) : sh.dash;
       for (const { pts, dist, corner, closed } of outlines) {
         const n = pts.length;
         if (n === 1 || dist[n - 1] === 0) {
