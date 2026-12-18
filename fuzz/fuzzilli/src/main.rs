@@ -90,10 +90,15 @@ const PRELUDE: &str = r#"(function () {
   Math.random = function random() { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
   const D = Date, T = 1700000000000;
   D.now = function now() { return T; };
-  globalThis.Date = new Proxy(D, {
+  const P = new Proxy(D, {
     construct(t, a, n) { return Reflect.construct(t, a.length ? a : [T], n); },
     apply() { return new D(T).toString(); },
   });
+  globalThis.Date = P;
+  D.prototype.constructor = P;
+  if (typeof console === 'object' && console) {
+    console.time = console.timeLog = console.timeEnd = function () {};
+  }
 })();"#;
 
 /// Fuzzilli names its variables `v0`, `v1`, ...: the ones a program declares
@@ -238,7 +243,8 @@ impl Harness {
         }
         let _ = rt.eval(PRELUDE, "prelude.js");
 
-        self.watchdog.arm(self.run_limit, rt.interrupt_handle());
+        let interrupt = rt.interrupt_handle();
+        self.watchdog.arm(self.run_limit, interrupt.clone());
         let mut threw = false;
         let mut terminated = false;
         match rt.eval(src, "fuzzilli.js") {
@@ -252,8 +258,12 @@ impl Harness {
                 lines.borrow_mut().push(format!("uncaught: {e}"));
             }
         }
+        terminated |= interrupt.load(Ordering::Relaxed);
         if !terminated {
             rt.run_jobs();
+            terminated |= interrupt.load(Ordering::Relaxed);
+        }
+        if !terminated {
             for (_, reason) in rt.take_unhandled_rejections() {
                 // Fuzzilli counts an unhandled rejection as a failed execution, like d8.
                 threw = true;
@@ -275,6 +285,7 @@ impl Harness {
             }
         }
         self.watchdog.disarm();
+        terminated |= interrupt.load(Ordering::Relaxed);
         let stack_overflow = rt.hit_stack_overflow();
         drop(rt);
         let lines = std::mem::take(&mut *lines.borrow_mut());
@@ -399,6 +410,10 @@ fn selftest(h: &mut Harness) -> bool {
         ("fuzzilli('FUZZILLI_PRINT', __slopDiverge())", true),
         // Caught stack overflow: depth differs between interpreter and JIT, must not diverge.
         ("let v6 = 0; function rec() { v6++; try { rec(); } catch (e) {} } rec(); v6", false),
+        // Infinite microtask loop interrupted during run_jobs(): must be treated as terminated.
+        ("let v7 = 0; async function loop() { v7++; await 0; loop(); } loop();", false),
+        // Date.prototype.constructor must not bypass the fixed-clock Date proxy.
+        ("const v8 = new Date(); const v9 = v8.constructor(); v9 === new Date(1700000000000).toString()", false),
     ];
     let mut ok = true;
     for (src, expect) in cases {
