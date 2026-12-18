@@ -5250,7 +5250,7 @@ impl Canvas2D {
                             sx += 1;
                         }
                     }
-                } else if cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false) && *smooth && alpha >= 1.0 {
+                } else if cm[1].abs() < 1e-6 && cm[2].abs() < 1e-6 && *repeat == (false, false) && alpha >= 1.0 {
                     let (iw, ih) = (image.width as usize, image.height as usize);
                     let (x_lo, x_hi, y_lo, y_hi) = match *clamp {
                         Some([lx0, ly0, lx1, ly1]) => (
@@ -5269,7 +5269,56 @@ impl Canvas2D {
                     let iy1 = (cy1.floor() as usize).clamp(iy0, fy1);
                     let src = &image.rgba;
                     let stride = iw * 4;
-                    if iy1 > iy0 && ix1 > ix0 {
+                    if iy1 > iy0 && ix1 > ix0 && !*smooth {
+                        let (nn_x_lo, nn_x_hi, nn_y_lo, nn_y_hi) = match *clamp {
+                            Some([lx0, ly0, lx1, ly1]) => (
+                                lx0.floor().max(0.0) as isize,
+                                ((lx1 - 1e-4).floor() as isize).clamp(0, iw as isize - 1),
+                                ly0.floor().max(0.0) as isize,
+                                ((ly1 - 1e-4).floor() as isize).clamp(0, ih as isize - 1),
+                            ),
+                            None => (0isize, iw as isize - 1, 0isize, ih as isize - 1),
+                        };
+                        for y in iy0..iy1 {
+                            let py = y as f32 + 0.5;
+                            let sy_f = py * cm[3] + cm[5];
+                            let sy_i = sy_f.floor() as isize;
+                            let sy = if clamp.is_some() {
+                                sy_i.clamp(nn_y_lo, nn_y_hi) as usize
+                            } else if sy_i < 0 || sy_i >= ih as isize {
+                                continue;
+                            } else {
+                                sy_i as usize
+                            };
+                            let src_row = &src[sy * stride..(sy + 1) * stride];
+                            let dst_row = y * w * 4;
+                            let mut px = (ix0 as f32 + 0.5) * cm[0] + cm[4];
+                            for x in ix0..ix1 {
+                                let sx_i = px.floor() as isize;
+                                let sx_opt = if clamp.is_some() {
+                                    Some(sx_i.clamp(nn_x_lo, nn_x_hi) as usize)
+                                } else if sx_i >= 0 && sx_i < iw as isize {
+                                    Some(sx_i as usize)
+                                } else {
+                                    None
+                                };
+                                if let Some(sx) = sx_opt {
+                                    let sp = &src_row[sx * 4..sx * 4 + 4];
+                                    let sa_u8 = sp[3];
+                                    if sa_u8 == 255 {
+                                        let di = dst_row + x * 4;
+                                        rgba[di..di + 4].copy_from_slice(sp);
+                                    } else if sa_u8 > 0 {
+                                        let di = dst_row + x * 4;
+                                        let sa = sa_u8 as f32 / 255.0;
+                                        let color = [sp[0] as f32 / 255.0, sp[1] as f32 / 255.0, sp[2] as f32 / 255.0, sa];
+                                        source_over_pixel_fast(&mut rgba[di..di + 4], color, [sp[0], sp[1], sp[2]], sa);
+                                    }
+                                }
+                                px += cm[0];
+                            }
+                        }
+                    } else if iy1 > iy0 && ix1 > ix0 {
                         for y in iy0..iy1 {
                             let py = y as f32 + 0.5;
                             let sy = (py * cm[3] + cm[5] - 0.5).clamp(y_lo, y_hi);
