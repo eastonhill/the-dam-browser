@@ -972,7 +972,7 @@
           s.minimumSignificantDigits === undefined &&
           s.signDisplay === 'auto' &&
           s.trailingZeroDisplay === 'auto' &&
-          (s.style === 'decimal' || (s.style === 'currency' && s.currencyDisplay !== 'name') || s.style === 'percent')
+          (s.style === 'decimal' || (s.style === 'currency' && s.currencyDisplay !== 'name') || s.style === 'percent' || s.style === 'unit')
         ) {
           const splitAffix = parts => {
             let pre = '', suf = '', seenNum = false;
@@ -984,8 +984,31 @@
             }
             return [pre, suf];
           };
-          const [posPre, posSuf] = splitAffix(formatNumberToParts(s, toIntlValue(1)));
-          const [negPre, negSuf] = splitAffix(formatNumberToParts(s, toIntlValue(-1)));
+          const [posPre1, posSuf1] = splitAffix(formatNumberToParts(s, toIntlValue(1)));
+          const [negPre1, negSuf1] = splitAffix(formatNumberToParts(s, toIntlValue(-1)));
+          let posPre = posPre1, posSuf = posSuf1, negPre = negPre1, negSuf = negSuf1;
+          let unitPluralEn = false;
+          let canFast = true;
+          if (s.style === 'unit') {
+            const [posPre2, posSuf2] = splitAffix(formatNumberToParts(s, toIntlValue(2)));
+            const [negPre2, negSuf2] = splitAffix(formatNumberToParts(s, toIntlValue(-2)));
+            const sameAll = posPre1 === posPre2 && posSuf1 === posSuf2 && negPre1 === negPre2 && negSuf1 === negSuf2;
+            const isEn = s.locale === 'en' || s.locale.startsWith('en-');
+            if (sameAll) {
+              // Check if unit table has any non-identical plural forms in non-en locales.
+              const u = s.data.num.units[s.unit];
+              if (!isEn && u) {
+                const tbl = u[s.unitDisplay] || u.short || {};
+                const vals = Object.values(tbl);
+                if (vals.some(v => v !== vals[0])) canFast = false;
+              }
+            } else if (isEn) {
+              unitPluralEn = true;
+              posPre = posPre2; posSuf = posSuf2; negPre = negPre2; negSuf = negSuf2;
+            } else {
+              canFast = false;
+            }
+          }
           const num = s.data.num;
           const g1 = num.g1, g2 = (s.style === 'currency' && s.currencySign === 'accounting' && num.accG2) ? num.accG2 : num.g2;
           const grpMin = !s.useGrouping ? 1e9 : g1 + (s.useGrouping === 'min2' ? 2 : s.useGrouping === 'always' ? 1 : num.minGrp);
@@ -995,7 +1018,7 @@
           const minFrac = s.minimumFractionDigits || 0;
           const maxFrac = s.maximumFractionDigits !== undefined ? s.maximumFractionDigits : 3;
           const pow10 = maxFrac <= 10 ? Math.pow(10, maxFrac) : 0;
-          if (pow10 > 0) {
+          if (canFast && pow10 > 0) {
             fast = (value) => {
               if (typeof value !== 'number' || !Number.isFinite(value)) return formatNumberToString(s, toIntlValue(value));
               const neg = value < 0 || Object.is(value, -0);
@@ -1024,6 +1047,7 @@
                   if (end !== fracStr.length) fracStr = fracStr.slice(0, end);
                 }
               }
+              const isOne = unitPluralEn && intStr === '1' && !fracStr;
               if (intStr.length < minInt) intStr = '0'.repeat(minInt - intStr.length) + intStr;
               if (intStr.length >= grpMin) {
                 let out = intStr.slice(-g1);
@@ -1036,9 +1060,87 @@
                 intStr = out;
               }
               const body = fracStr ? intStr + decSep + fracStr : intStr;
+              if (isOne) return (neg ? negPre1 : posPre1) + body + (neg ? negSuf1 : posSuf1);
               return (neg ? negPre : posPre) + body + (neg ? negSuf : posSuf);
             };
           }
+        } else if (
+          s.notation === 'compact' &&
+          s.style === 'decimal' &&
+          s.numberingSystem === 'latn' &&
+          s.roundingIncrement === 1 &&
+          s.roundingMode === 'halfExpand' &&
+          s.roundingType === 'morePrecision' &&
+          s.minimumFractionDigits === 0 &&
+          s.maximumFractionDigits === 0 &&
+          s.minimumSignificantDigits === 1 &&
+          s.maximumSignificantDigits === 2 &&
+          s.signDisplay === 'auto' &&
+          s.trailingZeroDisplay === 'auto' &&
+          (s.minimumIntegerDigits || 1) === 1 &&
+          (s.locale === 'en' || s.locale.startsWith('en-'))
+        ) {
+          const num = s.data.num;
+          const table = num.compact[s.compactDisplay] || {};
+          const decSep = num.dec;
+          const minusSign = num.minus;
+          // Pre-extract plain prefix/suffix for each magnitude entry.
+          const stripTpl = tpl => {
+            if (!tpl) return null;
+            const i = tpl.indexOf(NUM);
+            if (i < 0) return null;
+            const clean = str => str.replace(/[\uE000-\uE00F]/g, '');
+            return [clean(tpl.slice(0, i)), clean(tpl.slice(i + 1))];
+          };
+          const entries = new Array(16).fill(null);
+          for (let p = 3; p <= 15; p++) {
+            let q = p;
+            while (q >= 3 && !table[q]) q--;
+            const e = q >= 3 ? table[q] : null;
+            if (e) {
+              const t = e[1];
+              const a1 = stripTpl(t['=1'] !== undefined ? t['=1'] : (t.one || t.other));
+              const a2 = stripTpl(t.other || t.one);
+              if (a1 && a2) entries[p] = { exp: e[0], div: Math.pow(10, e[0]), a1, a2, next: !!table[p + 1] };
+            }
+          }
+          fast = (value) => {
+            if (typeof value !== 'number' || !Number.isFinite(value)) return formatNumberToString(s, toIntlValue(value));
+            const neg = value < 0 || Object.is(value, -0);
+            const abs = neg ? -value : value;
+            if (abs < 1000) {
+              if (abs >= 999.5) return formatNumberToString(s, toIntlValue(value));
+              if (abs >= 9.95 || abs === 0) {
+                const fp = abs - Math.floor(abs);
+                if (Math.abs(fp - 0.5) < 1e-7) return formatNumberToString(s, toIntlValue(value));
+                return (neg ? minusSign : '') + String(Math.floor(abs + 0.5));
+              }
+              return formatNumberToString(s, toIntlValue(value));
+            }
+            if (abs >= 1e15) return formatNumberToString(s, toIntlValue(value));
+            const mag = Math.floor(Math.log10(abs) + 1e-12);
+            const ent = entries[mag];
+            if (!ent) return formatNumberToString(s, toIntlValue(value));
+            const scaled = abs / ent.div;
+            let body, isOne = false;
+            if (scaled >= 9.95) {
+              const fp = scaled - Math.floor(scaled);
+              if (Math.abs(fp - 0.5) < 1e-7) return formatNumberToString(s, toIntlValue(value));
+              const r = Math.floor(scaled + 0.5);
+              if (String(r).length > mag - ent.exp + 1 && ent.next) return formatNumberToString(s, toIntlValue(value));
+              body = String(r);
+            } else {
+              const sp = scaled * 10;
+              const fp = sp - Math.floor(sp);
+              if (Math.abs(fp - 0.5) < 1e-7) return formatNumberToString(s, toIntlValue(value));
+              const r = Math.floor(sp + 0.5);
+              const q = Math.floor(r / 10), rem = r % 10;
+              if (rem === 0) { body = String(q); isOne = q === 1; }
+              else body = q + decSep + rem;
+            }
+            const aff = isOne ? ent.a1 : ent.a2;
+            return (neg ? minusSign : '') + aff[0] + body + aff[1];
+          };
         }
         const fn = fast
           ? { [''](value) { return fast(value); } }['']

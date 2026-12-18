@@ -21636,8 +21636,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
   }
   class CanvasPattern {
-    constructor(source, repeat, clean) { this._kind = 'pattern'; this._source = source; this._repeat = repeat; this._clean = clean !== false; }
-    setTransform() {}
+    constructor(source, repeat, clean) { this._kind = 'pattern'; this._source = source; this._repeat = repeat; this._clean = clean !== false; this._transform = null; }
+    setTransform(matrix) {
+      if (matrix === undefined) { this._transform = null; return; }
+      const m = DOMMatrixReadOnly.fromMatrix(matrix);
+      this._transform = [m.a, m.b, m.c, m.d, m.e, m.f];
+    }
   }
   const CTX2D_TOKEN = Symbol('ctx2d');
   class ImageData {

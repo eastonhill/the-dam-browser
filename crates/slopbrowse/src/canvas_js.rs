@@ -788,7 +788,32 @@ impl State {
                 "no-repeat" => (false, false),
                 _ => (true, true),
             };
-            return Some(Paint::Image { image, to_image: Transform::IDENTITY, repeat, smooth: false, clamp: None });
+            let to_image = match rt.get(v, "_transform") {
+                Ok(t) if !t.is_nullish() => {
+                    let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    let mut ok = true;
+                    for (i, slot) in m.iter_mut().enumerate() {
+                        match rt.get(&t, &i.to_string()).ok().and_then(|x| x.as_number()) {
+                            Some(n) if n.is_finite() => *slot = n as f32,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let Some(inv) = Transform(m).invert() else {
+                            // Non-invertible pattern transform paints nothing (HTML Canvas 2D).
+                            return Some(Paint::Color([0.0, 0.0, 0.0, 0.0]));
+                        };
+                        inv
+                    } else {
+                        Transform::IDENTITY
+                    }
+                }
+                _ => Transform::IDENTITY,
+            };
+            return Some(Paint::Image { image, to_image, repeat, smooth: false, clamp: None });
         }
         let args = rt.get(v, "_args").ok()?;
         let args: Vec<f32> = rt.array_to_vec(&args).ok()?.iter().map(|a| rt.to_number(a) as f32).collect();
