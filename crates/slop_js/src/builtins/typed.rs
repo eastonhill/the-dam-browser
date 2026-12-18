@@ -473,6 +473,47 @@ impl Runtime {
             }
         }
     }
+    pub(crate) fn typed_fill_range(&mut self, o: ObjId, from: usize, to: usize, v: &Value) {
+        let Some((kind, buf, off, len)) = self.typed_info(o) else { return };
+        let end = to.min(len);
+        if from >= end {
+            return;
+        }
+        let sz = elem_size(kind);
+        let mut tmp = [0u8; 8];
+        write(&mut tmp[..sz], kind, v, true);
+        let start_b = off + from * sz;
+        let end_b = off + end * sz;
+        if let Kind::ArrayBuffer(b) = &mut self.heap.get_mut(buf).kind {
+            if b.shared.is_none() && end_b <= b.bytes.len() {
+                if sz == 1 {
+                    b.bytes[start_b..end_b].fill(tmp[0]);
+                } else {
+                    for chunk in b.bytes[start_b..end_b].chunks_exact_mut(sz) {
+                        chunk.copy_from_slice(&tmp[..sz]);
+                    }
+                }
+            } else {
+                for i in from..end {
+                    b.write(off + i * sz, &tmp[..sz]);
+                }
+            }
+        }
+    }
+    pub(crate) fn typed_set_convert(&mut self, dst: ObjId, t0: usize, src: ObjId, slen: usize) {
+        let Some((dkind, _, _, _)) = self.typed_info(dst) else { return };
+        let Some((skind, _, _, _)) = self.typed_info(src) else { return };
+        let Some(src_bytes) = self.typed_read_bytes(src) else { return };
+        let ssz = elem_size(skind);
+        let dsz = elem_size(dkind);
+        let count = slen.min(src_bytes.len() / ssz);
+        let mut out = vec![0u8; count * dsz];
+        for i in 0..count {
+            let v = read(&src_bytes[i * ssz..(i + 1) * ssz], skind, true);
+            write(&mut out[i * dsz..(i + 1) * dsz], dkind, &v, true);
+        }
+        self.typed_write_bytes(dst, t0 * dsz, &out);
+    }
     /// Checks and charges an allocation of `len` bytes.
     fn charge_buffer(&mut self, len: usize) -> Result<(), Value> {
         if len > MAX_BUFFER || self.memory_limit.map(|l| len > l).unwrap_or(false) {

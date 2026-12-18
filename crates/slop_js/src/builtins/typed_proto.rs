@@ -271,9 +271,7 @@ fn ta_fill(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
     let from = rt.rel_index(&arg(args, 1), len as f64, 0.0)? as usize;
     let to = rt.rel_index(&arg(args, 2), len as f64, len as f64)? as usize;
     let len = rt.typed_validate(o)?;
-    for i in from..to.min(len) {
-        rt.typed_set(o, i, &v);
-    }
+    rt.typed_fill_range(o, from, to.min(len), &v);
     Ok(this.clone())
 }
 
@@ -474,11 +472,7 @@ fn ta_set(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
                 let bytes = rt.typed_read_bytes(s).unwrap_or_default();
                 rt.typed_write_bytes(o, t0 * elem_size(kind), &bytes);
             } else {
-                // Read everything first: source and target may share a buffer.
-                let vals: Vec<Value> = (0..slen).map(|i| elem(rt, s, i)).collect();
-                for (i, v) in vals.iter().enumerate() {
-                    set_elem(rt, o, t0 + i, v)?;
-                }
+                rt.typed_set_convert(o, t0, s, slen);
             }
             return Ok(Value::Undefined);
         }

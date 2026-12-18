@@ -9267,6 +9267,245 @@ impl Canvas2D {
                     self.mark_dirty();
                     return;
                 }
+                Paint::Radial { c0, r0, c1, r1, stops } if !stops.is_empty() => {
+                    if *c0 != *c1 || *r0 != *r1 {
+                        let dc = *c1 - *c0;
+                        let dr = *r1 - *r0;
+                        let a_q = dc.dot(dc) - dr * dr;
+                        let [ta, tb, tc, td, te, tf] = inverse.0;
+                        let alpha = brush.alpha;
+                        let mut lut = [[0u8; 4]; 256];
+                        for (i, slot) in lut.iter_mut().enumerate() {
+                            let col = stop_color(stops, i as f32 / 255.0);
+                            *slot = [
+                                (col[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (col[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (col[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                ((col[3] * alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            ];
+                        }
+                        let concentric = dc.x == 0.0 && dc.y == 0.0;
+                        let inv_dr = if concentric && dr != 0.0 { 1.0 / dr } else { 0.0 };
+                        for my in 0..mh {
+                            let Some((sx0, sx1)) = self.scratch_mask.row_span(my) else { continue };
+                            let y = by0 + my;
+                            let acc_row = &self.scratch_mask.row_acc(my)[sx0..sx1];
+                            let dst_row = &mut rgba[(y * w + bx0 + sx0) * 4..(y * w + bx0 + sx1) * 4];
+                            let py_f = y as f32 + 0.5;
+                            let mut ux = ta * ((bx0 + sx0) as f32 + 0.5) + tc * py_f + te - c0.x;
+                            let mut uy = tb * ((bx0 + sx0) as f32 + 0.5) + td * py_f + tf - c0.y;
+                            let mut sum = 0.0f32;
+                            for (i, &da) in acc_row.iter().enumerate() {
+                                sum += da;
+                                if sum != 0.0 {
+                                    let cov = cov_of(sum);
+                                    if cov > 0.0 {
+                                        let clip_cov = if no_clip {
+                                            1.0
+                                        } else if let Some(ref cm) = mask_clip {
+                                            cm[y * w + bx0 + sx0 + i]
+                                        } else if let Some((crect, cradii)) = rect_clip {
+                                            Self::gpu_clip_cov_at(crect, cradii, bx0 + sx0 + i, y)
+                                        } else {
+                                            1.0
+                                        };
+                                        if clip_cov > 0.0 {
+                                            let t_opt = if concentric {
+                                                let dist = (ux * ux + uy * uy).sqrt();
+                                                Some((dist - *r0) * inv_dr)
+                                            } else {
+                                                let b_q = ux * dc.x + uy * dc.y + *r0 * dr;
+                                                let c_q = ux * ux + uy * uy - *r0 * *r0;
+                                                if a_q.abs() < 1e-6 {
+                                                    if b_q.abs() < 1e-6 {
+                                                        None
+                                                    } else {
+                                                        let t = c_q / (2.0 * b_q);
+                                                        if *r0 + t * dr >= 0.0 { Some(t) } else { None }
+                                                    }
+                                                } else {
+                                                    let disc = b_q * b_q - a_q * c_q;
+                                                    if disc < 0.0 {
+                                                        None
+                                                    } else {
+                                                        let sd = disc.sqrt();
+                                                        let t1 = (b_q + sd) / a_q;
+                                                        let t2 = (b_q - sd) / a_q;
+                                                        let (hi, lo) = if t1 >= t2 { (t1, t2) } else { (t2, t1) };
+                                                        if *r0 + hi * dr >= 0.0 {
+                                                            Some(hi)
+                                                        } else if *r0 + lo * dr >= 0.0 {
+                                                            Some(lo)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            if let Some(t) = t_opt {
+                                                let s = lut[(t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize];
+                                                let eff_cov = cov * clip_cov;
+                                                let sa = if eff_cov >= 1.0 - 1e-6 {
+                                                    s[3] as u32
+                                                } else {
+                                                    (s[3] as f32 * eff_cov + 0.5) as u32
+                                                };
+                                                if sa > 0 {
+                                                    let di = i * 4;
+                                                    if sa >= 255 {
+                                                        dst_row[di] = s[0];
+                                                        dst_row[di + 1] = s[1];
+                                                        dst_row[di + 2] = s[2];
+                                                        dst_row[di + 3] = 255;
+                                                    } else {
+                                                        let da8 = dst_row[di + 3] as u32;
+                                                        if da8 == 0 {
+                                                            dst_row[di] = s[0];
+                                                            dst_row[di + 1] = s[1];
+                                                            dst_row[di + 2] = s[2];
+                                                            dst_row[di + 3] = sa as u8;
+                                                        } else if da8 == 255 {
+                                                            let inv = 255 - sa;
+                                                            dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * inv + 127) / 255) as u8;
+                                                            dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * inv + 127) / 255) as u8;
+                                                            dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * inv + 127) / 255) as u8;
+                                                        } else {
+                                                            let inv = 255 - sa;
+                                                            let da_inv = (da8 * inv + 127) / 255;
+                                                            let out_a = sa + da_inv;
+                                                            let half = out_a >> 1;
+                                                            dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * da_inv + half) / out_a) as u8;
+                                                            dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * da_inv + half) / out_a) as u8;
+                                                            dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * da_inv + half) / out_a) as u8;
+                                                            dst_row[di + 3] = out_a.min(255) as u8;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ux += ta;
+                                uy += tb;
+                            }
+                            self.scratch_mask.clear_row(my);
+                        }
+                    }
+                    self.mark_dirty();
+                    return;
+                }
+                Paint::Conic { center, angle, stops } if !stops.is_empty() => {
+                    let [ta, tb, tc, td, te, tf] = inverse.0;
+                    let alpha = brush.alpha;
+                    let mut lut = [[0u8; 4]; 256];
+                    for (i, slot) in lut.iter_mut().enumerate() {
+                        let col = stop_color(stops, i as f32 / 255.0);
+                        *slot = [
+                            (col[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (col[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (col[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            ((col[3] * alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ];
+                    }
+                    let inv_tau = 1.0 / std::f32::consts::TAU;
+                    let start_norm = angle.rem_euclid(std::f32::consts::TAU);
+                    #[inline(always)]
+                    fn fast_conic_t(uy: f32, ux: f32, start_norm: f32, inv_tau: f32) -> f32 {
+                        let ax = ux.abs();
+                        let ay = uy.abs();
+                        let mx = ax.max(ay);
+                        let mut r = if mx == 0.0 {
+                            0.0
+                        } else {
+                            let a = ax.min(ay) / mx;
+                            let s = a * a;
+                            let mut p = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a;
+                            if ay > ax { p = std::f32::consts::FRAC_PI_2 - p; }
+                            if ux < 0.0 { p = PI - p; }
+                            if uy < 0.0 { p = -p; }
+                            p
+                        };
+                        r -= start_norm;
+                        let mut t = r * inv_tau;
+                        if t < 0.0 { t += 1.0; }
+                        if t < 0.0 { t += 1.0; }
+                        if t >= 1.0 { t -= 1.0; }
+                        t.clamp(0.0, 1.0)
+                    }
+                    for my in 0..mh {
+                        let Some((sx0, sx1)) = self.scratch_mask.row_span(my) else { continue };
+                        let y = by0 + my;
+                        let acc_row = &self.scratch_mask.row_acc(my)[sx0..sx1];
+                        let dst_row = &mut rgba[(y * w + bx0 + sx0) * 4..(y * w + bx0 + sx1) * 4];
+                        let py_f = y as f32 + 0.5;
+                        let mut ux = ta * ((bx0 + sx0) as f32 + 0.5) + tc * py_f + te - center.x;
+                        let mut uy = tb * ((bx0 + sx0) as f32 + 0.5) + td * py_f + tf - center.y;
+                        let mut sum = 0.0f32;
+                        for (i, &da) in acc_row.iter().enumerate() {
+                            sum += da;
+                            if sum != 0.0 {
+                                let cov = cov_of(sum);
+                                if cov > 0.0 {
+                                    let clip_cov = if no_clip {
+                                        1.0
+                                    } else if let Some(ref cm) = mask_clip {
+                                        cm[y * w + bx0 + sx0 + i]
+                                    } else if let Some((crect, cradii)) = rect_clip {
+                                        Self::gpu_clip_cov_at(crect, cradii, bx0 + sx0 + i, y)
+                                    } else {
+                                        1.0
+                                    };
+                                    if clip_cov > 0.0 {
+                                        let t = fast_conic_t(uy, ux, start_norm, inv_tau);
+                                        let s = lut[(t * 255.0 + 0.5) as usize];
+                                        let eff_cov = cov * clip_cov;
+                                        let sa = if eff_cov >= 1.0 - 1e-6 {
+                                            s[3] as u32
+                                        } else {
+                                            (s[3] as f32 * eff_cov + 0.5) as u32
+                                        };
+                                        if sa > 0 {
+                                            let di = i * 4;
+                                            if sa >= 255 {
+                                                dst_row[di] = s[0];
+                                                dst_row[di + 1] = s[1];
+                                                dst_row[di + 2] = s[2];
+                                                dst_row[di + 3] = 255;
+                                            } else {
+                                                let da8 = dst_row[di + 3] as u32;
+                                                if da8 == 0 {
+                                                    dst_row[di] = s[0];
+                                                    dst_row[di + 1] = s[1];
+                                                    dst_row[di + 2] = s[2];
+                                                    dst_row[di + 3] = sa as u8;
+                                                } else if da8 == 255 {
+                                                    let inv = 255 - sa;
+                                                    dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * inv + 127) / 255) as u8;
+                                                    dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * inv + 127) / 255) as u8;
+                                                    dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * inv + 127) / 255) as u8;
+                                                } else {
+                                                    let inv = 255 - sa;
+                                                    let da_inv = (da8 * inv + 127) / 255;
+                                                    let out_a = sa + da_inv;
+                                                    let half = out_a >> 1;
+                                                    dst_row[di] = ((s[0] as u32 * sa + dst_row[di] as u32 * da_inv + half) / out_a) as u8;
+                                                    dst_row[di + 1] = ((s[1] as u32 * sa + dst_row[di + 1] as u32 * da_inv + half) / out_a) as u8;
+                                                    dst_row[di + 2] = ((s[2] as u32 * sa + dst_row[di + 2] as u32 * da_inv + half) / out_a) as u8;
+                                                    dst_row[di + 3] = out_a.min(255) as u8;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ux += ta;
+                            uy += tb;
+                        }
+                        self.scratch_mask.clear_row(my);
+                    }
+                    self.mark_dirty();
+                    return;
+                }
                 _ => {}
             }
         }
