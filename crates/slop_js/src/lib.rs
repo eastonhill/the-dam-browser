@@ -139,4 +139,14 @@ pub fn jit_bail_report() -> String {
         String::new()
     }
 }
+/// Overrides `SLOP_NO_JIT` / `SLOP_JIT_THRESHOLD` in this process:
+/// `Some((enabled, threshold))`, or `None` for the environment's settings.
+/// For testing (the differential fuzzer); takes effect for code compiled
+/// afterwards, so switch between runtimes. No effect without a JIT.
+pub fn set_jit_config_override(c: Option<(bool, u32)>) {
+    #[cfg(target_arch = "x86_64")]
+    jit::set_config_override(c);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = c;
+}
 pub use value::{JsStr, ObjId, PropertyKey, Symbol, Value};

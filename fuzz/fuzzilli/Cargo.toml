@@ -1,0 +1,20 @@
+[package]
+name = "slop_fuzzilli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fuzzilli REPRL target for slop_js, with differential interpreter-vs-JIT checking"
+
+# Standalone: built with its own RUSTFLAGS (sancov), never part of the main workspace.
+[workspace]
+
+[dependencies]
+slop_js = { path = "../../crates/slop_js" }
+
+[profile.release]
+debug = "line-tables-only"
+panic = "abort"
+# Debug assertions catch engine invariants that a release build would let slide.
+debug-assertions = true
+# Off: much engine code wraps on purpose without wrapping_*; a panic there is noise.
+overflow-checks = false

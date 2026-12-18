@@ -147,8 +147,33 @@ pub struct JitConfig {
 
 static CONFIG: OnceLock<JitConfig> = OnceLock::new();
 
+/// An in-process override of the environment's JIT settings: 0 = none, else
+/// bit 63 set, bit 0 = enabled, bits 1..33 = threshold. The differential
+/// fuzzer (`fuzz/fuzzilli`) runs every program once with the JIT off and once
+/// with it compiling everything, in the same process.
+static OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Overrides `SLOP_NO_JIT` / `SLOP_JIT_THRESHOLD` for code compiled from now
+/// on (`None` returns to the environment's settings). Meant for testing:
+/// functions already compiled keep their machine code, so switch between
+/// runtimes, not in the middle of one.
+pub fn set_config_override(c: Option<(bool, u32)>) {
+    let v = c.map_or(0, |(enabled, threshold)| 1 << 63 | u64::from(threshold.max(1)) << 1 | u64::from(enabled));
+    OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline(always)]
 pub fn config() -> JitConfig {
+    let o = OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if o != 0 {
+        let base = env_config();
+        return JitConfig { enabled: o & 1 != 0, threshold: (o >> 1) as u32, debug: base.debug };
+    }
+    env_config()
+}
+
+#[inline(always)]
+fn env_config() -> JitConfig {
     *CONFIG.get_or_init(|| {
         let disabled = std::env::var_os("SLOP_NO_JIT").is_some_and(|v| !v.is_empty() && v != "0");
         let threshold = std::env::var("SLOP_JIT_THRESHOLD")
