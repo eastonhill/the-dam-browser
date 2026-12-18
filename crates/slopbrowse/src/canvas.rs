@@ -5593,6 +5593,63 @@ impl Canvas2D {
                             x += 1;
                         }
                     }
+                } else if !concentric && iy1 > iy0 && ix1 > ix0 {
+                    let mut lut = [[0u8; 4]; 256];
+                    for (k, entry) in lut.iter_mut().enumerate() {
+                        let c = stop_color(stops, k as f32 / 255.0);
+                        let sa = (c[3].clamp(0.0, 1.0) * alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        *entry = [
+                            (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            sa,
+                        ];
+                    }
+                    #[inline(always)]
+                    fn blend_u8_over(dst: &mut [u8], s: [u8; 4]) {
+                        let sa = s[3] as u32;
+                        if sa == 0 {
+                            return;
+                        }
+                        if sa == 255 {
+                            dst.copy_from_slice(&s);
+                            return;
+                        }
+                        let da = dst[3] as u32;
+                        if da == 0 {
+                            dst.copy_from_slice(&s);
+                            return;
+                        }
+                        let inv_sa = 255 - sa;
+                        let out_a = sa * 255 + da * inv_sa;
+                        let out_a_u8 = ((out_a + 127) / 255) as u8;
+                        if out_a_u8 == 0 {
+                            dst.fill(0);
+                            return;
+                        }
+                        let half = out_a / 2;
+                        dst[0] = ((s[0] as u32 * sa * 255 + dst[0] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[1] = ((s[1] as u32 * sa * 255 + dst[1] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[2] = ((s[2] as u32 * sa * 255 + dst[2] as u32 * da * inv_sa + half) / out_a) as u8;
+                        dst[3] = out_a_u8;
+                    }
+                    let step_x = inv_m[0];
+                    let step_y = inv_m[1];
+                    for y in iy0..iy1 {
+                        let py = y as f32 + 0.5;
+                        let row = y * w * 4;
+                        let mut ux = (ix0 as f32 + 0.5) * inv_m[0] + py * inv_m[2] + inv_m[4];
+                        let mut uy = (ix0 as f32 + 0.5) * inv_m[1] + py * inv_m[3] + inv_m[5];
+                        for x in ix0..ix1 {
+                            if let Some(t) = radial_t(*c0, *r0, *c1, *r1, Point { x: ux, y: uy }) {
+                                let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                let p = row + x * 4;
+                                blend_u8_over(&mut rgba[p..p + 4], lut[idx]);
+                            }
+                            ux += step_x;
+                            uy += step_y;
+                        }
+                    }
                 }
                 let mut blend_radial_row = |y: usize, x_start: usize, x_end: usize| {
                     let yf = y as f32;
@@ -5639,7 +5696,7 @@ impl Canvas2D {
                         uy += inv_m[1];
                     }
                 };
-                if concentric && iy1 > iy0 && ix1 > ix0 {
+                if iy1 > iy0 && ix1 > ix0 {
                     if fy0 < iy0 {
                         blend_radial_row(fy0, fx0, fx1);
                     }

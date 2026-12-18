@@ -14017,7 +14017,7 @@ fn restyle_subtrees_prepared(
                 if let Some(&h) = local_hidden.get(&p) {
                     h
                 } else {
-                    map.nodes[p].as_ref().is_none_or(|s| s.display == Display::None)
+                    map.nodes[p].as_ref().is_none_or(|s| s.display == Display::None && s.table_column == 0)
                 }
             }) {
                 local_hidden.insert(el, true);
