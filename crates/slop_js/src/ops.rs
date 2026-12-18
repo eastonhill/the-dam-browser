@@ -1832,6 +1832,9 @@ impl Runtime {
         self.make_error(ErrKind::Type, msg)
     }
     pub fn range_error(&mut self, msg: &str) -> Value {
+        if msg == "Maximum call stack size exceeded" {
+            self.hit_stack_overflow = true;
+        }
         self.make_error(ErrKind::Range, msg)
     }
     pub fn reference_error(&mut self, msg: &str) -> Value {

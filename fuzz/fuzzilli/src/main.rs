@@ -49,6 +49,9 @@ struct Outcome {
     threw: bool,
     /// Stopped by the time limit: not comparable.
     terminated: bool,
+    /// Hit a JS stack overflow (even if caught): interpreter and JIT overflow
+    /// at different recursion depths, so outcomes are not comparable.
+    stack_overflow: bool,
 }
 
 /// Kills runs that take too long, through the runtime's interrupt flag
@@ -272,9 +275,10 @@ impl Harness {
             }
         }
         self.watchdog.disarm();
+        let stack_overflow = rt.hit_stack_overflow();
         drop(rt);
         let lines = std::mem::take(&mut *lines.borrow_mut());
-        Outcome { lines, threw, terminated }
+        Outcome { lines, threw, terminated, stack_overflow }
     }
 
     /// Runs `src` with and without the JIT. Returns the JIT run's outcome and,
@@ -285,7 +289,13 @@ impl Harness {
         }
         let interp = self.run(src, false, selftest);
         let jit = self.run(src, true, selftest);
-        if interp.terminated || jit.terminated || observes_gc(src) || interp.lines == jit.lines {
+        if interp.terminated
+            || jit.terminated
+            || interp.stack_overflow
+            || jit.stack_overflow
+            || observes_gc(src)
+            || interp.lines == jit.lines
+        {
             return (jit, None);
         }
         let mut report = String::from("=== slop_fuzzilli: interpreter and JIT disagree ===\n");
@@ -387,6 +397,8 @@ fn selftest(h: &mut Harness) -> bool {
         ("const v3 = { a: 1, b: 'x' }; const v4 = new Float64Array([1, -0, NaN]); [v3, v4]", false),
         ("const v5 = __slopDiverge();", true),
         ("fuzzilli('FUZZILLI_PRINT', __slopDiverge())", true),
+        // Caught stack overflow: depth differs between interpreter and JIT, must not diverge.
+        ("let v6 = 0; function rec() { v6++; try { rec(); } catch (e) {} } rec(); v6", false),
     ];
     let mut ok = true;
     for (src, expect) in cases {

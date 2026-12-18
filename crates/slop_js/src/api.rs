@@ -129,6 +129,7 @@ impl Runtime {
             deadline: None,
             tick: 0,
             terminated: false,
+            hit_stack_overflow: false,
             terminated_at: String::new(),
             terminated_reason: "budget exceeded or interrupted",
             profile: None,
@@ -209,6 +210,7 @@ impl Runtime {
             deadline: None,
             tick: 0,
             terminated: false,
+            hit_stack_overflow: false,
             terminated_at: String::new(),
             terminated_reason: "budget exceeded or interrupted",
             profile: None,
@@ -696,6 +698,11 @@ impl Runtime {
     /// Convenience for `interrupt_handle().store(false)`.
     pub fn clear_interrupt(&self) {
         self.interrupt.store(false, Ordering::Relaxed);
+    }
+    /// True if this runtime ever threw a stack-overflow `RangeError`
+    /// (`Maximum call stack size exceeded`), even if caught by user code.
+    pub fn hit_stack_overflow(&self) -> bool {
+        self.hit_stack_overflow
     }
 
     /// Receives `console.log/info/warn/error/debug` output, already formatted.

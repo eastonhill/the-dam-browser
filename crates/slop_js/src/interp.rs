@@ -260,6 +260,7 @@ pub struct Runtime {
     pub(crate) deadline: Option<std::time::Instant>,
     pub(crate) tick: u32,
     pub(crate) terminated: bool,
+    pub(crate) hit_stack_overflow: bool,
     /// The stack where script was terminated, for the error that reports it.
     pub(crate) terminated_at: String,
     pub(crate) terminated_reason: &'static str,
