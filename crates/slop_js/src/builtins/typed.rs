@@ -514,6 +514,143 @@ impl Runtime {
         }
         self.typed_write_bytes(dst, t0 * dsz, &out);
     }
+    pub(crate) fn typed_reverse_in_place(&mut self, o: ObjId) {
+        let Some((kind, buf, off, len)) = self.typed_info(o) else { return };
+        if len <= 1 {
+            return;
+        }
+        let sz = elem_size(kind);
+        let end_b = off + len * sz;
+        if let Kind::ArrayBuffer(b) = &mut self.heap.get_mut(buf).kind {
+            if b.shared.is_none() && end_b <= b.bytes.len() {
+                let slice = &mut b.bytes[off..end_b];
+                match sz {
+                    1 => slice.reverse(),
+                    2 => {
+                        let (mut lo, mut hi) = (0, len - 1);
+                        while lo < hi {
+                            let a = lo * 2;
+                            let c = hi * 2;
+                            slice.swap(a, c);
+                            slice.swap(a + 1, c + 1);
+                            lo += 1;
+                            hi -= 1;
+                        }
+                    }
+                    4 => {
+                        let (mut lo, mut hi) = (0, len - 1);
+                        while lo < hi {
+                            let a = lo * 4;
+                            let c = hi * 4;
+                            let tmp = [slice[a], slice[a + 1], slice[a + 2], slice[a + 3]];
+                            slice.copy_within(c..c + 4, a);
+                            slice[c..c + 4].copy_from_slice(&tmp);
+                            lo += 1;
+                            hi -= 1;
+                        }
+                    }
+                    _ => {
+                        let (mut lo, mut hi) = (0, len - 1);
+                        let mut tmp = [0u8; 8];
+                        while lo < hi {
+                            let a = lo * sz;
+                            let c = hi * sz;
+                            tmp[..sz].copy_from_slice(&slice[a..a + sz]);
+                            slice.copy_within(c..c + sz, a);
+                            slice[c..c + sz].copy_from_slice(&tmp[..sz]);
+                            lo += 1;
+                            hi -= 1;
+                        }
+                    }
+                }
+            } else {
+                let (mut lo, mut hi) = (0, len - 1);
+                let mut a_buf = [0u8; 8];
+                let mut c_buf = [0u8; 8];
+                while lo < hi {
+                    let a = off + lo * sz;
+                    let c = off + hi * sz;
+                    if b.read(a, &mut a_buf[..sz]) && b.read(c, &mut c_buf[..sz]) {
+                        b.write(a, &c_buf[..sz]);
+                        b.write(c, &a_buf[..sz]);
+                    }
+                    lo += 1;
+                    hi -= 1;
+                }
+            }
+        }
+    }
+    pub(crate) fn typed_index_of_fast(&self, o: ObjId, start: usize, target: &Value) -> Option<i64> {
+        let (kind, buf, off, len) = self.typed_info(o)?;
+        if start >= len {
+            return Some(-1);
+        }
+        if is_big(kind) {
+            if !matches!(target, Value::BigInt(_)) {
+                return Some(-1);
+            }
+            return None;
+        }
+        let Value::Number(t) = *target else { return Some(-1) };
+        if t.is_nan() {
+            return Some(-1);
+        }
+        let Kind::ArrayBuffer(b) = &self.heap.get(buf).kind else { return Some(-1) };
+        if b.shared.is_some() {
+            return None;
+        }
+        let sz = elem_size(kind);
+        let end_b = off + len * sz;
+        if end_b > b.bytes.len() {
+            return None;
+        }
+        let slice = &b.bytes[off + start * sz..end_b];
+        match kind {
+            TaKind::U8 | TaKind::U8C => {
+                if t.fract() != 0.0 || t < 0.0 || t > 255.0 {
+                    return Some(-1);
+                }
+                let needle = t as u8;
+                return Some(slice.iter().position(|&x| x == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            TaKind::I8 => {
+                if t.fract() != 0.0 || t < -128.0 || t > 127.0 {
+                    return Some(-1);
+                }
+                let needle = (t as i8) as u8;
+                return Some(slice.iter().position(|&x| x == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            TaKind::U16 => {
+                if t.fract() != 0.0 || t < 0.0 || t > 65535.0 {
+                    return Some(-1);
+                }
+                let needle = (t as u16).to_le_bytes();
+                return Some(slice.chunks_exact(2).position(|c| c == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            TaKind::I16 => {
+                if t.fract() != 0.0 || t < -32768.0 || t > 32767.0 {
+                    return Some(-1);
+                }
+                let needle = (t as i16).to_le_bytes();
+                return Some(slice.chunks_exact(2).position(|c| c == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            TaKind::U32 => {
+                if t.fract() != 0.0 || t < 0.0 || t > u32::MAX as f64 {
+                    return Some(-1);
+                }
+                let needle = (t as u32).to_le_bytes();
+                return Some(slice.chunks_exact(4).position(|c| c == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            TaKind::I32 => {
+                if t.fract() != 0.0 || t < i32::MIN as f64 || t > i32::MAX as f64 {
+                    return Some(-1);
+                }
+                let needle = (t as i32).to_le_bytes();
+                return Some(slice.chunks_exact(4).position(|c| c == needle).map_or(-1, |i| (start + i) as i64));
+            }
+            _ => None,
+        }
+    }
     /// Checks and charges an allocation of `len` bytes.
     fn charge_buffer(&mut self, len: usize) -> Result<(), Value> {
         if len > MAX_BUFFER || self.memory_limit.map(|l| len > l).unwrap_or(false) {

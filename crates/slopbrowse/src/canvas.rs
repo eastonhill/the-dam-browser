@@ -9506,6 +9506,169 @@ impl Canvas2D {
                     self.mark_dirty();
                     return;
                 }
+                Paint::Image { image, to_image, repeat, smooth, clamp } if image.width > 0 && image.height > 0 => {
+                    let combined = to_image.then(inverse);
+                    let cm = combined.0;
+                    let (iw, ih) = (image.width as usize, image.height as usize);
+                    let src = &image.rgba;
+                    let stride = iw * 4;
+                    let alpha = brush.alpha;
+                    let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    let full_alpha = alpha_u32 >= 255;
+                    if alpha_u32 == 0 {
+                        for my in 0..mh {
+                            self.scratch_mask.clear_row(my);
+                        }
+                        return;
+                    }
+                    let (cx0_f, cy0_f, cx1_f, cy1_f) = clamp.map_or(
+                        (0.0f32, 0.0f32, iw as f32, ih as f32),
+                        |c| (c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()),
+                    );
+                    let x_lo_i = (cx0_f as i64).max(0);
+                    let x_hi_i = (cx1_f as i64 - 1).min(iw as i64 - 1);
+                    let y_lo_i = (cy0_f as i64).max(0);
+                    let y_hi_i = (cy1_f as i64 - 1).min(ih as i64 - 1);
+                    let (rep_x, rep_y) = *repeat;
+                    let pow2_x = rep_x && iw.is_power_of_two();
+                    let pow2_y = rep_y && ih.is_power_of_two();
+                    let mask_x = iw.wrapping_sub(1);
+                    let mask_y = ih.wrapping_sub(1);
+                    for my in 0..mh {
+                        let Some((sx0, sx1)) = self.scratch_mask.row_span(my) else { continue };
+                        let y = by0 + my;
+                        let acc_row = &self.scratch_mask.row_acc(my)[sx0..sx1];
+                        let dst_row = &mut rgba[(y * w + bx0 + sx0) * 4..(y * w + bx0 + sx1) * 4];
+                        let py_f = y as f32 + 0.5;
+                        let px_start = (bx0 + sx0) as f32 + 0.5;
+                        let mut ix = cm[0] * px_start + cm[2] * py_f + cm[4];
+                        let mut iy = cm[1] * px_start + cm[3] * py_f + cm[5];
+                        let mut sum = 0.0f32;
+                        for (i, &da) in acc_row.iter().enumerate() {
+                            sum += da;
+                            if sum != 0.0 {
+                                let cov = cov_of(sum);
+                                if cov > 0.0 {
+                                    let clip_cov = if no_clip {
+                                        1.0
+                                    } else if let Some(ref cmask) = mask_clip {
+                                        cmask[y * w + bx0 + sx0 + i]
+                                    } else if let Some((crect, cradii)) = rect_clip {
+                                        Self::gpu_clip_cov_at(crect, cradii, bx0 + sx0 + i, y)
+                                    } else {
+                                        1.0
+                                    };
+                                    if clip_cov > 0.0 && ix.is_finite() && iy.is_finite() {
+                                        let in_bounds = (rep_x || (ix >= cx0_f && ix < cx1_f))
+                                            && (rep_y || (iy >= cy0_f && iy < cy1_f));
+                                        if in_bounds {
+                                            let (sr, sg, sb, raw_a) = if *smooth {
+                                                let fx_f = ix - 0.5;
+                                                let fy_f = iy - 0.5;
+                                                let ix0_i = fx_f.floor() as i64;
+                                                let iy0_i = fy_f.floor() as i64;
+                                                let fx = ((fx_f - ix0_i as f32) * 256.0 + 0.5) as u32;
+                                                let fy = ((fy_f - iy0_i as f32) * 256.0 + 0.5) as u32;
+                                                let ifx = 256 - fx;
+                                                let ify = 256 - fy;
+                                                let (x0_u, x1_u) = if pow2_x {
+                                                    ((ix0_i as usize) & mask_x, ((ix0_i + 1) as usize) & mask_x)
+                                                } else if rep_x {
+                                                    (ix0_i.rem_euclid(iw as i64) as usize, (ix0_i + 1).rem_euclid(iw as i64) as usize)
+                                                } else {
+                                                    (ix0_i.clamp(x_lo_i, x_hi_i) as usize, (ix0_i + 1).clamp(x_lo_i, x_hi_i) as usize)
+                                                };
+                                                let (y0_u, y1_u) = if pow2_y {
+                                                    ((iy0_i as usize) & mask_y, ((iy0_i + 1) as usize) & mask_y)
+                                                } else if rep_y {
+                                                    (iy0_i.rem_euclid(ih as i64) as usize, (iy0_i + 1).rem_euclid(ih as i64) as usize)
+                                                } else {
+                                                    (iy0_i.clamp(y_lo_i, y_hi_i) as usize, (iy0_i + 1).clamp(y_lo_i, y_hi_i) as usize)
+                                                };
+                                                let p00 = y0_u * stride + x0_u * 4;
+                                                let p10 = y0_u * stride + x1_u * 4;
+                                                let p01 = y1_u * stride + x0_u * 4;
+                                                let p11 = y1_u * stride + x1_u * 4;
+                                                let w00 = (ifx * ify) >> 8;
+                                                let w10 = (fx * ify) >> 8;
+                                                let w01 = (ifx * fy) >> 8;
+                                                let w11 = (fx * fy) >> 8;
+                                                (
+                                                    ((src[p00] as u32 * w00 + src[p10] as u32 * w10 + src[p01] as u32 * w01 + src[p11] as u32 * w11 + 128) >> 8).min(255),
+                                                    ((src[p00 + 1] as u32 * w00 + src[p10 + 1] as u32 * w10 + src[p01 + 1] as u32 * w01 + src[p11 + 1] as u32 * w11 + 128) >> 8).min(255),
+                                                    ((src[p00 + 2] as u32 * w00 + src[p10 + 2] as u32 * w10 + src[p01 + 2] as u32 * w01 + src[p11 + 2] as u32 * w11 + 128) >> 8).min(255),
+                                                    ((src[p00 + 3] as u32 * w00 + src[p10 + 3] as u32 * w10 + src[p01 + 3] as u32 * w01 + src[p11 + 3] as u32 * w11 + 128) >> 8).min(255),
+                                                )
+                                            } else {
+                                                let ix_i = ix.floor() as i64;
+                                                let iy_i = iy.floor() as i64;
+                                                let xu = if pow2_x {
+                                                    (ix_i as usize) & mask_x
+                                                } else if rep_x {
+                                                    ix_i.rem_euclid(iw as i64) as usize
+                                                } else {
+                                                    ix_i.clamp(x_lo_i, x_hi_i) as usize
+                                                };
+                                                let yu = if pow2_y {
+                                                    (iy_i as usize) & mask_y
+                                                } else if rep_y {
+                                                    iy_i.rem_euclid(ih as i64) as usize
+                                                } else {
+                                                    iy_i.clamp(y_lo_i, y_hi_i) as usize
+                                                };
+                                                let p = yu * stride + xu * 4;
+                                                (src[p] as u32, src[p + 1] as u32, src[p + 2] as u32, src[p + 3] as u32)
+                                            };
+                                            let eff_cov = cov * clip_cov;
+                                            let a_base = if full_alpha { raw_a } else { (raw_a * alpha_u32 + 127) / 255 };
+                                            let sa = if eff_cov >= 1.0 - 1e-6 {
+                                                a_base
+                                            } else {
+                                                (a_base as f32 * eff_cov + 0.5) as u32
+                                            };
+                                            if sa > 0 {
+                                                let di = i * 4;
+                                                if sa >= 255 {
+                                                    dst_row[di] = sr as u8;
+                                                    dst_row[di + 1] = sg as u8;
+                                                    dst_row[di + 2] = sb as u8;
+                                                    dst_row[di + 3] = 255;
+                                                } else {
+                                                    let da8 = dst_row[di + 3] as u32;
+                                                    if da8 == 0 {
+                                                        dst_row[di] = sr as u8;
+                                                        dst_row[di + 1] = sg as u8;
+                                                        dst_row[di + 2] = sb as u8;
+                                                        dst_row[di + 3] = sa as u8;
+                                                    } else if da8 == 255 {
+                                                        let inv = 255 - sa;
+                                                        dst_row[di] = ((sr * sa + dst_row[di] as u32 * inv + 127) / 255) as u8;
+                                                        dst_row[di + 1] = ((sg * sa + dst_row[di + 1] as u32 * inv + 127) / 255) as u8;
+                                                        dst_row[di + 2] = ((sb * sa + dst_row[di + 2] as u32 * inv + 127) / 255) as u8;
+                                                    } else {
+                                                        let inv = 255 - sa;
+                                                        let da_inv = (da8 * inv + 127) / 255;
+                                                        let out_a = sa + da_inv;
+                                                        let half = out_a >> 1;
+                                                        dst_row[di] = ((sr * sa + dst_row[di] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 1] = ((sg * sa + dst_row[di + 1] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 2] = ((sb * sa + dst_row[di + 2] as u32 * da_inv + half) / out_a) as u8;
+                                                        dst_row[di + 3] = out_a.min(255) as u8;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ix += cm[0];
+                            iy += cm[1];
+                        }
+                        self.scratch_mask.clear_row(my);
+                    }
+                    self.mark_dirty();
+                    return;
+                }
                 _ => {}
             }
         }

@@ -305,6 +305,11 @@ fn ta_includes(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
     }
     let start = if n >= 0.0 { n } else { (len as f64 + n).max(0.0) } as usize;
     let target = arg(args, 0);
+    if !matches!(target, Value::Number(v) if v.is_nan())
+        && let Some(pos) = rt.typed_index_of_fast(o, start, &target)
+    {
+        return Ok(Value::Bool(pos >= 0));
+    }
     for k in start..len {
         if Runtime::same_value_zero(&elem(rt, o, k), &target) {
             return Ok(Value::Bool(true));
@@ -324,6 +329,9 @@ fn ta_index_of(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
     }
     let start = if n >= 0.0 { n } else { (len as f64 + n).max(0.0) } as usize;
     let target = arg(args, 0);
+    if let Some(pos) = rt.typed_index_of_fast(o, start, &target) {
+        return Ok(Value::Number(pos as f64));
+    }
     for k in start..len {
         // HasProperty: indices past the current end are absent.
         if let Some(v) = rt.typed_get(o, k) {
@@ -433,16 +441,8 @@ fn ta_reduce_right(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
 }
 
 fn ta_reverse(rt: &mut Runtime, this: &Value, _args: &[Value]) -> R {
-    let (o, _, _, _, len) = this_ta(rt, this)?;
-    let (mut lo, mut hi) = (0, len);
-    while lo + 1 < hi {
-        hi -= 1;
-        let a = elem(rt, o, lo);
-        let b = elem(rt, o, hi);
-        rt.typed_set(o, lo, &b);
-        rt.typed_set(o, hi, &a);
-        lo += 1;
-    }
+    let (o, _, _, _, _) = this_ta(rt, this)?;
+    rt.typed_reverse_in_place(o);
     Ok(this.clone())
 }
 
