@@ -18371,25 +18371,31 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return null;
     }
     nextNode() {
-      if (this._filterFn === null && !this._active) {
-        const id = dom.twNext(this.root._id, this._current, this._whatToShow);
+      if (this._active) throw new DOMException('Recursive filter call', 'InvalidStateError');
+      const rootId = this.root._id, mask = this._whatToShow;
+      if (this._filterFn === null) {
+        const id = dom.twNext(rootId, this._current, mask);
         return id == null ? null : this._accept(id);
       }
       let id = this._current, result = FILTER_ACCEPT;
       for (;;) {
-        for (let c = dom.child(id, false); result !== FILTER_REJECT && c != null; c = dom.child(id, false)) {
-          id = c;
-          result = this._filter(id);
-          if (result === FILTER_ACCEPT) return this._accept(id);
+        if (result !== FILTER_REJECT) {
+          id = dom.twNext(rootId, id, mask);
+          if (id == null) return null;
+        } else {
+          let next = null;
+          for (let t = id; t != null; t = dom.parent(t)) {
+            if (t === rootId) return null;
+            next = dom.sibling(t, 1);
+            if (next != null) break;
+          }
+          if (next == null) return null;
+          id = next;
+          if (!((1 << (dom.kind(id) - 1)) & mask)) {
+            result = FILTER_SKIP;
+            continue;
+          }
         }
-        let next = null;
-        for (let t = id; t != null; t = dom.parent(t)) {
-          if (t === this.root._id) return null;
-          next = dom.sibling(t, 1);
-          if (next != null) break;
-        }
-        if (next == null) return null;
-        id = next;
         result = this._filter(id);
         if (result === FILTER_ACCEPT) return this._accept(id);
       }

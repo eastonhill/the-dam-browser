@@ -2614,24 +2614,67 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
         }
     }
     let extent = |items: &[DisplayItem]| {
-        // (Not fixed content: it does not scroll.)
+        // (Not fixed content: it does not scroll; clip containers clamp their descendants' vertical extent.)
         let mut fixed = 0;
-        items.iter().fold(0.0f32, |m, i| match i {
-            DisplayItem::PushFixed => {
-                fixed += 1;
-                m
+        let mut clip_stack: Vec<(f32, f32)> = Vec::new();
+        let mut clip_top = f32::NEG_INFINITY;
+        let mut clip_bottom = f32::INFINITY;
+        let mut max_y = 0.0f32;
+        for i in items {
+            match i {
+                DisplayItem::PushFixed => {
+                    fixed += 1;
+                }
+                DisplayItem::PopFixed => {
+                    fixed -= 1;
+                }
+                DisplayItem::PushClip { y, w, h, .. } => {
+                    clip_stack.push((clip_top, clip_bottom));
+                    if *w <= 0.0 || *h <= 0.0 {
+                        clip_top = 0.0;
+                        clip_bottom = 0.0;
+                    } else {
+                        clip_top = clip_top.max(*y);
+                        clip_bottom = clip_bottom.min(*y + *h);
+                    }
+                }
+                DisplayItem::PopClip => {
+                    if let Some((ct, cb)) = clip_stack.pop() {
+                        clip_top = ct;
+                        clip_bottom = cb;
+                    }
+                }
+                _ if fixed > 0 || clip_bottom <= clip_top => {}
+                DisplayItem::Rect { y, h, .. }
+                | DisplayItem::RoundRect { y, h, .. }
+                | DisplayItem::Border { y, h, .. }
+                | DisplayItem::GapRule { y, h, .. }
+                | DisplayItem::Image { y, h, .. }
+                | DisplayItem::Svg { y, h, .. } => {
+                    if *y < clip_bottom {
+                        max_y = max_y.max((*y + *h).min(clip_bottom));
+                    }
+                }
+                DisplayItem::Backgrounds { paint, .. } => {
+                    if paint[1] < clip_bottom {
+                        max_y = max_y.max((paint[1] + paint[3]).min(clip_bottom));
+                    }
+                }
+                DisplayItem::BorderImage(bi) => {
+                    if bi.y < clip_bottom {
+                        max_y = max_y.max((bi.y + bi.h).min(clip_bottom));
+                    }
+                }
+                DisplayItem::Text { baseline, size, .. } => {
+                    let top = *baseline - *size;
+                    if top < clip_bottom {
+                        max_y = max_y.max((*baseline + *size * 0.3).min(clip_bottom));
+                    }
+                }
+                _ => {}
             }
-            DisplayItem::PopFixed => {
-                fixed -= 1;
-                m
-            }
-            _ if fixed > 0 => m,
-            DisplayItem::Rect { y, h, .. } | DisplayItem::RoundRect { y, h, .. } | DisplayItem::Border { y, h, .. } | DisplayItem::GapRule { y, h, .. } | DisplayItem::Image { y, h, .. } | DisplayItem::Svg { y, h, .. } => m.max(y + h),
-            DisplayItem::Backgrounds { paint, .. } => m.max(paint[1] + paint[3]),
-            DisplayItem::BorderImage(bi) => m.max(bi.y + bi.h),
-            DisplayItem::Text { baseline, size, .. } => m.max(baseline + size * 0.3),
-            _ => m,
-        })
+        }
+        max_y
     };
     // Content that overflows the root (absolutely positioned boxes, floats
     // escaping a zero-height body, or transparent virtual-scroll spacers) must
