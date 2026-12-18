@@ -592,9 +592,9 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (s == null) return null;
       const parts = splitList(s, true);
       if (parts.length !== 4) return null;
-      const n = parts.map(parseNumber);
-      if (n.some(v => v === null) || n[2] < 0 || n[3] < 0) return null;
-      return { x: n[0], y: n[1], w: n[2], h: n[3] };
+      const n0 = parseNumber(parts[0]), n1 = parseNumber(parts[1]), n2 = parseNumber(parts[2]), n3 = parseNumber(parts[3]);
+      if (n0 === null || n1 === null || n2 === null || n3 === null || n2 < 0 || n3 < 0) return null;
+      return { x: n0, y: n1, w: n2, h: n3 };
     }
     function liveRect(get, set) {
       const r = new DOMRect(0, 0, 0, 0);
@@ -610,8 +610,24 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       constructor(token) { illegal(token); }
       get baseVal() {
         const s = slot(this);
-        return s.base || (s.base = liveRect(() => { const v = parseViewBox(s.el.getAttribute(s.attr)); return v ? [v.x, v.y, v.w, v.h].map(Math.fround) : [0, 0, 0, 0]; },
-          v => s.el.setAttribute(s.attr, v.map(fmt).join(' '))));
+        if (!s.base) {
+          let lastRaw = undefined;
+          let lastArr = [0, 0, 0, 0];
+          s.base = liveRect(() => {
+            const raw = s.el.getAttribute(s.attr);
+            if (raw === lastRaw) return lastArr;
+            lastRaw = raw;
+            const v = parseViewBox(raw);
+            lastArr = v ? [Math.fround(v.x), Math.fround(v.y), Math.fround(v.w), Math.fround(v.h)] : [0, 0, 0, 0];
+            return lastArr;
+          }, v => {
+            const text = `${fmt(v[0])} ${fmt(v[1])} ${fmt(v[2])} ${fmt(v[3])}`;
+            lastRaw = text;
+            lastArr = v;
+            s.el.setAttribute(s.attr, text);
+          });
+        }
+        return s.base;
       }
       get animVal() {
         const s = slot(this);
