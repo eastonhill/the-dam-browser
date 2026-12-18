@@ -4592,6 +4592,98 @@ impl Canvas2D {
                     }
                 }
             }
+            self.mark_dirty();
+            return true;
+        }
+        // Analytical rounded-rect / circle clip fast path for Paint::Image (e.g. circular
+        // avatar drawImage): evaluate SDF inline over the clamped intersection with zero
+        // clip-mask or shape-mask heap allocation.
+        if self.state.clip.is_none()
+            && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
+            && radii != [0.0; 4]
+            && let Paint::Image { image, to_image, repeat, smooth, clamp } = &brush.paint
+            && image.width > 0
+            && image.height > 0
+        {
+            if !(rw > 0.0 && rh > 0.0) {
+                return true;
+            }
+            let Some(inverse) = self.state.transform.invert() else { return false };
+            self.ensure_cpu();
+            self.cpu_dirty_for_gpu = true;
+            self.gpu_clear_first = false;
+            let (w, h) = (self.width(), self.height());
+            let x0 = ((ax0.max(rx - 1.0)).floor().max(0.0) as usize).min(w);
+            let y0 = ((ay0.max(ry - 1.0)).floor().max(0.0) as usize).min(h);
+            let x1 = ((ax1.min(rx + rw + 1.0)).ceil().max(0.0) as usize).min(w);
+            let y1 = ((ay1.min(ry + rh + 1.0)).ceil().max(0.0) as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            let rr = slop_svg::fit_radii(rw, rh, radii);
+            let (hx, hy) = (rw * 0.5, rh * 0.5);
+            let (cx, cy) = (rx + hx, ry + hy);
+            let combined = to_image.then(inverse);
+            let cm = combined.0;
+            let alpha = brush.alpha;
+            let full_alpha = alpha >= 1.0 - 1e-6;
+            let rgba = &mut self.image.rgba;
+            for py in y0..y1 {
+                let pf_y = py as f32;
+                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let y = pf_y + 0.5 - cy;
+                let row = py * w * 4;
+                let ix_y = cm[2] * (pf_y + 0.5) + cm[4];
+                let iy_y = cm[3] * (pf_y + 0.5) + cm[5];
+                for px in x0..x1 {
+                    let pf_x = px as f32;
+                    let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
+                    if !(cx_cov > 0.0) {
+                        continue;
+                    }
+                    let x = pf_x + 0.5 - cx;
+                    let rad = if x > 0.0 {
+                        if y < 0.0 { rr[1] } else { rr[2] }
+                    } else if y < 0.0 {
+                        rr[0]
+                    } else {
+                        rr[3]
+                    };
+                    let qx = x.abs() - hx + rad;
+                    let qy = y.abs() - hy + rad;
+                    let d = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rad;
+                    let clip_cov = (0.5 - d).clamp(0.0, 1.0);
+                    let cov = cx_cov * cy_cov * clip_cov;
+                    if !(cov > 0.0) {
+                        continue;
+                    }
+                    let ix = cm[0] * (pf_x + 0.5) + ix_y;
+                    let iy = cm[1] * (pf_x + 0.5) + iy_y;
+                    let color = sample_image(image, Point { x: ix, y: iy }, *repeat, *smooth, *clamp);
+                    let sa = (color[3] * alpha * cov).clamp(0.0, 1.0);
+                    if !(sa > 0.0) {
+                        continue;
+                    }
+                    let idx = row + px * 4;
+                    if full_alpha && sa >= 0.9999 {
+                        rgba[idx] = (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        rgba[idx + 1] = (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        rgba[idx + 2] = (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        let s8 = [
+                            (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ];
+                        source_over_pixel_fast(&mut rgba[idx..idx + 4], color, s8, sa);
+                    }
+                }
+            }
+            self.mark_dirty();
             return true;
         }
         let Some([clip_x0, clip_y0, clip_x1, clip_y1]) = self.cpu_rect_clip_bounds() else { return false };
