@@ -4965,16 +4965,20 @@ impl Canvas2D {
             let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let src_u8 = [sr8, sg8, sb8];
             let rgba = &mut self.image.rgba;
-            for py in y0..y1 {
-                let pf_y = py as f32;
-                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
-                if !(cy_cov > 0.0) {
-                    continue;
-                }
-                let y = pf_y + 0.5 - cy;
-                let row = py * w * 4;
-                for px in x0..x1 {
+            // Precompute interior band bounds where clip_cov == 1.0 so we can dispatch
+            // flat spans directly to `blend_solid_span_fast` without per-pixel SDF.
+            let full_x0 = (ax0.max(rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+            let full_x1 = (ax1.min(rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
+            let corner_x0 = (ax0.max(rx + rr[0].max(rr[3]) + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
+            let corner_x1 = (ax1.min(rx + rw - rr[1].max(rr[2]) - 1.0).floor().max(0.0) as usize).clamp(corner_x0, x1);
+            let mid_y_top = ry + rr[0].max(rr[1]) + 1.0;
+            let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
+            let inner_y_top = ry + 1.0;
+            let inner_y_bot = ry + rh - 1.0;
+            let blend_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y: f32, cy_cov: f32| {
+                for px in rx0..rx1 {
                     let pf_x = px as f32;
                     let cx_cov = (ax1.min(pf_x + 1.0) - ax0.max(pf_x)).clamp(0.0, 1.0);
                     if !(cx_cov > 0.0) {
@@ -5029,6 +5033,35 @@ impl Canvas2D {
                             rgba[idx + 3] = out_a.min(255) as u8;
                         }
                     }
+                }
+            };
+            for py in y0..y1 {
+                let pf_y = py as f32;
+                let cy_cov = (ay1.min(pf_y + 1.0) - ay0.max(pf_y)).clamp(0.0, 1.0);
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let y = pf_y + 0.5 - cy;
+                let row = py * w * 4;
+                let full_y = cy_cov >= 1.0 - 1e-6;
+                if full_y && pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
+                    if full_x0 > x0 {
+                        blend_sdf_range(rgba, row, x0, full_x0, y, cy_cov);
+                    }
+                    blend_solid_span_fast(&mut rgba[row + full_x0 * 4..row + full_x1 * 4], *src, src_u8, sa);
+                    if x1 > full_x1 {
+                        blend_sdf_range(rgba, row, full_x1, x1, y, cy_cov);
+                    }
+                } else if full_y && pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
+                    if corner_x0 > x0 {
+                        blend_sdf_range(rgba, row, x0, corner_x0, y, cy_cov);
+                    }
+                    blend_solid_span_fast(&mut rgba[row + corner_x0 * 4..row + corner_x1 * 4], *src, src_u8, sa);
+                    if x1 > corner_x1 {
+                        blend_sdf_range(rgba, row, corner_x1, x1, y, cy_cov);
+                    }
+                } else {
+                    blend_sdf_range(rgba, row, x0, x1, y, cy_cov);
                 }
             }
             self.mark_dirty();
