@@ -1871,7 +1871,8 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       }
       // Closed polygons approximating each subpath (for hit testing).
       polygons() {
-        return this.subpaths.map(sp => {
+        if (this._polygons) return this._polygons;
+        this._polygons = this.subpaths.map(sp => {
           const pts = [sp.start];
           for (const s of sp.segs) {
             const n = s.kind === 'L' ? 1 : 64;
@@ -1879,6 +1880,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
           }
           return { pts, closed: sp.closed };
         });
+        return this._polygons;
       }
     }
     // Path data (SVG 2 §9.3.9) as written: [{ type, values }], up to the first error.
@@ -2143,8 +2145,39 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       }
       return false;
     }
+    let circleHitVer = -1;
+    let circleHitCache = new WeakMap();
+    function getCircleHitInfo(el) {
+      const ver = domVersion ? domVersion() : -1;
+      if (ver >= 0) {
+        if (ver !== circleHitVer) { circleHitVer = ver; circleHitCache = new WeakMap(); }
+        const hit = circleHitCache.get(el);
+        if (hit !== undefined) return hit;
+      }
+      const r = lengthOf(el, 'r', 'other');
+      if (!(r > 0)) {
+        const info = { empty: true };
+        if (ver >= 0) circleHitCache.set(el, info);
+        return info;
+      }
+      const cx = lengthOf(el, 'cx', 'x');
+      const cy = lengthOf(el, 'cy', 'y');
+      const nonScaling = prop(el, 'vector-effect') === 'non-scaling-stroke';
+      const rawDash = prop(el, 'stroke-dasharray');
+      const dashed = !!(rawDash && rawDash !== 'none');
+      const hw = strokeWidth(el) / 2;
+      const info = { empty: false, cx, cy, r, r2: r * r, nonScaling, dashed, hw };
+      if (ver >= 0) circleHitCache.set(el, info);
+      return info;
+    }
     function pointInFill(el, x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      if (el.localName === 'circle') {
+        const c = getCircleHitInfo(el);
+        if (c.empty) return false;
+        const dx = x - c.cx, dy = y - c.cy;
+        return dx * dx + dy * dy <= c.r2 + 1e-6;
+      }
       const path = pathOf(el);
       if (path.empty) return false;
       const polys = path.polygons();
@@ -2204,7 +2237,8 @@ Object.defineProperty(globalThis, '__svgDomModule', {
     }
     // The subpaths flattened: points, distance along the subpath at each, and which are corners.
     function strokeOutline(path) {
-      return path.subpaths.map(sp => {
+      if (path._strokeOutline) return path._strokeOutline;
+      path._strokeOutline = path.subpaths.map(sp => {
         const pts = [sp.start], dist = [0], corner = [true];
         let total = 0;
         for (const s of sp.segs) {
@@ -2219,9 +2253,19 @@ Object.defineProperty(globalThis, '__svgDomModule', {
         }
         return { pts, dist, corner, closed: !!sp.closed, total };
       });
+      return path._strokeOutline;
     }
     function pointInStroke(el, x, y, screenM) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      if (el.localName === 'circle') {
+        const c = getCircleHitInfo(el);
+        if (c.empty) return false;
+        if (!c.nonScaling && !c.dashed) {
+          if (!(c.hw > 0)) return false;
+          const d = Math.hypot(x - c.cx, y - c.cy);
+          return Math.abs(d - c.r) <= c.hw + 1e-6;
+        }
+      }
       const path = pathOf(el);
       if (path.empty) return false;
       const nonScaling = prop(el, 'vector-effect') === 'non-scaling-stroke';
