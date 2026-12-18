@@ -157,7 +157,8 @@ pub fn is_exempt(url: &Url) -> bool {
 }
 
 /// Compute the auto-upgraded `https://` URL for a plain `http://` URL on the
-/// standard HTTP port (implicit or `:80`). Returns `None` for exempt URLs or
+/// standard HTTP port (implicit or `:80`), stripping deprecated `userinfo@`
+/// credentials (RFC 9110 §4.2.4). Returns `None` for exempt URLs or
 /// non-standard ports (e.g. `:8080`).
 pub fn upgrade_url(url: &Url) -> Option<Url> {
     if is_exempt(url) {
@@ -166,7 +167,20 @@ pub fn upgrade_url(url: &Url) -> Option<Url> {
     if !matches!(url.port(), None | Some(80)) {
         return None;
     }
-    slop_net::hsts::upgrade(url)
+    let mut upgraded = slop_net::hsts::upgrade(url)?;
+    if !upgraded.username().is_empty() {
+        upgraded.set_username("");
+    }
+    if !upgraded.password().is_empty() {
+        upgraded.set_password("");
+    }
+    Some(upgraded)
+}
+
+/// Whether restoring `url` from BFCache must be skipped because HTTPS-Only mode
+/// applies to it.
+pub fn blocks_bfcache_restore(enabled: bool, url: &Url) -> bool {
+    enabled && !is_exempt(url)
 }
 
 /// Only allow safe "Back to safety" targets (`https:` or non-interstitial `about:`).
@@ -571,5 +585,18 @@ mod tests {
         assert_eq!(safe_previous_url(Some(&u("about:https-only"))), None);
         assert_eq!(safe_previous_url(Some(&u("http://plain.example/"))), None);
         assert_eq!(safe_previous_url(Some(&u("javascript:alert(1)"))), None);
+    }
+
+    #[test]
+    fn upgrade_url_strips_userinfo_and_bfcache_blocks_plain_http() {
+        assert_eq!(
+            upgrade_url(&u("http://bank.se:secret@evil.example/login?a=1")).map(|x| x.to_string()),
+            Some("https://evil.example/login?a=1".to_string())
+        );
+        assert!(!blocks_bfcache_restore(false, &u("http://example.com/")));
+        assert!(blocks_bfcache_restore(true, &u("http://example.com/")));
+        assert!(!blocks_bfcache_restore(true, &u("https://example.com/")));
+        assert!(!blocks_bfcache_restore(true, &u("http://127.0.0.1:8080/")));
+        assert!(!blocks_bfcache_restore(true, &u("http://localhost/")));
     }
 }

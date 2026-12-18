@@ -10237,7 +10237,9 @@ impl App {
 
     /// Go to a page in the Back or Forward list, scrolled to where it was left.
     fn navigate_restoring(&mut self, url: Url) {
-        if let Some(entry) = self.bfcache.take(&url) {
+        if !https_only::blocks_bfcache_restore(self.settings.https_only, &url)
+            && let Some(entry) = self.bfcache.take(&url)
+        {
             self.remember_scroll();
             if !self.loading && self.reader_origin.is_none() {
                 if let Some(prev_page) = self.page.take() {
@@ -10982,7 +10984,13 @@ impl App {
     }
 
     fn reload_with(&mut self, hard: bool) {
-        if let Some(url) = self.current.clone() {
+        let target = self
+            .https_only
+            .active_interstitial()
+            .filter(|_| self.current.as_ref().is_some_and(|u| u.without_fragment().to_string() == HTTPS_ONLY))
+            .map(|p| p.http_url.clone())
+            .or_else(|| self.current.clone());
+        if let Some(url) = target {
             self.hard_reload = hard;
             if hard && !self.background {
                 self.show_toast("Läser in utan cache…");
