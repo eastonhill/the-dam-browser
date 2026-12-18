@@ -4902,9 +4902,34 @@ impl Canvas2D {
                             let pf_x = px as f32;
                             (cx1.min(pf_x + 1.0) - cx0.max(pf_x)).clamp(0.0, 1.0)
                         };
-                        let cov = m * cx_cov * cy_cov;
-                        if cov > 0.0 {
-                            composite(&mut rgba[idx..idx + 4], *src, brush.alpha * cov, 1.0, Composite::SourceOver);
+                        let a_f = sa * m * cx_cov * cy_cov;
+                        let a8 = (a_f * 255.0 + 0.5) as u32;
+                        if a8 >= 255 {
+                            rgba[idx] = sr8;
+                            rgba[idx + 1] = sg8;
+                            rgba[idx + 2] = sb8;
+                            rgba[idx + 3] = 255;
+                        } else if a8 > 0 {
+                            let da8 = rgba[idx + 3] as u32;
+                            if da8 == 0 {
+                                rgba[idx] = sr8;
+                                rgba[idx + 1] = sg8;
+                                rgba[idx + 2] = sb8;
+                                rgba[idx + 3] = a8 as u8;
+                            } else if da8 == 255 {
+                                let inv = 255 - a8;
+                                rgba[idx] = ((sr8 as u32 * a8 + rgba[idx] as u32 * inv + 127) / 255) as u8;
+                                rgba[idx + 1] = ((sg8 as u32 * a8 + rgba[idx + 1] as u32 * inv + 127) / 255) as u8;
+                                rgba[idx + 2] = ((sb8 as u32 * a8 + rgba[idx + 2] as u32 * inv + 127) / 255) as u8;
+                            } else {
+                                let inv = 255 - a8;
+                                let da_inv = (da8 * inv + 127) / 255;
+                                let out_a = a8 + da_inv;
+                                rgba[idx] = ((sr8 as u32 * a8 + rgba[idx] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[idx + 1] = ((sg8 as u32 * a8 + rgba[idx + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[idx + 2] = ((sb8 as u32 * a8 + rgba[idx + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                                rgba[idx + 3] = out_a.min(255) as u8;
+                            }
                         }
                     }
                 }
@@ -4937,7 +4962,9 @@ impl Canvas2D {
             let rr = slop_svg::fit_radii(rw, rh, radii);
             let (hx, hy) = (rw * 0.5, rh * 0.5);
             let (cx, cy) = (rx + hx, ry + hy);
-            let (sr, sg, sb) = (src[0], src[1], src[2]);
+            let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let rgba = &mut self.image.rgba;
             for py in y0..y1 {
                 let pf_y = py as f32;
@@ -4963,31 +4990,43 @@ impl Canvas2D {
                     };
                     let qx = x.abs() - hx + rad;
                     let qy = y.abs() - hy + rad;
-                    let d = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rad;
+                    let out_d = if qx > 0.0 && qy > 0.0 {
+                        (qx * qx + qy * qy).sqrt()
+                    } else {
+                        qx.max(0.0).max(qy.max(0.0))
+                    };
+                    let d = qx.max(qy).min(0.0) + out_d - rad;
                     let clip_cov = (0.5 - d).clamp(0.0, 1.0);
-                    let a = sa * cx_cov * cy_cov * clip_cov;
-                    if !(a > 0.0) {
+                    let a8 = (sa * cx_cov * cy_cov * clip_cov * 255.0 + 0.5) as u32;
+                    if a8 == 0 {
                         continue;
                     }
                     let idx = row + px * 4;
-                    if a >= 0.9999 {
-                        rgba[idx] = (sr * 255.0 + 0.5) as u8;
-                        rgba[idx + 1] = (sg * 255.0 + 0.5) as u8;
-                        rgba[idx + 2] = (sb * 255.0 + 0.5) as u8;
+                    if a8 >= 255 {
+                        rgba[idx] = sr8;
+                        rgba[idx + 1] = sg8;
+                        rgba[idx + 2] = sb8;
                         rgba[idx + 3] = 255;
                     } else {
-                        let da = rgba[idx + 3] as f32 / 255.0;
-                        let inv = 1.0 - a;
-                        let out_a = a + da * inv;
-                        if out_a > 0.0 {
-                            let dr = rgba[idx] as f32 / 255.0;
-                            let dg = rgba[idx + 1] as f32 / 255.0;
-                            let db = rgba[idx + 2] as f32 / 255.0;
-                            let inv_out = 1.0 / out_a;
-                            rgba[idx] = (((sr * a + dr * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                            rgba[idx + 1] = (((sg * a + dg * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                            rgba[idx + 2] = (((sb * a + db * da * inv) * inv_out) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                            rgba[idx + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        let da8 = rgba[idx + 3] as u32;
+                        if da8 == 0 {
+                            rgba[idx] = sr8;
+                            rgba[idx + 1] = sg8;
+                            rgba[idx + 2] = sb8;
+                            rgba[idx + 3] = a8 as u8;
+                        } else if da8 == 255 {
+                            let inv = 255 - a8;
+                            rgba[idx] = ((sr8 as u32 * a8 + rgba[idx] as u32 * inv + 127) / 255) as u8;
+                            rgba[idx + 1] = ((sg8 as u32 * a8 + rgba[idx + 1] as u32 * inv + 127) / 255) as u8;
+                            rgba[idx + 2] = ((sb8 as u32 * a8 + rgba[idx + 2] as u32 * inv + 127) / 255) as u8;
+                        } else {
+                            let inv = 255 - a8;
+                            let da_inv = (da8 * inv + 127) / 255;
+                            let out_a = a8 + da_inv;
+                            rgba[idx] = ((sr8 as u32 * a8 + rgba[idx] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                            rgba[idx + 1] = ((sg8 as u32 * a8 + rgba[idx + 1] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                            rgba[idx + 2] = ((sb8 as u32 * a8 + rgba[idx + 2] as u32 * da_inv + (out_a >> 1)) / out_a) as u8;
+                            rgba[idx + 3] = out_a.min(255) as u8;
                         }
                     }
                 }
@@ -6886,12 +6925,124 @@ impl Canvas2D {
                     self.state.gpu_clip = Some(([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], [0.0; 4]));
                     return;
                 }
-                Some(_) => {
-                    // Fall through and materialize previous analytical clip on CPU before intersecting.
-                    if let Some(prev) = self.effective_cpu_clip() {
-                        self.state.clip = Some(prev);
-                        self.state.gpu_clip = None;
+                Some((prev_rect, prev_radii)) => {
+                    // Exact analytical containment: if one clip is an axis-aligned rect that
+                    // completely encloses the other rounded rect/circle, the intersection IS
+                    // the inner shape with zero CPU mask allocation.
+                    let dev_in_prev = prev_radii == [0.0; 4]
+                        && dev_rect[0] >= prev_rect[0]
+                        && dev_rect[1] >= prev_rect[1]
+                        && dev_rect[0] + dev_rect[2] <= prev_rect[0] + prev_rect[2]
+                        && dev_rect[1] + dev_rect[3] <= prev_rect[1] + prev_rect[3];
+                    if dev_in_prev {
+                        self.state.gpu_clip = Some((dev_rect, dev_radii));
+                        return;
                     }
+                    let prev_in_dev = dev_radii == [0.0; 4]
+                        && prev_rect[0] >= dev_rect[0]
+                        && prev_rect[1] >= dev_rect[1]
+                        && prev_rect[0] + prev_rect[2] <= dev_rect[0] + dev_rect[2]
+                        && prev_rect[1] + prev_rect[3] <= dev_rect[1] + dev_rect[3];
+                    if prev_in_dev {
+                        return;
+                    }
+                    // Disjoint bounding boxes -> empty clip with zero allocation.
+                    let ox0 = prev_rect[0].max(dev_rect[0]);
+                    let oy0 = prev_rect[1].max(dev_rect[1]);
+                    let ox1 = (prev_rect[0] + prev_rect[2]).min(dev_rect[0] + dev_rect[2]);
+                    let oy1 = (prev_rect[1] + prev_rect[3]).min(dev_rect[1] + dev_rect[3]);
+                    if ox1 <= ox0 || oy1 <= oy0 {
+                        self.state.gpu_clip = Some(([0.0, 0.0, 0.0, 0.0], [0.0; 4]));
+                        return;
+                    }
+                    // Partial overlap of two analytical rounded rects/circles: hoist `fit_radii`
+                    // and evaluate the intersection directly over the overlapping bbox using
+                    // branch-fast SDF (no `effective_cpu_clip()` allocation, no `geo::flatten` / `Mask`).
+                    let (w, h) = (self.width(), self.height());
+                    let mut coverage = vec![0.0f32; w * h];
+                    let ix0 = (ox0.floor() as isize).clamp(0, w as isize) as usize;
+                    let iy0 = (oy0.floor() as isize).clamp(0, h as isize) as usize;
+                    let ix1 = (ox1.ceil() as isize).clamp(0, w as isize) as usize;
+                    let iy1 = (oy1.ceil() as isize).clamp(0, h as isize) as usize;
+                    let p_rect_only = prev_radii == [0.0; 4];
+                    let d_rect_only = dev_radii == [0.0; 4];
+                    let prr = if p_rect_only { [0.0; 4] } else { slop_svg::fit_radii(prev_rect[2], prev_rect[3], prev_radii) };
+                    let drr = if d_rect_only { [0.0; 4] } else { slop_svg::fit_radii(dev_rect[2], dev_rect[3], dev_radii) };
+                    let (phx, phy) = (prev_rect[2] * 0.5, prev_rect[3] * 0.5);
+                    let (pcx, pcy) = (prev_rect[0] + phx, prev_rect[1] + phy);
+                    let (dhx, dhy) = (dev_rect[2] * 0.5, dev_rect[3] * 0.5);
+                    let (dcx, dcy) = (dev_rect[0] + dhx, dev_rect[1] + dhy);
+                    let (px0, py0, px1, py1) = (prev_rect[0], prev_rect[1], prev_rect[0] + prev_rect[2], prev_rect[1] + prev_rect[3]);
+                    let (dx0, dy0, dx1, dy1) = (dev_rect[0], dev_rect[1], dev_rect[0] + dev_rect[2], dev_rect[1] + dev_rect[3]);
+                    for py in iy0..iy1 {
+                        let pf_y = py as f32;
+                        let py_cov = if p_rect_only {
+                            (py1.min(pf_y + 1.0) - py0.max(pf_y)).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let dy_cov = if d_rect_only {
+                            (dy1.min(pf_y + 1.0) - dy0.max(pf_y)).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        if !(py_cov > 0.0 && dy_cov > 0.0) {
+                            continue;
+                        }
+                        let y_p = pf_y + 0.5 - pcy;
+                        let y_d = pf_y + 0.5 - dcy;
+                        let row = py * w;
+                        for px in ix0..ix1 {
+                            let pf_x = px as f32;
+                            let c1 = if p_rect_only {
+                                py_cov * (px1.min(pf_x + 1.0) - px0.max(pf_x)).clamp(0.0, 1.0)
+                            } else {
+                                let x = pf_x + 0.5 - pcx;
+                                let rad = if x > 0.0 {
+                                    if y_p < 0.0 { prr[1] } else { prr[2] }
+                                } else if y_p < 0.0 {
+                                    prr[0]
+                                } else {
+                                    prr[3]
+                                };
+                                let qx = x.abs() - phx + rad;
+                                let qy = y_p.abs() - phy + rad;
+                                let out_d = if qx > 0.0 && qy > 0.0 {
+                                    (qx * qx + qy * qy).sqrt()
+                                } else {
+                                    qx.max(0.0).max(qy.max(0.0))
+                                };
+                                (0.5 - (qx.max(qy).min(0.0) + out_d - rad)).clamp(0.0, 1.0)
+                            };
+                            if !(c1 > 0.0) {
+                                continue;
+                            }
+                            let c2 = if d_rect_only {
+                                dy_cov * (dx1.min(pf_x + 1.0) - dx0.max(pf_x)).clamp(0.0, 1.0)
+                            } else {
+                                let x = pf_x + 0.5 - dcx;
+                                let rad = if x > 0.0 {
+                                    if y_d < 0.0 { drr[1] } else { drr[2] }
+                                } else if y_d < 0.0 {
+                                    drr[0]
+                                } else {
+                                    drr[3]
+                                };
+                                let qx = x.abs() - dhx + rad;
+                                let qy = y_d.abs() - dhy + rad;
+                                let out_d = if qx > 0.0 && qy > 0.0 {
+                                    (qx * qx + qy * qy).sqrt()
+                                } else {
+                                    qx.max(0.0).max(qy.max(0.0))
+                                };
+                                (0.5 - (qx.max(qy).min(0.0) + out_d - rad)).clamp(0.0, 1.0)
+                            };
+                            coverage[row + px] = c1 * c2;
+                        }
+                    }
+                    self.state.gpu_clip = None;
+                    self.state.clip = Some(Rc::new(coverage));
+                    return;
                 }
             }
         }
