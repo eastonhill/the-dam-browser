@@ -5209,8 +5209,9 @@ impl Canvas2D {
                 let ih = image.height as usize;
                 let alpha = brush.alpha;
                 let rgba = &mut self.image.rgba;
+                let (rep_x, rep_y) = *repeat;
                 let int_tile = clamp.is_none()
-                    && *repeat == (true, true)
+                    && (rep_x || rep_y)
                     && (cm[0] - 1.0).abs() < 1e-4
                     && cm[1].abs() < 1e-4
                     && cm[2].abs() < 1e-4
@@ -5220,20 +5221,32 @@ impl Canvas2D {
                 if int_tile {
                     let dx = cm[4].round() as isize;
                     let dy = cm[5].round() as isize;
+                    let y_start = if rep_y { fy0 } else { (0 - dy).max(fy0 as isize).min(fy1 as isize) as usize };
+                    let y_end = if rep_y { fy1 } else { (ih as isize - dy).max(y_start as isize).min(fy1 as isize) as usize };
+                    let x_start = if rep_x { fx0 } else { (0 - dx).max(fx0 as isize).min(fx1 as isize) as usize };
+                    let x_end = if rep_x { fx1 } else { (iw as isize - dx).max(x_start as isize).min(fx1 as isize) as usize };
                     let src_rgba = &image.rgba;
                     let full_alpha = alpha >= 1.0 - 1e-6;
-                    for y in fy0..fy1 {
+                    for y in y_start..y_end {
                         let yf = y as f32;
                         let cov_y = (cy1.min(yf + 1.0) - cy0.max(yf)).clamp(0.0, 1.0);
                         if cov_y <= 0.0 {
                             continue;
                         }
-                        let sy = (y as isize + dy).rem_euclid(ih as isize) as usize;
+                        let sy = if rep_y {
+                            (y as isize + dy).rem_euclid(ih as isize) as usize
+                        } else {
+                            (y as isize + dy) as usize
+                        };
                         let src_row = &src_rgba[sy * iw * 4..(sy + 1) * iw * 4];
                         let dst_row_off = y * w * 4;
-                        let mut sx = (fx0 as isize + dx).rem_euclid(iw as isize) as usize;
+                        let mut sx = if rep_x {
+                            (x_start as isize + dx).rem_euclid(iw as isize) as usize
+                        } else {
+                            (x_start as isize + dx) as usize
+                        };
                         let full_y = cov_y >= 1.0 - 1e-6;
-                        for x in fx0..fx1 {
+                        for x in x_start..x_end {
                             let sp = &src_row[sx * 4..sx * 4 + 4];
                             let sa_u8 = sp[3];
                             if sa_u8 > 0 {
@@ -5255,7 +5268,7 @@ impl Canvas2D {
                                 }
                             }
                             sx += 1;
-                            if sx == iw {
+                            if rep_x && sx == iw {
                                 sx = 0;
                             }
                         }

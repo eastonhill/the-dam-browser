@@ -2170,6 +2170,30 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       if (ver >= 0) circleHitCache.set(el, info);
       return info;
     }
+    let ellipseHitVer = -1;
+    let ellipseHitCache = new WeakMap();
+    function getEllipseHitInfo(el) {
+      const ver = domVersion ? domVersion() : -1;
+      if (ver >= 0) {
+        if (ver !== ellipseHitVer) { ellipseHitVer = ver; ellipseHitCache = new WeakMap(); }
+        const hit = ellipseHitCache.get(el);
+        if (hit !== undefined) return hit;
+      }
+      const rxRaw = lengthOf(el, 'rx', 'x');
+      const ryRaw = lengthOf(el, 'ry', 'y');
+      const rx = rxRaw === null ? ryRaw : rxRaw;
+      const ry = ryRaw === null ? rxRaw : ryRaw;
+      if (!(rx > 0) || !(ry > 0)) {
+        const info = { empty: true };
+        if (ver >= 0) ellipseHitCache.set(el, info);
+        return info;
+      }
+      const cx = lengthOf(el, 'cx', 'x');
+      const cy = lengthOf(el, 'cy', 'y');
+      const info = { empty: false, cx, cy, invRx: 1 / rx, invRy: 1 / ry };
+      if (ver >= 0) ellipseHitCache.set(el, info);
+      return info;
+    }
     function pointInFill(el, x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
       if (el.localName === 'circle') {
@@ -2177,6 +2201,12 @@ Object.defineProperty(globalThis, '__svgDomModule', {
         if (c.empty) return false;
         const dx = x - c.cx, dy = y - c.cy;
         return dx * dx + dy * dy <= c.r2 + 1e-6;
+      }
+      if (el.localName === 'ellipse') {
+        const e = getEllipseHitInfo(el);
+        if (e.empty) return false;
+        const dx = (x - e.cx) * e.invRx, dy = (y - e.cy) * e.invRy;
+        return dx * dx + dy * dy <= 1 + 1e-6;
       }
       const path = pathOf(el);
       if (path.empty) return false;
