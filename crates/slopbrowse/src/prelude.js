@@ -18416,23 +18416,30 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     _traverse(next) {
       if (this._active) throw new DOMException('Recursive filter call', 'InvalidStateError');
       let id = this._ref, before = this._before;
-      const root = this.root._id;
+      const root = this.root._id, mask = this._whatToShow;
       for (;;) {
         if (next) {
-          if (before) before = false;
-          else {
-            // The node after `id` in tree order, within root.
-            let n = dom.child(id, false);
-            for (let t = id; n == null && t != null && t !== root; t = dom.parent(t)) n = dom.sibling(t, 1);
+          if (before) {
+            before = false;
+            if (!((1 << (dom.kind(id) - 1)) & mask)) {
+              const n = dom.twNext(root, id, mask);
+              if (n == null) return null;
+              id = n;
+            }
+          } else {
+            const n = dom.twNext(root, id, mask);
             if (n == null) return null;
             id = n;
           }
-        } else if (!before) before = true;
-        else {
-          if (id === root) return null;
-          let n = dom.sibling(id, -1);
-          if (n == null) n = dom.parent(id);
-          else for (let c = dom.child(n, true); c != null; c = dom.child(n, true)) n = c;
+        } else if (!before) {
+          before = true;
+          if (!((1 << (dom.kind(id) - 1)) & mask)) {
+            const n = dom.twPrev(root, id, mask);
+            if (n == null) return null;
+            id = n;
+          }
+        } else {
+          const n = dom.twPrev(root, id, mask);
           if (n == null) return null;
           id = n;
         }

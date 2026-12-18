@@ -11447,6 +11447,62 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
         }
     });
+    native!("twPrev", 3, |rt, st, args| {
+        let root_id = node(rt, &st, args, 0)?;
+        let mut id = node(rt, &st, args, 1)?;
+        let mask = args.get(2).and_then(|v| v.as_number()).map_or(u32::MAX, |n| n as u32);
+        let dom = st.dom.borrow();
+        let (mut cached_id, mut cached_idx) = st.tw_last_idx.get();
+        let matches = |nid: NodeId| -> bool {
+            let k: u32 = match &dom.node(nid).data {
+                NodeData::Element(_) => 1,
+                NodeData::Text(_) => 3,
+                NodeData::ProcessingInstruction { .. } => 7,
+                NodeData::Comment(_) => 8,
+                NodeData::Document => 9,
+                NodeData::Doctype { .. } => 10,
+                NodeData::DocumentFragment => 11,
+            };
+            (mask & (1u32 << (k - 1))) != 0
+        };
+        loop {
+            if id == root_id {
+                return Ok(Value::Null);
+            }
+            let Some(p) = dom.node(id).parent else {
+                return Ok(Value::Null);
+            };
+            let ch = dom.children(p);
+            let pos = if id == cached_id && ch.get(cached_idx) == Some(&id) {
+                Some(cached_idx)
+            } else {
+                ch.iter().position(|&c| c == id)
+            };
+            if let Some(pos) = pos {
+                if pos > 0 {
+                    let mut n = ch[pos - 1];
+                    cached_id = n;
+                    cached_idx = pos - 1;
+                    while let Some(c_slice) = Some(dom.children(n)).filter(|s| !s.is_empty()) {
+                        let last_idx = c_slice.len() - 1;
+                        n = c_slice[last_idx];
+                        cached_id = n;
+                        cached_idx = last_idx;
+                    }
+                    id = n;
+                    if matches(id) {
+                        st.tw_last_idx.set((cached_id, cached_idx));
+                        return Ok(Value::Number(id as f64));
+                    }
+                    continue;
+                }
+            }
+            id = p;
+            if matches(id) {
+                return Ok(Value::Number(id as f64));
+            }
+        }
+    });
     native!("createElement", 2, |rt, st, args| {
         let name = text(rt, args, 0);
         // The prelude validates names (DOM "valid element local name"); this
