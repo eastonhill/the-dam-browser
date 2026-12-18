@@ -83,6 +83,16 @@ impl<'a> BitReader<'a> {
         self.pos * 8 - self.count as usize
     }
 
+    /// Bits still unread in the input (0 if overrun).
+    pub(crate) fn remaining_bits(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.position())
+    }
+
+    /// Whole or partial bytes still unread in the input (0 if overrun).
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.remaining_bits().div_ceil(8)
+    }
+
     /// More bits were read than the data has.
     pub(crate) fn overrun(&self) -> bool {
         self.position() > self.data.len() * 8

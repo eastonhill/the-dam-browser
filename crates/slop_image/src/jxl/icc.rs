@@ -34,16 +34,28 @@ fn kind2(b: u8) -> usize {
     }
 }
 
+/// Cap on encoded/decoded ICC profile bytes (16 MiB covers real RGB/CMYK
+/// 3D-CLUT profiles while blocking multi-hundred-MB allocation/CPU bombs).
+const MAX_ICC_SIZE: usize = 16 * 1024 * 1024;
+
 /// Read the encoded profile and reconstruct it.
 pub(crate) fn read(br: &mut BitReader) -> Result<Vec<u8>> {
     let size = br.u64();
-    if size > 1 << 28 {
+    if size > MAX_ICC_SIZE as u64 {
         return Err(ImageError::Unsupported("JPEG XL: ICC profile too large"));
+    }
+    let size = size as usize;
+    // Bound expansion relative to the remaining compressed stream so a tiny
+    // file cannot use LZ77 or 0-bit single-symbol codes to spin for millions
+    // of iterations (e.g., 38 bytes decoding 256 MiB).
+    let max_from_input = br.remaining_bytes().saturating_mul(256).max(65_536).min(MAX_ICC_SIZE);
+    if size > max_from_input {
+        return Err(ImageError::Unsupported("JPEG XL: ICC profile too large for input"));
     }
     let h = Histograms::read(br, 41)?;
     let mut dec = h.decoder(br)?;
-    let mut enc = Vec::with_capacity(size as usize);
-    for i in 0..size as usize {
+    let mut enc = Vec::with_capacity(size.min(65_536));
+    for i in 0..size {
         let ctx = if i <= 128 {
             0
         } else {
@@ -110,15 +122,17 @@ fn be(data: &[u8], at: usize, width: usize) -> u64 {
 
 fn unpredict(enc: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0;
-    let osize = varint(enc, &mut pos)? as usize;
-    let csize = varint(enc, &mut pos)? as usize;
-    if osize > 1 << 28 {
+    let osize = varint(enc, &mut pos)?;
+    let csize = varint(enc, &mut pos)?;
+    if osize > MAX_ICC_SIZE as u64 {
         return Err(invalid());
     }
+    let osize = osize as usize;
+    let csize = usize::try_from(csize).map_err(|_| invalid())?;
     let mut cpos = pos;
     let cend = cpos.checked_add(csize).filter(|&e| e <= enc.len()).ok_or_else(invalid)?;
     let mut dpos = cend;
-    let mut out: Vec<u8> = Vec::with_capacity(osize);
+    let mut out: Vec<u8> = Vec::with_capacity(osize.min(65_536));
     // Header.
     let mut header = [0u8; 128];
     header[0..4].copy_from_slice(&(osize as u32).to_be_bytes());

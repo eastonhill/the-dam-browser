@@ -331,4 +331,19 @@ mod tests {
             assert!(max <= 1.0, "{name}: max difference {max} / 65535");
         }
     }
+
+    #[test]
+    fn icc_lz77_bomb_rejected_quickly() {
+        // 38-byte codestream found by fuzz_image (timeout-8e3ec2a66a3380fc871cf67cf7ab187584c251b1):
+        // declares a huge compressed ICC size and loops through LZ77/0-bit ANS symbols.
+        const BOMB: &[u8] = &[
+            0xff, 0x0a, 0x13, 0x11, 0x0a, 0xff, 0xc4, 0x00, 0xff, 0xc4, 0x00, 0x13, 0x11, 0x0a, 0xff, 0xc4, 0xc4, 0x00,
+            0x00, 0x13, 0x11, 0x0a, 0xff, 0x00, 0x13, 0xff, 0xff, 0x00, 0x13, 0xff, 0x0a, 0x0a, 0x11, 0xff, 0xff, 0x00,
+            0x00, 0x0c,
+        ];
+        let t0 = std::time::Instant::now();
+        assert!(crate::decode(BOMB).is_err());
+        assert!(crate::decode_animation(BOMB).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t0.elapsed());
+    }
 }

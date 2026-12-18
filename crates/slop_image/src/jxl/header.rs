@@ -786,6 +786,11 @@ pub(crate) fn read_toc(br: &mut BitReader, f: &FrameHeader) -> Result<Toc> {
         return Err(ImageError::Unsupported("JPEG XL: too many sections"));
     }
     let entries = entries as usize;
+    // Each TOC size entry consumes at least 12 bits (2-bit selector + 10-bit
+    // size), so reject truncated streams before allocating permutation/TOC vecs.
+    if entries.saturating_mul(12) > br.remaining_bits() {
+        return Err(ImageError::Truncated);
+    }
     let permutation = if br.bit() {
         let h = super::entropy::Histograms::read(br, 8)?;
         let mut dec = h.decoder(br)?;

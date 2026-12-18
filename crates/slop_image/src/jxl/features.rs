@@ -107,18 +107,23 @@ impl Patches {
         let nec = img.extra.len();
         for patch in &self.patches {
             let src = refs.frames[patch.reference].as_ref().ok_or(invalid("JPEG XL: patch from a missing frame"))?;
-            if patch.x0 + patch.w > src.w || patch.y0 + patch.h > src.h {
+            if patch.x0.checked_add(patch.w).is_none_or(|e| e > src.w)
+                || patch.y0.checked_add(patch.h).is_none_or(|e| e > src.h)
+            {
                 return Err(invalid("JPEG XL: patch outside its reference frame"));
             }
             for (px, py, blends) in &patch.at {
                 let (px, py) = (*px as usize, *py as usize);
+                if px >= p.w || py >= p.h {
+                    continue;
+                }
                 for dy in 0..patch.h {
-                    let y = py + dy;
+                    let Some(y) = py.checked_add(dy) else { break };
                     if y >= p.h {
                         break;
                     }
                     for dx in 0..patch.w {
-                        let x = px + dx;
+                        let Some(x) = px.checked_add(dx) else { break };
                         if x >= p.w {
                             break;
                         }
@@ -187,7 +192,7 @@ impl Splines {
         if num > (area / 4).clamp(1, 1 << 20) {
             return Err(invalid("JPEG XL: too many splines"));
         }
-        let mut starts = Vec::with_capacity(num);
+        let mut starts = Vec::with_capacity(num.min(4096));
         let (mut lx, mut ly) = (0i64, 0i64);
         for i in 0..num {
             let (x, y) = (dec.read(br, 1), dec.read(br, 1));
@@ -195,15 +200,18 @@ impl Splines {
                 lx = i64::from(x);
                 ly = i64::from(y);
             } else {
-                lx += i64::from(unpack_signed(x));
-                ly += i64::from(unpack_signed(y));
+                lx = lx.wrapping_add(i64::from(unpack_signed(x)));
+                ly = ly.wrapping_add(i64::from(unpack_signed(y)));
+            }
+            if br.overrun() {
+                return Err(ImageError::Truncated);
             }
             starts.push((lx, ly));
         }
         let qa = unpack_signed(dec.read(br, 0)) as f32;
         let inv_qa = if qa >= 0.0 { 1.0 / (1.0 + qa / 8.0) } else { 1.0 - qa / 8.0 };
         const CHANNEL_WEIGHT: [f32; 4] = [0.0042, 0.075, 0.07, 0.3333];
-        let mut splines = Vec::with_capacity(num);
+        let mut splines = Vec::with_capacity(num.min(4096));
         let mut total_points = 0usize;
         for &(sx, sy) in &starts {
             let ncp = dec.read(br, 3) as usize;
