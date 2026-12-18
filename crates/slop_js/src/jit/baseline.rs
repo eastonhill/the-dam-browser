@@ -213,9 +213,11 @@ pub fn compile(
         a.push(r);
     }
     a.sub_r_imm32(Reg::Rsp, FRAME_BYTES);
+    // Copy `ctx` from `C_ARG_REGS[0]` BEFORE zeroing `rcx`: on Windows x64,
+    // `C_ARG_REGS[0]` IS `rcx`, so zeroing `rcx` first would null out `R_CTX`!
+    a.mov_rr(R_CTX, C_ARG_REGS[0]);
     a.xor32_rr(Reg::Rcx, Reg::Rcx);
     a.mov_mr(Mem::Base(Reg::Rsp, T2_FAIL_MASK_OFF), Reg::Rcx);
-    a.mov_rr(R_CTX, C_ARG_REGS[0]);
     a.mov_rm(R_REGS, Mem::Base(R_CTX, CTX_OFF_REGS_PTR));
     a.mov_rm(R_VPTR, Mem::Base(R_CTX, CTX_OFF_VAL_PTR));
     a.mov_rm(R_VLEN, Mem::Base(R_CTX, CTX_OFF_VAL_LEN));

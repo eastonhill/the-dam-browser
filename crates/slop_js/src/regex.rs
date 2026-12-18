@@ -3752,7 +3752,9 @@ mod tests {
         // An empty body with captures and a huge minimum just runs out of budget.
         assert_eq!(re("(){4000000000}", "").match_at(&inp, 0), Err(MatchError::StepLimit));
         if !cfg!(debug_assertions) {
-            assert!(start.elapsed().as_secs_f64() < 4.0, "{:?}", start.elapsed());
+            // Unbounded backtracking on 36 'a's takes 2^36 steps (hours); allow headroom
+            // for loaded CI VMs running tests in parallel (was 4s, hit 7.8s on GitHub Actions).
+            assert!(start.elapsed().as_secs_f64() < 20.0, "{:?}", start.elapsed());
         }
     }
 

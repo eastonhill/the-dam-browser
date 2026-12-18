@@ -13894,10 +13894,10 @@ mod tests {
     /// transition ends, for the events scripts wait for.
     #[test]
     fn the_timeline_reports_animations_and_transitions_ending() {
-        let html = "<style>@keyframes p { from { opacity: 0 } to { opacity: 1 } } #a { animation: p 30ms } #t { transition: opacity 30ms; opacity: 1 } #t.off { opacity: 0 }</style><div id=a>a</div><div id=t>t</div>";
+        let html = "<style>@keyframes p { from { opacity: 0 } to { opacity: 1 } } #a { animation: p 200ms } #t { transition: opacity 200ms; opacity: 1 } #t.off { opacity: 0 }</style><div id=a>a</div><div id=t>t</div>";
         let mut page = Page::from_html(Url::parse("http://example.com/").unwrap(), html);
-        *page.timeline.borrow_mut() = Some((Instant::now(), slop_style::Animations::new()));
         let mut fonts = FontLibrary::new();
+        *page.timeline.borrow_mut() = Some((Instant::now(), slop_style::Animations::new()));
         let events = |page: &Page| page.timeline.borrow_mut().as_mut().unwrap().1.take_events().into_iter().map(|e| format!("{} {}", e.kind, e.name)).collect::<Vec<_>>();
         page.render(&mut fonts, 800.0, 600.0, 1.0, None);
         assert_eq!(events(&page), ["animationstart p"]);
@@ -13906,7 +13906,7 @@ mod tests {
         page.render(&mut fonts, 800.0, 600.0, 1.0, None);
         assert!(page.animating());
         assert_eq!(events(&page), ["transitionrun opacity", "transitionstart opacity"]);
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(280));
         page.render(&mut fonts, 800.0, 600.0, 1.0, None);
         let mut ended = events(&page);
         ended.sort();

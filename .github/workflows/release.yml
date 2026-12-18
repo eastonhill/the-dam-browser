@@ -44,6 +44,9 @@ jobs:
         run: |
           ./target/release/slopbrowse --version
           SLOP_NO_JS=1 ./target/release/slopbrowse --dump "data:text/html,<h1>ok</h1>"
+          out=$(SLOP_JIT_THRESHOLD=1 ./target/release/slopbrowse --dump "data:text/html,<p id=x></p><script>function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;}document.getElementById('x').textContent='jit:'+sum(2000);</script>")
+          echo "$out"
+          echo "$out" | grep -q "jit:1999000"
 
       - name: Package tarball + checksum
         shell: bash
@@ -96,6 +99,11 @@ jobs:
           .\target\release\slopbrowse.exe --version
           $env:SLOP_NO_JS = "1"
           .\target\release\slopbrowse.exe --dump "data:text/html,<h1>ok</h1>"
+          Remove-Item Env:SLOP_NO_JS -ErrorAction SilentlyContinue
+          $env:SLOP_JIT_THRESHOLD = "1"
+          $out = .\target\release\slopbrowse.exe --dump "data:text/html,<p id=x></p><script>function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;}document.getElementById('x').textContent='jit:'+sum(2000);</script>"
+          Write-Output $out
+          if ($out -notmatch "jit:1999000") { throw "JS/JIT smoke test failed: $out" }
 
       - name: Package zip + checksum
         shell: pwsh

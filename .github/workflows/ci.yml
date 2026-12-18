@@ -37,6 +37,12 @@ jobs:
           -p slop_brotli
           -p slop_adblock
           -p slop_ipc
+          -p slop_js
+
+      - name: Run JS JIT tests (forced JIT)
+        env:
+          SLOP_JIT_THRESHOLD: "1"
+        run: cargo test -p slop_js --test jit
 
       - name: Run browser UI & profile unit tests
         run: >
