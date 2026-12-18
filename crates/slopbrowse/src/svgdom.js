@@ -2849,7 +2849,12 @@ Object.defineProperty(globalThis, '__svgDomModule', {
             if (name === 'rect') {
               const x = lengthOf(el, 'x', 'x') || 0, y = lengthOf(el, 'y', 'y') || 0;
               const w = lengthOf(el, 'width', 'x') || 0, h = lengthOf(el, 'height', 'y') || 0;
-              if (!(w > 0 && h > 0)) return null;
+              if (!(w > 0 && h > 0)) {
+                if (!top) return null;
+                const ww = w > 0 ? w : 0, hh = h > 0 ? h : 0;
+                const zb = [x, y, x + ww, y + hh];
+                return m ? transformBoxAxisAligned(zb, m) : zb;
+              }
               lb = [x, y, x + w, y + h];
             } else {
               const cx = lengthOf(el, 'cx', 'x') || 0, cy = lengthOf(el, 'cy', 'y') || 0;
@@ -2862,7 +2867,11 @@ Object.defineProperty(globalThis, '__svgDomModule', {
                 if (rx === null) rx = ry; if (ry === null) ry = rx;
                 rx = rx || 0; ry = ry || 0;
               }
-              if (!(rx > 0 && ry > 0)) return null;
+              if (!(rx > 0 && ry > 0)) {
+                if (!top) return null;
+                const zb = [cx, cy, cx, cy];
+                return m ? transformBoxAxisAligned(zb, m) : zb;
+              }
               lb = [cx - rx, cy - ry, cx + rx, cy + ry];
             }
             if (options.stroke) {
