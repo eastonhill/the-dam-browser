@@ -28345,13 +28345,21 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       return d.matches;
     }
   }
+  const mqlSerializeCache = new Map();
   class MediaQueryList extends EventTarget {
     constructor() {
       if (arguments[0] !== MQL_TOKEN) throw new TypeError('Illegal constructor');
       super();
       validMql.add(this);
       this._seq = ++mqlSeq;
-      this._media = serializeMediaQueryList(arguments[1]);
+      const raw = String(arguments[1]);
+      let ser = mqlSerializeCache.get(raw);
+      if (ser === undefined) {
+        ser = serializeMediaQueryList(raw);
+        if (mqlSerializeCache.size >= 256) mqlSerializeCache.clear();
+        mqlSerializeCache.set(raw, ser);
+      }
+      this._media = ser;
       this._viewport = arguments[2];
     }
     get media() {

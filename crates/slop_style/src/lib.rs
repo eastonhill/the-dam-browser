@@ -13879,7 +13879,7 @@ fn restyle_subtrees_prepared(
                     if doc.element(anc).is_some() {
                         match map.nodes[anc].as_ref() {
                             Some(s) => {
-                                if s.display == Display::None {
+                                if s.display == Display::None && s.table_column == 0 {
                                     anc_hidden = true;
                                 }
                                 if s.container {
@@ -13969,7 +13969,7 @@ fn restyle_subtrees_prepared(
 
             if doc.is_shadow_root(el) {
                 let host = doc.parent(el).unwrap_or(Document::ROOT);
-                let host_hidden = local_hidden.get(&host).copied().unwrap_or_else(|| map.nodes[host].as_ref().is_none_or(|s| s.display == Display::None));
+                let host_hidden = local_hidden.get(&host).copied().unwrap_or_else(|| map.nodes[host].as_ref().is_none_or(|s| s.display == Display::None && s.table_column == 0));
                 let host_container = local_container.get(&host).copied().unwrap_or(root_in_container) || map.nodes[host].as_ref().is_some_and(|s| s.container);
                 map.nodes[el] = map.nodes[host].clone();
                 local_hidden.insert(el, host_hidden);
@@ -14117,7 +14117,7 @@ fn restyle_subtrees_prepared(
                     layout_changed = true;
                 }
                 ancestors.push(doc, el, &index.doc);
-                local_hidden.insert(el, shared.display == Display::None);
+                local_hidden.insert(el, shared.display == Display::None && shared.table_column == 0);
                 if any_pseudos_in_map {
                     map.clear_pseudos(el);
                 }
@@ -14363,7 +14363,7 @@ fn restyle_subtrees_prepared(
                 {
                     layout_changed = true;
                 }
-                local_hidden.insert(el, shared.display == Display::None);
+                local_hidden.insert(el, shared.display == Display::None && shared.table_column == 0);
                 if any_pseudos_in_map {
                     map.clear_pseudos(el);
                 }
@@ -14456,7 +14456,7 @@ fn restyle_subtrees_prepared(
                     map.has_counters = true;
                     return None;
                 }
-                local_hidden.insert(el, style.display == Display::None);
+                local_hidden.insert(el, style.display == Display::None && style.table_column == 0);
                 if parent_style.legacy_box && parent_style.display != Display::None {
                     style.align_self = None;
                     style.align_self_safe = false;
