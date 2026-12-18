@@ -4604,6 +4604,56 @@ impl Canvas2D {
                             }
                         }
                     }
+                    Composite::ColorDodge | Composite::ColorBurn | Composite::SoftLight => {
+                        if sa >= 1.0 - 1e-6 {
+                            let mut lut = [[0u8; 256]; 3];
+                            for c in 0..3 {
+                                let cs = src[c].clamp(0.0, 1.0);
+                                for b_i in 0..256 {
+                                    let cb = b_i as f32 / 255.0;
+                                    let out = match brush.op {
+                                        Composite::ColorDodge => {
+                                            if cb == 0.0 { 0.0 } else if cs >= 1.0 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
+                                        }
+                                        Composite::ColorBurn => {
+                                            if cb >= 1.0 { 1.0 } else if cs == 0.0 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
+                                        }
+                                        _ => {
+                                            if cs <= 0.5 {
+                                                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                                            } else {
+                                                let dv = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { cb.sqrt() };
+                                                cb + (2.0 * cs - 1.0) * (dv - cb)
+                                            }
+                                        }
+                                    };
+                                    lut[c][b_i] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                }
+                            }
+                            let [lut_r, lut_g, lut_b] = &lut;
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                for px in ix0..ix1 {
+                                    let idx = row + px * 4;
+                                    if rgba[idx + 3] == 255 {
+                                        rgba[idx] = lut_r[rgba[idx] as usize];
+                                        rgba[idx + 1] = lut_g[rgba[idx + 1] as usize];
+                                        rgba[idx + 2] = lut_b[rgba[idx + 2] as usize];
+                                    } else {
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, brush.op);
+                                    }
+                                }
+                            }
+                        } else {
+                            for py in iy0..iy1 {
+                                let row = py * w * 4;
+                                for px in ix0..ix1 {
+                                    let idx = row + px * 4;
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, brush.op);
+                                }
+                            }
+                        }
+                    }
                     op => {
                         for py in iy0..iy1 {
                             let row = py * w * 4;

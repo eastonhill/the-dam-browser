@@ -5540,6 +5540,15 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const sc = this._sc, so = this._so, ec = this._ec, eo = this._eo;
       if (sc === ec && isCharData(sc)) { sc.replaceData(so, eo - so, ''); return; }
       if (sc === ec && sc._id !== undefined) {
+        if (liveRanges.size <= 1 && !hasActiveSelection && !(domSlowNoDocs & ~hasRanges)
+            && !fullscreenEl && !hasPendingScripts && !nodeDocs.size && !dom.inTemplate(sc._id)) {
+          const res = dom.moveRangeChildren(sc._id, so, eo, dom.createFragment());
+          if (res === 1) {
+            if (focusedElement && !focusedElement.isConnected) clearFocusForFixup();
+            this._eo = so;
+            return;
+          }
+        }
         const ids = dom.children(sc._id);
         const end = Math.min(eo, ids.length);
         const remove = [];
