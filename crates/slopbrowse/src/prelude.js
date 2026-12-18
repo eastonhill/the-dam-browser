@@ -1581,8 +1581,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       slotChangeQueued = true;
       queueMicrotask(() => {
         slotChangeQueued = false;
+        const dirtyRoots = Array.from(slotCacheDirtyRoots);
+        slotCacheDirtyRoots.clear();
         const list = Array.from(signaledSlots);
         signaledSlots.clear();
+        for (const rid of dirtyRoots) syncShadowSlotCache(rid);
         for (const s of list) s.dispatchEvent(new Event('slotchange', { bubbles: true, composed: false }));
       });
     }
@@ -1597,10 +1600,59 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
     }
   }
+  const slotCacheDirtyRoots = new Set();
+  function syncShadowSlotCache(rootId) {
+    if (rootId == null || !dom.isShadowRoot(rootId)) return;
+    const slotIds = dom.query(rootId, 'slot', true);
+    if (!slotIds.length) return;
+    const root = wrap(rootId);
+    if (root.slotAssignment === 'manual') {
+      for (let i = 0; i < slotIds.length; i++) {
+        const slot = wrap(slotIds[i]);
+        slotCache.set(slot, assignedTo(slot));
+      }
+      return;
+    }
+    const firstByName = new Map();
+    const bySlot = new Map();
+    for (let i = 0; i < slotIds.length; i++) {
+      const sid = slotIds[i];
+      const name = dom.getAttrNS(sid, null, 'name') || '';
+      if (!firstByName.has(name)) firstByName.set(name, sid);
+      bySlot.set(sid, []);
+    }
+    const hostId = dom.parent(rootId);
+    if (hostId != null) {
+      const kids = dom.children(hostId);
+      for (let i = 0; i < kids.length; i++) {
+        const cid = kids[i];
+        const k = dom.kind(cid);
+        if (k !== 1 && k !== 3) continue;
+        const sname = k === 1 ? (dom.getAttrNS(cid, null, 'slot') || '') : '';
+        const sid = firstByName.get(sname);
+        if (sid !== undefined) bySlot.get(sid).push(wrap(cid));
+      }
+    }
+    for (let i = 0; i < slotIds.length; i++) {
+      const sid = slotIds[i];
+      slotCache.set(wrap(sid), bySlot.get(sid));
+    }
+  }
   function checkShadowSlots(rootId) {
     if (rootId == null || !dom.isShadowRoot(rootId)) return;
     const slotIds = dom.query(rootId, 'slot', true);
     if (!slotIds.length) return;
+    // Fast path: if every slot in this shadow root is already queued for a
+    // slotchange microtask in the current turn, defer slotCache refresh until
+    // the microtask runs (avoids O(N^2) child scans during bulk host inserts).
+    let allSignaled = true;
+    for (let i = 0; i < slotIds.length; i++) {
+      if (!signaledSlots.has(wrap(slotIds[i]))) { allSignaled = false; break; }
+    }
+    if (allSignaled) {
+      slotCacheDirtyRoots.add(rootId);
+      return;
+    }
     const root = wrap(rootId);
     if (root.slotAssignment === 'manual') {
       for (let i = 0; i < slotIds.length; i++) {
@@ -12453,7 +12505,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     for (const slot of root.querySelectorAll('slot')) if ((slot.getAttribute('name') || '') === name) return slot;
     return null;
   };
-  const assignedTo = slot => {
+  let slotManualVer = 0;
+  const assignedToRaw = slot => {
     const rootId = dom.root(slot._id);
     if (!dom.isShadowRoot(rootId)) return [];
     const root = wrap(rootId);
@@ -12485,9 +12538,25 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     return out;
   };
+  const assignedTo = slot => {
+    const dv = host.domVersion();
+    if (slot._asgVer === dv && slot._asgManVer === slotManualVer && slot._asgCache) {
+      return slot._asgCache.slice();
+    }
+    const res = assignedToRaw(slot);
+    slot._asgVer = dv;
+    slot._asgManVer = slotManualVer;
+    slot._asgCache = res;
+    slot._fltCache = null;
+    return res.slice();
+  };
   // "Find flattened slotables": slots among them give theirs, and an
   // empty slot its own children.
   const flattened = slot => {
+    const dv = host.domVersion();
+    if (slot._asgVer === dv && slot._asgManVer === slotManualVer && slot._fltCache) {
+      return slot._fltCache.slice();
+    }
     if (!(slot.getRootNode() instanceof ShadowRoot)) return [];
     let nodes = assignedTo(slot);
     if (!nodes.length) nodes = Array.from(slot.childNodes).filter(n => n.nodeType === 1 || n.nodeType === 3);
@@ -12496,7 +12565,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (n.nodeType === 1 && n.localName === 'slot' && n.namespaceURI === HTML_NS && n.getRootNode() instanceof ShadowRoot) out.push(...flattened(n));
       else out.push(n);
     }
-    return out;
+    slot._asgVer = dv;
+    slot._asgManVer = slotManualVer;
+    slot._fltCache = out;
+    return out.slice();
   };
   // A script made by a script is async until told otherwise ("force async").
   global.HTMLScriptElement.supports = type => type === 'classic' || type === 'module' || type === 'importmap';
@@ -12539,6 +12611,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         next.push(n);
       }
       this._manualNodes = next;
+      slotManualVer++;
       for (const r of affectedRoots) checkShadowSlots(r._id);
     },
   });

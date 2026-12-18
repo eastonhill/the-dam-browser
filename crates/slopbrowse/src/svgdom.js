@@ -2493,7 +2493,7 @@ Object.defineProperty(globalThis, '__svgDomModule', {
       for (let n = el.parentElement; n && n.namespaceURI === SVG_NS; n = n.parentElement) {
         if (n.localName === 'svg') {
           outer = n;
-          if (!screen) { const size = svgSize(n); return mul(viewBoxTransform(n, size[0], size[1]), m); }
+          if (!screen) return mul(svgTransform(n), m);
           m = mul(svgTransform(n), m);
           if (!ownerSvg(n)) break;
           m = mul(ownTransform(n), m);

@@ -4437,6 +4437,81 @@ impl Canvas2D {
             self.mark_dirty();
             return true;
         }
+        // Direct CPU clip-mask fast path for solid-color SourceOver fillRect:
+        // avoids allocating and rasterizing a second full-canvas Mask.
+        if let Some(clip_mask) = self.state.clip.clone()
+            && let Paint::Color(src) = &brush.paint
+        {
+            let sa = (src[3] * brush.alpha).clamp(0.0, 1.0);
+            if !(sa > 0.0) {
+                return true;
+            }
+            self.ensure_cpu();
+            self.cpu_dirty_for_gpu = true;
+            self.gpu_clear_first = false;
+            let (w, h) = (self.width(), self.height());
+            let cx0 = ax0.max(0.0).min(w as f32);
+            let cy0 = ay0.max(0.0).min(h as f32);
+            let cx1 = ax1.max(0.0).min(w as f32);
+            let cy1 = ay1.max(0.0).min(h as f32);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                return true;
+            }
+            let fx0 = (cx0.floor() as usize).min(w);
+            let fy0 = (cy0.floor() as usize).min(h);
+            let fx1 = (cx1.ceil() as usize).min(w);
+            let fy1 = (cy1.ceil() as usize).min(h);
+            let ix0 = (cx0.ceil() as usize).min(fx1);
+            let iy0 = (cy0.ceil() as usize).min(fy1);
+            let ix1 = (cx1.floor() as usize).max(ix0).min(fx1);
+            let iy1 = (cy1.floor() as usize).max(iy0).min(fy1);
+            let sr8 = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let sg8 = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let sb8 = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let opaque_src = sa >= 1.0 - 1e-6;
+            let rgba = &mut self.image.rgba;
+            for py in fy0..fy1 {
+                let full_y = py >= iy0 && py < iy1;
+                let cy_cov = if full_y {
+                    1.0
+                } else {
+                    let pf_y = py as f32;
+                    (cy1.min(pf_y + 1.0) - cy0.max(pf_y)).clamp(0.0, 1.0)
+                };
+                if !(cy_cov > 0.0) {
+                    continue;
+                }
+                let mask_row = py * w;
+                let row = mask_row * 4;
+                for px in fx0..fx1 {
+                    let m = clip_mask[mask_row + px];
+                    if !(m > 0.0) {
+                        continue;
+                    }
+                    let full_x = full_y && px >= ix0 && px < ix1;
+                    let idx = row + px * 4;
+                    if full_x && opaque_src && m >= 1.0 - 1e-6 {
+                        rgba[idx] = sr8;
+                        rgba[idx + 1] = sg8;
+                        rgba[idx + 2] = sb8;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        let cx_cov = if full_x {
+                            1.0
+                        } else {
+                            let pf_x = px as f32;
+                            (cx1.min(pf_x + 1.0) - cx0.max(pf_x)).clamp(0.0, 1.0)
+                        };
+                        let cov = m * cx_cov * cy_cov;
+                        if cov > 0.0 {
+                            composite(&mut rgba[idx..idx + 4], *src, brush.alpha * cov, 1.0, Composite::SourceOver);
+                        }
+                    }
+                }
+            }
+            self.mark_dirty();
+            return true;
+        }
         // Analytical rounded-rect / circle clip fast path for solid-color fillRect:
         // evaluate SDF inline over the clamped intersection with zero heap allocation.
         if self.state.clip.is_none()
