@@ -6233,6 +6233,11 @@ impl StyleMap {
         self.list_item_values.get(&node).copied().unwrap_or(0)
     }
 
+    /// Measured size-container boxes `(width, height)` from the last layout pass.
+    pub fn container_sizes(&self) -> &HashMap<NodeId, (f32, f32)> {
+        &self.container_sizes
+    }
+
     /// A copy of the map with some elements' styles replaced (anchor
     /// positioning lays out again with its resolved styles).
     pub fn with_overrides(&self, overrides: &HashMap<NodeId, Rc<ComputedStyle>>) -> StyleMap {

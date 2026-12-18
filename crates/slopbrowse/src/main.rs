@@ -4433,8 +4433,9 @@ enum PageEvent {
     /// Enter in a text field: submit its form.
     Submit(slop_html::NodeId),
     Resized(f32, f32),
-    /// The window laid the page out: DOM version, node count, element boxes, and hit-test snapshot.
-    Geometry(u64, usize, HashMap<slop_html::NodeId, [f32; 4]>, slop_layout::HitLayout),
+    /// The window laid the page out: DOM version, node count, element boxes,
+    /// hit-test snapshot, and measured query-container sizes.
+    Geometry(u64, usize, HashMap<slop_html::NodeId, [f32; 4]>, slop_layout::HitLayout, HashMap<slop_html::NodeId, (f32, f32)>),
     /// A paint-only DOM update preserved exact layout geometry at `(dom_version, node_count)`.
     GeometryVersion(u64, usize),
     /// The page scrolled to this position.
@@ -4636,11 +4637,12 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
                 while let Some(next) = queued.pop_front() {
                     match (&mut *cur, next) {
                         (PageEvent::Scrolled(y), PageEvent::Scrolled(ny)) => *y = ny,
-                        (PageEvent::Geometry(v, n, b, h), PageEvent::Geometry(nv, nn, nb, nh)) => {
+                        (PageEvent::Geometry(v, n, b, h, c), PageEvent::Geometry(nv, nn, nb, nh, nc)) => {
                             *v = nv;
                             *n = nn;
                             *b = nb;
                             *h = nh;
+                            *c = nc;
                         }
                         (PageEvent::GeometryVersion(v, n), PageEvent::GeometryVersion(nv, nn)) => {
                             *v = nv;
@@ -4816,7 +4818,9 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
                     None => {}
                 }
             }
-            Ok(PageEvent::Geometry(ver, nodes, boxes, hit)) => host.set_geometry_versioned_with_hit(ver, nodes, boxes, Some(hit)),
+            Ok(PageEvent::Geometry(ver, nodes, boxes, hit, containers)) => {
+                host.set_geometry_versioned_with_containers(ver, nodes, boxes, Some(hit), Some(containers));
+            }
             Ok(PageEvent::GeometryVersion(ver, nodes)) => host.advance_geometry_version(ver, nodes),
             Ok(PageEvent::Scrolled(y)) => {
                 scrolled_to = y;
@@ -11511,6 +11515,7 @@ impl App {
                         page.dom.nodes.len(),
                         script::element_boxes(&layout, self.scroll_y),
                         layout.hit_layout(),
+                        layout.styles.as_ref().map(|s| s.container_sizes().clone()).unwrap_or_default(),
                     ));
                     let _ = events.send(PageEvent::Scrollers(layout.scrollers.clone(), overflow_extents(&layout), ScrollOffset::new(layout.width, layout.height)));
                     // And about the animations and transitions that began or ended.

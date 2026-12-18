@@ -3231,6 +3231,7 @@ impl RendererState {
                                     page.dom.nodes.len(),
                                     script::element_boxes(old_layout, self.scroll_y),
                                     old_layout.hit_layout(),
+                                    self.container_sizes.2.clone(),
                                 )
                             } else {
                                 PageEvent::GeometryVersion(page.dom_version, page.dom.nodes.len())
@@ -3285,6 +3286,7 @@ impl RendererState {
                             page.dom.nodes.len(),
                             script::element_boxes(&layout, self.scroll_y),
                             layout.hit_layout(),
+                            self.container_sizes.2.clone(),
                         ));
                         let _ = self.send_page_event(PageEvent::Scrollers(
                             layout.scrollers.clone(),
@@ -5497,11 +5499,15 @@ fn serve_renderer_scripts(
                 while let Some(next) = queued.pop_front() {
                     match (&mut *cur, next) {
                         (RendererScriptEvent::Page(PageEvent::Scrolled(y)), RendererScriptEvent::Page(PageEvent::Scrolled(ny))) => *y = ny,
-                        (RendererScriptEvent::Page(PageEvent::Geometry(v, n, b, h)), RendererScriptEvent::Page(PageEvent::Geometry(nv, nn, nb, nh))) => {
+                        (
+                            RendererScriptEvent::Page(PageEvent::Geometry(v, n, b, h, c)),
+                            RendererScriptEvent::Page(PageEvent::Geometry(nv, nn, nb, nh, nc)),
+                        ) => {
                             *v = nv;
                             *n = nn;
                             *b = nb;
                             *h = nh;
+                            *c = nc;
                         }
                         (RendererScriptEvent::Page(PageEvent::GeometryVersion(v, n)), RendererScriptEvent::Page(PageEvent::GeometryVersion(nv, nn))) => {
                             *v = nv;
@@ -5710,8 +5716,8 @@ fn serve_renderer_scripts(
                     None => {}
                 }
             }
-            Ok(RendererScriptEvent::Page(PageEvent::Geometry(ver, nodes, boxes, hit))) => {
-                host.set_geometry_versioned_with_hit(ver, nodes, boxes, Some(hit));
+            Ok(RendererScriptEvent::Page(PageEvent::Geometry(ver, nodes, boxes, hit, containers))) => {
+                host.set_geometry_versioned_with_containers(ver, nodes, boxes, Some(hit), Some(containers));
             }
             Ok(RendererScriptEvent::Page(PageEvent::GeometryVersion(ver, nodes))) => {
                 host.advance_geometry_version(ver, nodes);

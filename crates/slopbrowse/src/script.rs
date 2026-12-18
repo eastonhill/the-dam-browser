@@ -3953,6 +3953,48 @@ impl State {
         });
     }
 
+    /// Whether `id` is inside a size query container (or has an unstyled
+    /// ancestor that may be one) whose laid-out size may have changed since
+    /// the last layout.
+    fn needs_container_query_layout(&self, id: NodeId) -> bool {
+        if self.geometry_fresh.get() {
+            return false;
+        }
+        let dom = self.dom.borrow();
+        let last = self.last_styles.borrow();
+        let ctrs = self.container_sizes.borrow();
+        let mut cur = dom.flat_parent(id);
+        let mut in_or_pending_container = false;
+        let mut container_unmeasured = false;
+        while let Some(anc) = cur {
+            if anc == Document::ROOT {
+                break;
+            }
+            if dom.element(anc).is_some() {
+                match last.as_ref().and_then(|m| m.get(anc)).and_then(|s| s.as_ref()) {
+                    Some(s) if s.container => {
+                        in_or_pending_container = true;
+                        if !ctrs.contains_key(&anc) {
+                            container_unmeasured = true;
+                        }
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        in_or_pending_container = true;
+                        container_unmeasured = true;
+                        break;
+                    }
+                }
+            }
+            cur = dom.flat_parent(anc);
+        }
+        drop(ctrs);
+        drop(last);
+        drop(dom);
+        in_or_pending_container && (container_unmeasured || self.may_have_changed(id))
+    }
+
     /// Make `geometry` describe the current DOM, laying the page out here if
     /// needed (a forced reflow, as browsers do when scripts measure).
     fn ensure_geometry(&self) {
@@ -4096,12 +4138,14 @@ impl State {
         }
         self.last_forced_layout.set(Some(Instant::now()));
         self.changed_roots.borrow_mut().clear();
+        let mut fonts = self.fonts.borrow_mut();
+        // Warm one-time system font discovery before timing the layout pass so
+        // cold font initialization does not inflate `last_layout` / cooldowns.
+        let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
         let started = Instant::now();
         let dom = self.dom.borrow();
         let (width, height) = self.viewport.get();
         let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
-        let mut fonts = self.fonts.borrow_mut();
-        let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
         let can_skip_layout = !self.layout_struct_dirty.get()
             && self.hit_layout.borrow().is_some()
             && self.canvas_images.borrow().len() == self.layout_canvas_images.get();
@@ -5657,7 +5701,13 @@ impl State {
                 || self.last_styles.borrow().is_none()
                 || !matches!(*self.style_dirty.borrow(), StyleDirty::Clean))
         {
-            self.ensure_geometry_of(id);
+            if self.needs_container_query_layout(id) && self.touched_layout_allowed() {
+                let started = Instant::now();
+                self.ensure_geometry_inner(false, true);
+                self.count_touched_layout(started.elapsed());
+            } else {
+                self.ensure_geometry_of(id);
+            }
         }
         let anims_active = self.headless_animations.borrow().as_ref().is_some_and(|a| a.is_active());
         let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|_| {
@@ -9352,6 +9402,21 @@ impl ScriptHost {
         boxes: std::collections::HashMap<NodeId, [f32; 4]>,
         hit: Option<slop_layout::HitLayout>,
     ) {
+        self.set_geometry_versioned_with_containers(version, laid_out_nodes, boxes, hit, None);
+    }
+
+    /// Like [`Self::set_geometry_versioned_with_hit`], also syncing the
+    /// renderer's measured query-container sizes so `getComputedStyle()` inside
+    /// `@container` rules never evaluates against stale sizes when the
+    /// renderer's layout already satisfied `geometry_fresh`.
+    pub fn set_geometry_versioned_with_containers(
+        &mut self,
+        version: u64,
+        laid_out_nodes: usize,
+        boxes: std::collections::HashMap<NodeId, [f32; 4]>,
+        hit: Option<slop_layout::HitLayout>,
+        containers: Option<std::collections::HashMap<NodeId, (f32, f32)>>,
+    ) {
         let prev_version = self.state.geometry_version.get();
         let prev_count = self.state.geometry_count.get();
         if prev_count > 0 && version < prev_version {
@@ -9372,6 +9437,39 @@ impl ScriptHost {
         self.state.geometry_own.set(false);
         self.state.geometry_version.set(version);
         self.state.geometry_count.set(prev_count + 1);
+        if let Some(next_containers) = containers {
+            let mut old = self.state.container_sizes.borrow_mut();
+            if *old != next_containers {
+                let mut changed_c: Vec<NodeId> = Vec::new();
+                for (&n, &sz) in &next_containers {
+                    if old.get(&n) != Some(&sz) {
+                        changed_c.push(n);
+                    }
+                }
+                for &n in old.keys() {
+                    if !next_containers.contains_key(&n) {
+                        changed_c.push(n);
+                    }
+                }
+                *old = next_containers;
+                drop(old);
+                self.state.styles.borrow_mut().clear();
+                if !changed_c.is_empty() {
+                    let mut d = self.state.style_dirty.borrow_mut();
+                    match &mut *d {
+                        StyleDirty::Clean => *d = StyleDirty::Subtrees(changed_c),
+                        StyleDirty::Subtrees(roots) => {
+                            for n in changed_c {
+                                if !roots.contains(&n) {
+                                    roots.push(n);
+                                }
+                            }
+                        }
+                        StyleDirty::Full => {}
+                    }
+                }
+            }
+        }
         let up_to_date = version == self.state.version.get();
         self.state.geometry_fresh.set(up_to_date);
         if up_to_date {
@@ -25209,6 +25307,50 @@ mod tests {
         let y = |id| snap.areas.iter().find(|area| area.node == id).unwrap().rect[1];
         assert_eq!((y(a), y(b)), (0.0, 100.0));
         assert_eq!(snap.snap([0.0, 0.0], now, crate::snap::Intent::Direction)[1], 100.0);
+    }
+
+    #[test]
+    fn window_geometry_updates_container_query_sizes() {
+        let mut h = host("<div id=g class=grid><div id=s class=shell><div id=i class=inner></div></div></div>");
+        let css = ".grid { display: grid; grid-template-columns: 200px; } \
+                   .grid.wide { grid-template-columns: 340px; } \
+                   .shell { container-type: inline-size; container-name: cardbox; } \
+                   .inner { display: flex; flex-direction: column; } \
+                   @container cardbox (min-width: 280px) { .inner { flex-direction: row; } }";
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        h.state.live.set(true);
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('i')).flexDirection").as_deref(), Some("column"));
+        h.run_script("document.getElementById('g').classList.add('wide');", "test.js", None);
+        let shell = h.dom().descendants(Document::ROOT).find(|&n| h.dom().attribute(n, "id") == Some("s")).unwrap();
+        let ver = h.state.version.get();
+        let count = h.dom().nodes.len();
+        // Renderer laid out the mutated DOM and sent fresh geometry + container sizes.
+        h.set_geometry_versioned_with_containers(
+            ver,
+            count,
+            std::collections::HashMap::from([(shell, [0.0, 0.0, 340.0, 40.0])]),
+            Some(Default::default()),
+            Some(std::collections::HashMap::from([(shell, (340.0, 0.0))])),
+        );
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('i')).flexDirection").as_deref(), Some("row"));
+    }
+
+    #[test]
+    fn heavy_live_container_query_measures_after_ancestor_class_change() {
+        let mut h = host("<div id=g class=grid><div id=s class=shell><div id=i class=inner></div></div></div>");
+        let css = ".grid { display: grid; grid-template-columns: 200px; } \
+                   .grid.wide { grid-template-columns: 340px; } \
+                   .shell { container-type: inline-size; container-name: cardbox; } \
+                   .inner { display: flex; flex-direction: column; } \
+                   @container cardbox (min-width: 280px) { .inner { flex-direction: row; } }";
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        h.state.live.set(true);
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('i')).flexDirection").as_deref(), Some("column"));
+        // Simulate heavy live page cooldown right after an earlier layout.
+        h.state.last_layout.set(Duration::from_millis(80));
+        h.state.last_forced_layout.set(Some(Instant::now()));
+        h.run_script("document.getElementById('g').classList.add('wide');", "test.js", None);
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('i')).flexDirection").as_deref(), Some("row"));
     }
 
     /// Snapping with the geometry the window laid out (the host does no
