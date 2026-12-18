@@ -709,6 +709,15 @@ impl Parser {
                         prelude.extend(self.component_value());
                     }
                     let selector = nest_selector(parent, &prelude, scope_amp);
+                    // Each comma-separated part of a nested selector gets its
+                    // own copy of `:is(parent)`, so `a{,{,{,{...` doubles the
+                    // selector at every level (found by fuzz_css: 50 bytes
+                    // took 4 GB). Past a size no real style sheet reaches,
+                    // drop the rule and everything nested in it.
+                    if values_size(&selector) > MAX_NESTED_SELECTOR {
+                        self.skip_block();
+                        continue;
+                    }
                     let (decls, nested) = self.style_block(&selector, None);
                     if let Ok(selectors) = parse_selector_list_ns(&selector, &self.ns) {
                         rules.push(Rule::Style(StyleRule { selectors, declarations: decls, starting_style: false }));
@@ -1029,6 +1038,19 @@ fn scope_end_selector(where_scope: &[ComponentValue], end: &[ComponentValue]) ->
         out.extend(replaced);
     }
     out
+}
+
+/// Largest expanded selector (in component values, counted through
+/// functions and blocks) a nested style rule may have. Five levels of three
+/// comma-separated selectors each come to a few thousand.
+const MAX_NESTED_SELECTOR: usize = 50_000;
+
+/// Component values in `values`, counting the insides of functions and blocks.
+fn values_size(values: &[ComponentValue]) -> usize {
+    values.iter().map(|v| match v {
+        ComponentValue::Function { values, .. } | ComponentValue::Block { values, .. } => 1 + values_size(values),
+        _ => 1,
+    }).sum()
 }
 
 /// A nested rule's selector made absolute: `&` stands for the parent
@@ -1693,6 +1715,21 @@ pub fn trim_whitespace(values: &mut Vec<ComponentValue>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_selector_lists_do_not_blow_up() {
+        // fuzz_css found `{,` repeated: every level doubled the expanded
+        // selector (24 levels ran out of 6 GB). Now it is cut off, fast.
+        let t = std::time::Instant::now();
+        let deep = format!("a{}{}", "{b,c".repeat(40), "}".repeat(40));
+        let _ = parse_stylesheet(&deep);
+        let _ = parse_stylesheet(&"{,".repeat(60));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "took {:?}", t.elapsed());
+        // Ordinary nesting still works: three levels of two selectors.
+        let sheet = parse_stylesheet("a, b { color: red; c, d { color: blue; e, f { color: green } } }");
+        let n = sheet.rules.iter().filter(|r| matches!(r, Rule::Style(_))).count();
+        assert_eq!(n, 3);
+    }
 
     #[test]
     fn rules_and_declarations() {
