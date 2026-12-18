@@ -17845,45 +17845,62 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const root = this.documentElement;
       if (!root) return [];
       if (dirtySheets.size) flushDirtySheets();
-      const hits = [];
-      let order = 0;
-      const walk = (el, inStackingZ, clipped) => {
-        if (!el || el.nodeType !== 1) return;
-        const disp = host.computedStyle(el._id, 'display');
-        if (disp === 'none') return;
-        const myOrder = order++;
-        const vis = host.computedStyle(el._id, 'visibility');
-        const pe = host.computedStyle(el._id, 'pointer-events');
-        const pos = host.computedStyle(el._id, 'position');
-        const tf = host.computedStyle(el._id, 'transform');
-        const positioned = pos !== 'static' || (tf && tf !== 'none');
-        const rawZ = host.computedStyle(el._id, 'z-index');
-        const parsedZ = rawZ && rawZ !== 'auto' ? parseInt(rawZ, 10) : NaN;
-        const hasZ = positioned && Number.isFinite(parsedZ);
-        const effZ = hasZ ? parsedZ : inStackingZ;
-        const layer = hasZ ? (parsedZ < 0 ? -1 : 2) : (positioned ? 1 : 0);
-        const isClipped = clipped && pos !== 'fixed';
-        let r = null;
-        let inside = false;
-        if (el !== root && disp !== 'contents') {
-          r = el.getBoundingClientRect();
-          inside = r.width > 0 && r.height > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-          if (inside && !isClipped && vis !== 'hidden' && vis !== 'collapse' && pe !== 'none') {
-            hits.push({ el, layer, z: effZ, order: myOrder });
+      const sc = host.scroll ? host.scroll() : [0, 0];
+      const cacheKey = host.domVersion() + ':' + sc[0] + ':' + sc[1] + ':' + vp[0] + ':' + vp[1];
+      let cached = this._efpCache;
+      if (!cached || cached.key !== cacheKey) {
+        const entries = [];
+        let order = 0;
+        const walk = (el, inStackingZ, cL, cT, cR, cB) => {
+          if (!el || el.nodeType !== 1) return;
+          const disp = host.computedStyle(el._id, 'display');
+          if (disp === 'none') return;
+          const myOrder = order++;
+          const vis = host.computedStyle(el._id, 'visibility');
+          const pe = host.computedStyle(el._id, 'pointer-events');
+          const pos = host.computedStyle(el._id, 'position');
+          const tf = host.computedStyle(el._id, 'transform');
+          const positioned = pos !== 'static' || (tf && tf !== 'none');
+          const rawZ = host.computedStyle(el._id, 'z-index');
+          const parsedZ = rawZ && rawZ !== 'auto' ? parseInt(rawZ, 10) : NaN;
+          const hasZ = positioned && Number.isFinite(parsedZ);
+          const effZ = hasZ ? parsedZ : inStackingZ;
+          const layer = hasZ ? (parsedZ < 0 ? -1 : 2) : (positioned ? 1 : 0);
+          let curL = pos === 'fixed' ? -Infinity : cL;
+          let curT = pos === 'fixed' ? -Infinity : cT;
+          let curR = pos === 'fixed' ? Infinity : cR;
+          let curB = pos === 'fixed' ? Infinity : cB;
+          let r = null;
+          if (el !== root && disp !== 'contents') {
+            r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && vis !== 'hidden' && vis !== 'collapse' && pe !== 'none') {
+              const eL = r.left > curL ? r.left : curL;
+              const eT = r.top > curT ? r.top : curT;
+              const eR = r.right < curR ? r.right : curR;
+              const eB = r.bottom < curB ? r.bottom : curB;
+              if (eR > eL && eB > eT) {
+                entries.push({ el, l: eL, t: eT, r: eR, b: eB, layer, z: effZ, order: myOrder });
+              }
+            }
+            const ox = host.computedStyle(el._id, 'overflow-x');
+            const oy = host.computedStyle(el._id, 'overflow-y');
+            if ((ox && ox !== 'visible') || (oy && oy !== 'visible')) {
+              if (r.left > curL) curL = r.left;
+              if (r.top > curT) curT = r.top;
+              if (r.right < curR) curR = r.right;
+              if (r.bottom < curB) curB = r.bottom;
+            }
           }
-        }
-        let childClipped = isClipped;
-        if (!childClipped && el !== root && disp !== 'contents' && !inside) {
-          const ox = host.computedStyle(el._id, 'overflow-x');
-          const oy = host.computedStyle(el._id, 'overflow-y');
-          if ((ox && ox !== 'visible') || (oy && oy !== 'visible')) childClipped = true;
-        }
-        for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
-          walk(c, effZ, childClipped);
-        }
-      };
-      walk(root, 0, false);
-      hits.sort((a, b) => (b.layer - a.layer) || (b.z - a.z) || (b.order - a.order));
+          for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+            walk(c, effZ, curL, curT, curR, curB);
+          }
+        };
+        walk(root, 0, -Infinity, -Infinity, Infinity, Infinity);
+        entries.sort((a, b) => (b.layer - a.layer) || (b.z - a.z) || (b.order - a.order));
+        cached = { key: cacheKey, entries };
+        this._efpCache = cached;
+      }
+      const entries = cached.entries;
       const out = [];
       const seen = new Set();
       const top = this.elementFromPoint(x, y);
@@ -17891,8 +17908,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         const pe = host.computedStyle(top._id, 'pointer-events');
         if (pe !== 'none') { seen.add(top); out.push(top); }
       }
-      for (const h of hits) {
-        if (!seen.has(h.el)) { seen.add(h.el); out.push(h.el); }
+      for (let i = 0; i < entries.length; i++) {
+        const h = entries[i];
+        if (x >= h.l && x < h.r && y >= h.t && y < h.b && !seen.has(h.el)) {
+          seen.add(h.el);
+          out.push(h.el);
+        }
       }
       if (!seen.has(root)) out.push(root);
       return out;

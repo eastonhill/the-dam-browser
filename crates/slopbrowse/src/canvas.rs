@@ -4889,22 +4889,54 @@ impl Canvas2D {
                             }
                         }
                     } else {
+                        // Precompute 256-entry RGBA8 gradient LUT once and blend with
+                        // 8-bit integer SourceOver in the interior loop (avoids per-pixel
+                        // stop_color scan and float division on opaque destinations).
+                        let mut lut = [[0u8; 4]; 256];
+                        for (i, entry) in lut.iter_mut().enumerate() {
+                            let c = stop_color(stops, i as f32 / 255.0);
+                            let sa_u8 = ((c[3] * brush.alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            *entry = [
+                                (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                sa_u8,
+                            ];
+                        }
+                        let step_fp = (dt_dx * 255.0 * 65536.0) as i32;
                         for y in iy0..iy1 {
                             let start = (y * w + ix0) * 4;
                             let end = (y * w + ix1) * 4;
-                            let mut t = t_origin + (ix0 as f32 + 0.5) * dt_dx + (y as f32 + 0.5) * dt_dy;
+                            let t_init = t_origin + (ix0 as f32 + 0.5) * dt_dx + (y as f32 + 0.5) * dt_dy;
+                            let mut t_fp = (t_init * 255.0 * 65536.0) as i32;
                             for dst in rgba[start..end].chunks_exact_mut(4) {
-                                let color = stop_color(stops, t);
-                                let sa = (color[3] * brush.alpha).clamp(0.0, 1.0);
-                                if sa > 0.0 {
-                                    let src_u8 = [
-                                        (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                        (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                        (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                                    ];
-                                    source_over_pixel_fast(dst, color, src_u8, sa);
+                                let idx = (t_fp >> 16).clamp(0, 255) as usize;
+                                let s = lut[idx];
+                                let sa = s[3] as u32;
+                                if sa == 255 {
+                                    dst.copy_from_slice(&s);
+                                } else if sa > 0 {
+                                    let da = dst[3] as u32;
+                                    if da == 255 {
+                                        let inv = 255 - sa;
+                                        dst[0] = ((s[0] as u32 * sa + dst[0] as u32 * inv + 127) / 255) as u8;
+                                        dst[1] = ((s[1] as u32 * sa + dst[1] as u32 * inv + 127) / 255) as u8;
+                                        dst[2] = ((s[2] as u32 * sa + dst[2] as u32 * inv + 127) / 255) as u8;
+                                    } else if da == 0 {
+                                        dst.copy_from_slice(&s);
+                                    } else {
+                                        let inv = 255 - sa;
+                                        let da_inv = (da * inv + 127) / 255;
+                                        let out_a = sa + da_inv;
+                                        if out_a > 0 {
+                                            dst[0] = ((s[0] as u32 * sa + dst[0] as u32 * da_inv + out_a / 2) / out_a) as u8;
+                                            dst[1] = ((s[1] as u32 * sa + dst[1] as u32 * da_inv + out_a / 2) / out_a) as u8;
+                                            dst[2] = ((s[2] as u32 * sa + dst[2] as u32 * da_inv + out_a / 2) / out_a) as u8;
+                                            dst[3] = out_a as u8;
+                                        }
+                                    }
                                 }
-                                t += dt_dx;
+                                t_fp = t_fp.wrapping_add(step_fp);
                             }
                         }
                     }
