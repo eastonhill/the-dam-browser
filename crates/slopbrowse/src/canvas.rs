@@ -4298,7 +4298,6 @@ impl Canvas2D {
                     if self.state.clip.is_none()
                         && let Some(([rx, ry, rw, rh], radii)) = self.state.gpu_clip
                         && radii != [0.0; 4]
-                        && matches!(brush.op, Composite::Copy)
                         && ax0 <= rx
                         && ay0 <= ry
                         && ax1 >= rx + rw
@@ -4333,6 +4332,7 @@ impl Canvas2D {
                                 sa8,
                             ]
                         };
+                        let op = brush.op;
                         let rgba = &mut self.image.rgba;
                         let full_x0 = ((rx + 1.0).ceil().max(0.0) as usize).clamp(x0, x1);
                         let full_x1 = ((rx + rw - 1.0).floor().max(0.0) as usize).clamp(full_x0, x1);
@@ -4342,7 +4342,7 @@ impl Canvas2D {
                         let mid_y_bot = ry + rh - rr[2].max(rr[3]) - 1.0;
                         let inner_y_top = ry + 1.0;
                         let inner_y_bot = ry + rh - 1.0;
-                        let copy_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32| {
+                        let unb_sdf_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize, y_rel: f32| {
                             for px in rx0..rx1 {
                                 let x_rel = px as f32 + 0.5 - cx;
                                 let rad = if x_rel > 0.0 {
@@ -4363,10 +4363,55 @@ impl Canvas2D {
                                 let clip_cov = (0.5 - d).clamp(0.0, 1.0);
                                 if clip_cov > 0.0 {
                                     let idx = row + px * 4;
-                                    if clip_cov >= 1.0 - 1e-6 {
-                                        rgba[idx..idx + 4].copy_from_slice(&spx);
-                                    } else {
-                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, clip_cov, Composite::Copy);
+                                    composite(&mut rgba[idx..idx + 4], src, brush.alpha, clip_cov, op);
+                                }
+                            }
+                        };
+                        let unb_flat_range = |rgba: &mut [u8], row: usize, rx0: usize, rx1: usize| {
+                            match op {
+                                Composite::Clear => {
+                                    rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
+                                }
+                                Composite::Copy => {
+                                    for chunk in rgba[row + rx0 * 4..row + rx1 * 4].chunks_exact_mut(4) {
+                                        chunk.copy_from_slice(&spx);
+                                    }
+                                }
+                                Composite::SourceIn => {
+                                    for px in rx0..rx1 {
+                                        let idx = row + px * 4;
+                                        let da = rgba[idx + 3];
+                                        if da == 0 {
+                                            rgba[idx..idx + 4].fill(0);
+                                        } else if da == 255 {
+                                            rgba[idx..idx + 4].copy_from_slice(&spx);
+                                        } else {
+                                            composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
+                                        }
+                                    }
+                                }
+                                Composite::DestinationIn => {
+                                    if sa8 == 0 {
+                                        rgba[row + rx0 * 4..row + rx1 * 4].fill(0);
+                                    } else if sa8 < 255 {
+                                        let sa_u = sa8 as u32;
+                                        for px in rx0..rx1 {
+                                            let idx = row + px * 4;
+                                            let da = rgba[idx + 3] as u32;
+                                            if da > 0 {
+                                                let na = ((da * sa_u + 127) / 255) as u8;
+                                                rgba[idx + 3] = na;
+                                                if na == 0 {
+                                                    rgba[idx..idx + 3].fill(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    for px in rx0..rx1 {
+                                        let idx = row + px * 4;
+                                        composite(&mut rgba[idx..idx + 4], src, brush.alpha, 1.0, op);
                                     }
                                 }
                             }
@@ -4377,26 +4422,22 @@ impl Canvas2D {
                             let row = py * w * 4;
                             if pf_y >= mid_y_top && pf_y + 1.0 <= mid_y_bot && full_x1 > full_x0 {
                                 if full_x0 > x0 {
-                                    copy_sdf_range(rgba, row, x0, full_x0, y_rel);
+                                    unb_sdf_range(rgba, row, x0, full_x0, y_rel);
                                 }
-                                for chunk in rgba[row + full_x0 * 4..row + full_x1 * 4].chunks_exact_mut(4) {
-                                    chunk.copy_from_slice(&spx);
-                                }
+                                unb_flat_range(rgba, row, full_x0, full_x1);
                                 if x1 > full_x1 {
-                                    copy_sdf_range(rgba, row, full_x1, x1, y_rel);
+                                    unb_sdf_range(rgba, row, full_x1, x1, y_rel);
                                 }
                             } else if pf_y >= inner_y_top && pf_y + 1.0 <= inner_y_bot && corner_x1 > corner_x0 {
                                 if corner_x0 > x0 {
-                                    copy_sdf_range(rgba, row, x0, corner_x0, y_rel);
+                                    unb_sdf_range(rgba, row, x0, corner_x0, y_rel);
                                 }
-                                for chunk in rgba[row + corner_x0 * 4..row + corner_x1 * 4].chunks_exact_mut(4) {
-                                    chunk.copy_from_slice(&spx);
-                                }
+                                unb_flat_range(rgba, row, corner_x0, corner_x1);
                                 if x1 > corner_x1 {
-                                    copy_sdf_range(rgba, row, corner_x1, x1, y_rel);
+                                    unb_sdf_range(rgba, row, corner_x1, x1, y_rel);
                                 }
                             } else {
-                                copy_sdf_range(rgba, row, x0, x1, y_rel);
+                                unb_sdf_range(rgba, row, x0, x1, y_rel);
                             }
                         }
                         self.mark_dirty();
