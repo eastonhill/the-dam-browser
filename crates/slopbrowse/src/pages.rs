@@ -2,12 +2,13 @@
 //! and showcased through SlopBrowse's own CSS Grid/Flexbox engine.
 
 use crate::theme::Theme;
-use crate::{adblock, downloads, escape, https_only, passwords, profile, security_ui, settings, Page};
+use crate::{adblock, downloads, escape, https_only, page_index, passwords, profile, security_ui, settings, Page};
 use slop_url::Url;
 
 pub const NEW_TAB: &str = "about:newtab";
 pub const BOOKMARKS: &str = "about:bookmarks";
 pub const HISTORY: &str = "about:history";
+pub const SEARCH: &str = "about:search";
 pub const DOWNLOADS: &str = "about:downloads";
 pub const PASSWORDS: &str = "about:passwords";
 pub const SETTINGS: &str = "about:settings";
@@ -134,6 +135,7 @@ pub fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks, t
     };
     html.push_str(&format!(
         "<div class=footer><span>{}{update_html}</span><div class=navlinks>\
+         <a href=\"{SEARCH}\">Fulltextsök</a>\
          <a href=\"{BOOKMARKS}\">Bokmärken</a>\
          <a href=\"{HISTORY}\">Historik</a>\
          <a href=\"{DOWNLOADS}\">Hämtningar</a>\
@@ -145,27 +147,40 @@ pub fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks, t
     Page::from_html(Url::parse(NEW_TAB).unwrap(), &html)
 }
 
-/// The bookmarks manager (`about:bookmarks`, Ctrl+Shift+O): search, add/remove,
-/// and one-click Netscape HTML (`bookmarks.html`) import & export compatible
-/// with Chrome, Firefox, and Brave.
+/// The bookmarks manager (`about:bookmarks`, Ctrl+Shift+O): search (including
+/// `#tags` and indexed page body text), tag management, add/remove, and
+/// one-click Netscape HTML (`bookmarks.html`) import & export compatible with
+/// Chrome, Firefox, and Brave.
 pub fn bookmarks_page(
     bookmarks: &profile::Bookmarks,
+    index: &page_index::PageIndex,
     query: &str,
     notice: Option<&str>,
     theme: &Theme,
 ) -> Page {
     let css = theme.page_css();
     let extra = "<style>\
-        .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}\
-        .searchform{display:flex;gap:8px;flex:1;max-width:380px}\
+        .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}\
+        .top>div{flex:1 1 360px;min-width:260px}\
+        .searchform{display:flex;gap:8px;flex:1 1 300px;min-width:280px;max-width:440px}\
         .io-acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px}\
-        .brow{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:6px;box-shadow:var(--shadow)}\
-        .brow .badge{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0}\
+        .tagbar{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 16px}\
+        .tagpill{display:inline-block;padding:4px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent-text);font-size:12px;font-weight:600}\
+        .tagpill.active{background:var(--accent);color:#fff}\
+        .brow{display:flex;align-items:flex-start;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:6px;box-shadow:var(--shadow)}\
+        .brow .badge{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;margin-top:2px}\
         .brow .info{min-width:0;flex:1}\
         .brow .title{display:block;font-size:14px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
         .brow .url{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+        .brow .snippet{margin-top:4px;font-size:12.5px;color:var(--muted);line-height:1.45}\
+        .brow .snippet mark{background:var(--accent-soft);color:var(--accent-text);padding:0 3px;border-radius:3px}\
+        .brow .btags{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:6px}\
+        .brow .btag{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent-text);font-size:11.5px;font-weight:600}\
+        .brow .tagform{display:flex;gap:6px;align-items:center;margin-top:6px;max-width:380px}\
+        .brow .tagform input{font-size:12px;padding:4px 8px}\
+        .brow .tagform button{font-size:12px;padding:4px 10px}\
         .brow .del{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}\
-        .addgrid{display:grid;grid-template-columns:1.4fr 1fr auto;gap:8px;align-items:end}\
+        .addgrid{display:grid;grid-template-columns:1.3fr 1fr 1fr auto;gap:8px;align-items:end}\
         .fhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:20px 0 10px}\
         .fhead h2{margin:0}\
         .facts{display:flex;gap:8px;flex-wrap:wrap}\
@@ -178,9 +193,9 @@ pub fn bookmarks_page(
     let mut html = format!(
         "<!doctype html><title>Bokmärken</title>{css}{extra}<div class=wrap>\
          <div class=top>\
-           <div><h1>Bokmärken</h1><p>{total} sparade sidor. Tryck <kbd>Ctrl+D</kbd> för aktuell sida eller <kbd>Ctrl+Skift+D</kbd> för alla öppna flikar.</p></div>\
+           <div><h1>Bokmärken</h1><p>{total} sparade sidor. Tryck <kbd>Ctrl+D</kbd> för aktuell sida, <kbd>Ctrl+Skift+D</kbd> för alla öppna flikar, eller <a href=\"{SEARCH}\">fulltextsök i alla besökta sidor →</a></p></div>\
            <form class=searchform action=\"{BOOKMARKS}\">\
-             <input type=text name=q value=\"{qv}\" placeholder=\"Sök bokmärken eller mappar …\">\
+             <input type=text name=q value=\"{qv}\" placeholder=\"Sök bokmärken, #taggar eller sidtext …\">\
              <button>Sök</button>\
            </form>\
          </div>",
@@ -188,6 +203,23 @@ pub fn bookmarks_page(
     );
     if let Some(msg) = notice {
         html.push_str(&format!("<div class=banner>✓ {}</div>", escape(msg)));
+    }
+
+    // Tag filter bar when any bookmark has tags.
+    let all_tags = bookmarks.all_tags();
+    if !all_tags.is_empty() {
+        let all_cls = if q_trimmed.is_empty() { "tagpill active" } else { "tagpill" };
+        html.push_str(&format!("<div class=tagbar><a class=\"{all_cls}\" href=\"{BOOKMARKS}?q=\">Alla ({total})</a>"));
+        for (tag, count) in &all_tags {
+            let expected = format!("#{tag}");
+            let cls = if q_lower == expected { "tagpill active" } else { "tagpill" };
+            html.push_str(&format!(
+                "<a class=\"{cls}\" href=\"{BOOKMARKS}?tag={}\">#{} ({count})</a>",
+                percent_encode_param(tag),
+                escape(tag),
+            ));
+        }
+        html.push_str("</div>");
     }
 
     // One-click Netscape HTML import & export card
@@ -198,24 +230,44 @@ pub fn bookmarks_page(
              <a class=btn href=\"{BOOKMARKS}?import=1\">Importera bookmarks.html</a>\
              <a class=btn-sec href=\"{BOOKMARKS}?export=1\">Exportera bookmarks.html</a>\
            </div>\
-           <p>Standardformatet Netscape HTML (<code>bookmarks.html</code>) fungerar direkt med Chrome, Firefox, Brave, Edge och Safari. Export sparas i din hämtningsmapp.</p>\
+           <p>Standardformatet Netscape HTML (<code>bookmarks.html</code>) bevarar både mappar och taggar (<code>TAGS</code>) och fungerar direkt med Chrome, Firefox, Brave, Edge och Safari.</p>\
          </div>"
     ));
 
-    // Filtered bookmark list
-    let filtered: Vec<&profile::Bookmark> = bookmarks
+    // Filtered bookmark list (supports #tag tokens, title/URL/folder/tags, and indexed page text).
+    let parsed_q = page_index::parse_query(q_trimmed);
+    let filtered: Vec<(&profile::Bookmark, Option<String>)> = bookmarks
         .all()
         .iter()
-        .filter(|b| {
-            q_lower.is_empty()
-                || q_lower.split_whitespace().all(|w| {
-                    b.url.to_lowercase().contains(w)
-                        || b.title.to_lowercase().contains(w)
-                        || b.folder.to_lowercase().contains(w)
-                })
+        .filter_map(|b| {
+            if parsed_q.is_empty() {
+                return Some((b, None));
+            }
+            for req_tag in &parsed_q.tags {
+                if !b.tags.iter().any(|t| t == req_tag || t.starts_with(req_tag.as_str())) {
+                    return None;
+                }
+            }
+            let url_l = b.url.to_lowercase();
+            let title_l = b.title.to_lowercase();
+            let folder_l = b.folder.to_lowercase();
+            let body_snippet = index.matching_body_snippet(&b.url, q_trimmed);
+            let terms_match_meta = parsed_q.phrases.iter().all(|p| {
+                title_l.contains(p.as_str()) || url_l.contains(p.as_str()) || folder_l.contains(p.as_str())
+            }) && parsed_q.words.iter().all(|w| {
+                title_l.contains(w.as_str())
+                    || url_l.contains(w.as_str())
+                    || folder_l.contains(w.as_str())
+                    || b.tags.iter().any(|t| t.contains(w.as_str()))
+            });
+            if terms_match_meta || body_snippet.is_some() {
+                Some((b, body_snippet))
+            } else {
+                None
+            }
         })
         .collect();
-    let push_row = |html: &mut String, b: &profile::Bookmark| {
+    let push_row = |html: &mut String, b: &profile::Bookmark, body_snippet: Option<&str>| {
         let host = host_of(&b.url);
         let shown_title = if b.title.trim().is_empty() { profile::typed_form(&b.url) } else { b.title.trim() };
         let (bg, fg) = monogram_colors(host, theme.is_dark);
@@ -226,16 +278,42 @@ pub fn bookmarks_page(
         } else {
             format!("{BOOKMARKS}?remove={encoded_url}&folder={}", percent_encode_param(&b.folder))
         };
+        let mut tags_html = String::new();
+        if !b.tags.is_empty() {
+            tags_html.push_str("<div class=btags>");
+            for t in &b.tags {
+                tags_html.push_str(&format!(
+                    "<a class=btag href=\"{BOOKMARKS}?tag={}\">#{}</a>",
+                    percent_encode_param(t),
+                    escape(t)
+                ));
+            }
+            tags_html.push_str("</div>");
+        }
+        let snippet_html = match body_snippet {
+            Some(sn) if !sn.is_empty() => format!("<div class=snippet>{}</div>", page_index::highlight_html(sn, q_trimmed)),
+            _ => String::new(),
+        };
+        let tags_val = attr(&profile::format_tags(&b.tags));
         html.push_str(&format!(
             "<div class=brow>\
                <div class=badge style=\"background:{bg};color:{fg}\">{letter}</div>\
                <div class=info>\
                  <a class=title href=\"{href}\">{title}</a>\
                  <div class=url>{shown}</div>\
+                 {snippet_html}\
+                 {tags_html}\
+                 <form class=tagform method=post action=\"{BOOKMARKS}\">\
+                   <input type=hidden name=edit_tags_url value=\"{href}\">\
+                   <input type=hidden name=edit_tags_folder value=\"{folder_attr}\">\
+                   <input type=text name=edit_tags value=\"{tags_val}\" placeholder=\"+ taggar (t.ex. rust, läslista)\">\
+                   <button>Taggar</button>\
+                 </form>\
                </div>\
                <a class=del href=\"{remove_href}\" title=\"Ta bort\">✕</a>\
              </div>",
             href = attr(&b.url),
+            folder_attr = attr(&b.folder),
             title = escape(shown_title),
             shown = escape(profile::typed_form(&b.url)),
         ));
@@ -250,21 +328,29 @@ pub fn bookmarks_page(
         };
         html.push_str(&format!("<div class=card><p>{msg}</p></div>"));
     } else {
-        let root_items: Vec<&profile::Bookmark> = filtered.iter().copied().filter(|b| b.folder.is_empty()).collect();
+        let root_items: Vec<(&profile::Bookmark, Option<&str>)> = filtered
+            .iter()
+            .filter(|(b, _)| b.folder.is_empty())
+            .map(|(b, sn)| (*b, sn.as_deref()))
+            .collect();
         let mut folder_names: Vec<&str> = Vec::new();
-        for b in &filtered {
+        for (b, _) in &filtered {
             if !b.folder.is_empty() && !folder_names.contains(&b.folder.as_str()) {
                 folder_names.push(b.folder.as_str());
             }
         }
         if !root_items.is_empty() || folder_names.is_empty() {
             html.push_str(&format!("<h2>Sparade bokmärken ({})</h2>", root_items.len()));
-            for b in &root_items {
-                push_row(&mut html, b);
+            for (b, sn) in &root_items {
+                push_row(&mut html, b, *sn);
             }
         }
         for folder in folder_names {
-            let items: Vec<&profile::Bookmark> = filtered.iter().copied().filter(|b| b.folder == folder).collect();
+            let items: Vec<(&profile::Bookmark, Option<&str>)> = filtered
+                .iter()
+                .filter(|(b, _)| b.folder == folder)
+                .map(|(b, sn)| (*b, sn.as_deref()))
+                .collect();
             let encoded_folder = percent_encode_param(folder);
             html.push_str(&format!(
                 "<div class=fhead>\
@@ -277,13 +363,13 @@ pub fn bookmarks_page(
                 fname = escape(folder),
                 count = items.len(),
             ));
-            for b in &items {
-                push_row(&mut html, b);
+            for (b, sn) in &items {
+                push_row(&mut html, b, *sn);
             }
         }
     }
 
-    // Manual add bookmark card
+    // Manual add bookmark card (with optional tags)
     html.push_str(&format!(
         "<h2>Lägg till bokmärke</h2>\
          <div class=card>\
@@ -291,6 +377,7 @@ pub fn bookmarks_page(
              <div class=addgrid>\
                <div><div class=muted>Adress (t.ex. https://example.com)</div><input type=text name=add_url placeholder=\"https://example.com\"></div>\
                <div><div class=muted>Titel (valfritt)</div><input type=text name=add_title placeholder=\"Min sajt\"></div>\
+               <div><div class=muted>Taggar (valfritt)</div><input type=text name=add_tags placeholder=\"rust, läslista\"></div>\
                <div><button>Lägg till</button></div>\
              </div>\
            </form>\
@@ -301,17 +388,20 @@ pub fn bookmarks_page(
     Page::from_html(Url::parse(BOOKMARKS).unwrap(), &html)
 }
 
-/// The history page (`about:history`, Ctrl+H): searchable, grouped by day, with per-item delete.
-pub fn history_page(visits: &profile::History, query: &str, theme: &Theme) -> Page {
+/// The history page (`about:history`, Ctrl+H): searchable (including locally
+/// indexed body text), grouped by day, with per-item delete.
+pub fn history_page(visits: &profile::History, index: &page_index::PageIndex, query: &str, theme: &Theme) -> Page {
     let css = theme.page_css();
     let extra = "<style>\
         .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}\
         .searchform{display:flex;gap:8px;flex:1;max-width:400px}\
-        .hrow{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:6px;box-shadow:var(--shadow)}\
-        .hrow .when{width:96px;flex-shrink:0;font-size:12px;color:var(--muted)}\
+        .hrow{display:flex;align-items:flex-start;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:6px;box-shadow:var(--shadow)}\
+        .hrow .when{width:96px;flex-shrink:0;font-size:12px;color:var(--muted);padding-top:2px}\
         .hrow .info{min-width:0;flex:1}\
         .hrow .title{display:block;font-size:14px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
         .hrow .url{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+        .hrow .snippet{margin-top:4px;font-size:12.5px;color:var(--muted);line-height:1.45}\
+        .hrow .snippet mark{background:var(--accent-soft);color:var(--accent-text);padding:0 3px;border-radius:3px}\
         .hrow .del{color:var(--muted);font-size:13px;padding:4px 8px;border-radius:6px}\
         </style>";
     let q_trimmed = query.trim();
@@ -319,25 +409,36 @@ pub fn history_page(visits: &profile::History, query: &str, theme: &Theme) -> Pa
     let mut html = format!(
         "<!doctype html><title>Historik</title>{css}{extra}<div class=wrap>\
          <div class=top>\
-           <div><h1>Historik</h1><p>Besökta sidor, senast först.</p></div>\
+           <div><h1>Historik</h1><p>Besökta sidor, senast först. <a href=\"{SEARCH}\">Fulltextsök i sidtext &amp; bokmärken →</a></p></div>\
            <form class=searchform action=\"{HISTORY}\">\
-             <input type=text name=q value=\"{qv}\" placeholder=\"Filtrera historik …\">\
+             <input type=text name=q value=\"{qv}\" placeholder=\"Filtrera historik eller sidtext …\">\
              <button>Sök</button>\
            </form>\
          </div>",
         qv = attr(q_trimmed),
     );
-    let recent: Vec<_> = visits
+    let recent: Vec<(&profile::Visit, Option<String>)> = visits
         .recent(500)
         .into_iter()
-        .filter(|v| q_lower.is_empty() || v.url.to_lowercase().contains(&q_lower) || v.title.to_lowercase().contains(&q_lower))
+        .filter_map(|v| {
+            if q_lower.is_empty() {
+                return Some((v, None));
+            }
+            let meta_hit = v.url.to_lowercase().contains(&q_lower) || v.title.to_lowercase().contains(&q_lower);
+            let body_snippet = index.matching_body_snippet(&v.url, q_trimmed);
+            if meta_hit || body_snippet.is_some() {
+                Some((v, body_snippet))
+            } else {
+                None
+            }
+        })
         .collect();
     if recent.is_empty() {
         let msg = if q_trimmed.is_empty() { "Inga besökta sidor än." } else { "Inga träffar i historiken." };
         html.push_str(&format!("<div class=card><p>{msg}</p></div>"));
     } else {
         let mut current_bucket = "";
-        for v in recent {
+        for (v, body_snippet) in recent {
             let bucket = profile::time_bucket(v.last);
             if bucket != current_bucket {
                 current_bucket = bucket;
@@ -346,12 +447,17 @@ pub fn history_page(visits: &profile::History, query: &str, theme: &Theme) -> Pa
             let title = if v.title.is_empty() { profile::typed_form(&v.url) } else { &v.title };
             let ago = profile::ago(v.last);
             let encoded_url = percent_encode_param(&v.url);
+            let snippet_html = match body_snippet.as_deref() {
+                Some(sn) if !sn.is_empty() => format!("<div class=snippet>{}</div>", page_index::highlight_html(sn, q_trimmed)),
+                _ => String::new(),
+            };
             html.push_str(&format!(
                 "<div class=hrow>\
                    <div class=when>{ago}</div>\
                    <div class=info>\
                      <a class=title href=\"{href}\">{title}</a>\
                      <div class=url>{shown}</div>\
+                     {snippet_html}\
                    </div>\
                    <a class=del href=\"{HISTORY}?remove={encoded_url}\" title=\"Ta bort\">✕</a>\
                  </div>",
@@ -363,6 +469,166 @@ pub fn history_page(visits: &profile::History, query: &str, theme: &Theme) -> Pa
     }
     html.push_str("</div>");
     Page::from_html(Url::parse(HISTORY).unwrap(), &html)
+}
+
+/// Local full-text search across visited pages, bookmarks, and `#tags` (`about:search`).
+pub fn search_page(
+    index: &page_index::PageIndex,
+    bookmarks: &profile::Bookmarks,
+    visits: &profile::History,
+    query: &str,
+    index_enabled: bool,
+    theme: &Theme,
+) -> Page {
+    let css = theme.page_css();
+    let extra = "<style>\
+        .top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}\
+        .searchform{display:flex;gap:8px;width:100%;margin-bottom:14px}\
+        .searchform input{font-size:15px;padding:10px 14px}\
+        .tagbar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}\
+        .tagpill{display:inline-block;padding:4px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent-text);font-size:12px;font-weight:600}\
+        .srow{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin-bottom:10px;box-shadow:var(--shadow)}\
+        .shead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}\
+        .stitle{font-size:15px;font-weight:600;color:var(--text)}\
+        .swhen{font-size:12px;color:var(--muted);white-space:nowrap}\
+        .surl{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}\
+        .stags{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}\
+        .stag{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent-text);font-size:11.5px;font-weight:600}\
+        .sbm{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--field);color:var(--text);font-size:11.5px;font-weight:600}\
+        .snippet{margin-top:8px;font-size:13px;color:var(--text);line-height:1.5}\
+        .snippet mark{background:var(--accent-soft);color:var(--accent-text);padding:0 3px;border-radius:3px;font-weight:600}\
+        </style>";
+    let q_trimmed = query.trim();
+    let indexed_count = index.len();
+    let bm_count = bookmarks.all().len();
+    let status_note = if index_enabled {
+        format!("{indexed_count} indexerade sidor · {bm_count} bokmärken · lagras helt lokalt i din profil.")
+    } else {
+        format!("{indexed_count} indexerade sidor · {bm_count} bokmärken · ny indexering är avstängd i Inställningar.")
+    };
+    let mut html = format!(
+        "<!doctype html><title>Fulltextsök</title>{css}{extra}<div class=wrap>\
+         <div class=top>\
+           <div><h1>Fulltextsök i sidor &amp; bokmärken</h1><p>{status_note} Tips: använd <code>&quot;exakt fras&quot;</code>, <code>#tagg</code> eller <code>@pages</code> i adressfältet.</p></div>\
+         </div>\
+         <form class=searchform action=\"{SEARCH}\">\
+           <input type=text name=q value=\"{qv}\" placeholder=\"Sök fraser du läst tidigare, t.ex. &quot;inline caches&quot; eller #rust …\">\
+           <button>Sök</button>\
+         </form>",
+        qv = attr(q_trimmed),
+    );
+
+    let all_tags = bookmarks.all_tags();
+    if !all_tags.is_empty() {
+        html.push_str("<div class=tagbar>");
+        for (tag, count) in all_tags.iter().take(20) {
+            let tag_q = format!("#{tag}");
+            html.push_str(&format!(
+                "<a class=tagpill href=\"{SEARCH}?q={}\">#{} ({count})</a>",
+                percent_encode_param(&tag_q),
+                escape(tag)
+            ));
+        }
+        html.push_str("</div>");
+    }
+
+    if q_trimmed.is_empty() {
+        let recent = index.recent(25);
+        html.push_str(&format!("<h2>Senast indexerade sidor ({})</h2>", recent.len()));
+        if recent.is_empty() {
+            html.push_str(&format!(
+                "<div class=card><p>Inga sidor indexerade än. Besök webbsidor med fulltextsökning aktiverad (se <a href=\"{SETTINGS}\">Inställningar</a>) så kan du söka på fraser och innehåll du läst tidigare.</p></div>"
+            ));
+        } else {
+            for p in recent {
+                let shown_title = if p.title.is_empty() { profile::typed_form(&p.url) } else { p.title.as_str() };
+                let when = if p.indexed_at > 0 { profile::ago(p.indexed_at) } else { String::new() };
+                let tags = bookmarks.tags_for_url(&p.url);
+                let bookmarked = bookmarks.contains_base_url(&p.url);
+                let preview = page_index::build_snippet(&p.text, &[], 180);
+                let mut meta_pills = String::new();
+                if bookmarked || !tags.is_empty() {
+                    meta_pills.push_str("<div class=stags>");
+                    if bookmarked {
+                        meta_pills.push_str("<span class=sbm>★ Bokmärke</span>");
+                    }
+                    for t in &tags {
+                        let tag_q = format!("#{t}");
+                        meta_pills.push_str(&format!(
+                            "<a class=stag href=\"{SEARCH}?q={}\">#{}</a>",
+                            percent_encode_param(&tag_q),
+                            escape(t)
+                        ));
+                    }
+                    meta_pills.push_str("</div>");
+                }
+                html.push_str(&format!(
+                    "<div class=srow>\
+                       <div class=shead><a class=stitle href=\"{href}\">{title}</a><span class=swhen>{when}</span></div>\
+                       <div class=surl>{shown}</div>\
+                       {meta_pills}\
+                       <div class=snippet>{preview}</div>\
+                     </div>",
+                    href = attr(&p.url),
+                    title = escape(shown_title),
+                    shown = escape(profile::typed_form(&p.url)),
+                    preview = escape(&preview),
+                ));
+            }
+        }
+    } else {
+        let hits = index.search(q_trimmed, bookmarks, visits, 80);
+        html.push_str(&format!("<h2>Träffar ({})</h2>", hits.len()));
+        if hits.is_empty() {
+            html.push_str(&format!(
+                "<div class=card><p>Inga sidor eller bokmärken matchade <b>{}</b>.</p></div>",
+                escape(q_trimmed)
+            ));
+        } else {
+            for hit in hits {
+                let shown_title = if hit.title.is_empty() { profile::typed_form(&hit.url) } else { hit.title.as_str() };
+                let when = if hit.when > 0 { profile::ago(hit.when) } else { String::new() };
+                let mut meta_pills = String::new();
+                if hit.bookmarked || !hit.tags.is_empty() || !hit.folder.is_empty() {
+                    meta_pills.push_str("<div class=stags>");
+                    if hit.bookmarked {
+                        meta_pills.push_str("<span class=sbm>★ Bokmärke</span>");
+                    }
+                    if !hit.folder.is_empty() {
+                        meta_pills.push_str(&format!("<span class=sbm>{}</span>", escape(&hit.folder)));
+                    }
+                    for t in &hit.tags {
+                        let tag_q = format!("#{t}");
+                        meta_pills.push_str(&format!(
+                            "<a class=stag href=\"{SEARCH}?q={}\">#{}</a>",
+                            percent_encode_param(&tag_q),
+                            escape(t)
+                        ));
+                    }
+                    meta_pills.push_str("</div>");
+                }
+                let snippet_html = if !hit.snippet.is_empty() {
+                    format!("<div class=snippet>{}</div>", page_index::highlight_html(&hit.snippet, q_trimmed))
+                } else {
+                    String::new()
+                };
+                html.push_str(&format!(
+                    "<div class=srow>\
+                       <div class=shead><a class=stitle href=\"{href}\">{title}</a><span class=swhen>{when}</span></div>\
+                       <div class=surl>{shown}</div>\
+                       {meta_pills}\
+                       {snippet_html}\
+                     </div>",
+                    href = attr(&hit.url),
+                    title = escape(shown_title),
+                    shown = escape(profile::typed_form(&hit.url)),
+                ));
+            }
+        }
+    }
+
+    html.push_str("</div>");
+    Page::from_html(Url::parse(SEARCH).unwrap(), &html)
 }
 
 fn percent_encode_param(s: &str) -> String {
@@ -492,7 +758,7 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
         let sel = if e == s.search { " selected" } else { "" };
         html.push_str(&format!("<option value={}{sel}>{}</option>", e.key(), e.name()));
     }
-    html.push_str("</select><p>Snabbkommandon: <code>!w</code>, <code>!yt</code>, <code>!gh</code>, <code>!r</code>, <code>!ddg</code>, <code>!mdn</code>, <code>@tabs</code>, <code>@bookmarks</code>, <code>@history</code>.</p></div>");
+    html.push_str("</select><p>Snabbkommandon: <code>!w</code>, <code>!yt</code>, <code>!gh</code>, <code>!r</code>, <code>!ddg</code>, <code>!mdn</code>, <code>@tabs</code>, <code>@bookmarks</code>, <code>@history</code>, <code>@pages</code>.</p></div>");
     html.push_str("<div class=field><div class=field-title>Standardzoom</div><select name=zoom>");
     for z in settings::ZOOMS {
         let sel = if z == s.zoom { " selected" } else { "" };
@@ -532,12 +798,17 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
          <div class=field><div class=field-title>Ctrl+Tab flikordning</div>\
          <select name=ctrl_tab_mru><option value=off{}>Tabbordning (vänster till höger)</option><option value=on{}>Senast använda (MRU)</option></select>\
          <p><code>Ctrl+PgUp</code>/<code>Ctrl+PgDn</code> byter alltid i tabbordning.</p></div></div>\
+         <div class=field><div class=field-title>Lokal fulltextsökning</div>\
+         <select name=fulltext_index><option value=on{}>På (indexera sidtext lokalt för about:search &amp; @pages)</option><option value=off{}>Avstängd</option></select>\
+         <p>Sök fraser du läst tidigare på <a href=\"{SEARCH}\">about:search</a> eller med <code>@pages</code> i adressfältet. Lagras bara i din lokala profil.</p></div>\
          <div class=field><div class=field-title>Uppdateringskoll</div>\
          <select name=check_updates><option value=on{}>Kolla efter nya releaser på GitHub (max 1 gång/dygn)</option><option value=off{}>Avstängd</option></select></div>",
         checked(s.startup == settings::Startup::Restore),
         checked(s.startup == settings::Startup::NewTab),
         if !s.ctrl_tab_mru { " selected" } else { "" },
         if s.ctrl_tab_mru { " selected" } else { "" },
+        if s.fulltext_index { " selected" } else { "" },
+        if s.fulltext_index { "" } else { " selected" },
         if s.check_updates { " selected" } else { "" },
         if s.check_updates { "" } else { " selected" },
     ));
@@ -623,7 +894,9 @@ pub fn settings_page(s: &settings::Settings, notice: Option<&str>, theme: &Theme
     html.push_str(&format!(
         "<h2>Integritet</h2><div class=card><div class=actions>\
          <a href=\"{PASSWORDS}\" style='display:inline-block;padding:8px 14px;border-radius:8px;background:var(--accent-soft);color:var(--accent-text);font-weight:600'>Hantera sparade lösenord</a>\
+         <a href=\"{SEARCH}\" style='display:inline-block;padding:8px 14px;border-radius:8px;background:var(--accent-soft);color:var(--accent-text);font-weight:600'>Fulltextsök i sidor</a>\
          <form action=\"{SETTINGS}\"><input type=hidden name=clear value=history><button class=danger>Rensa historiken</button></form>\
+         <form action=\"{SETTINGS}\"><input type=hidden name=clear value=page_index><button class=danger>Rensa sökindex</button></form>\
          <form action=\"{SETTINGS}\"><input type=hidden name=clear value=cookies><button class=danger>Rensa cookies och cache</button></form>\
          </div><p style='margin-top:10px'>Profilen lagras lokalt i {}.</p></div></div>",
         profile_loc

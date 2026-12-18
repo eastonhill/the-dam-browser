@@ -6682,6 +6682,13 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             }
                             let has_login = state.page.as_ref().is_some_and(|p| forms::has_login_form(&p.dom));
                             let origin = state.page.as_ref().map(|p| p.url.origin()).unwrap_or_default();
+                            let index_text = if final_url.starts_with("http://") || final_url.starts_with("https://") {
+                                state.page.as_ref().map(|p| crate::page_index::extract_page_text(&p.dom)).filter(|t| !t.is_empty())
+                            } else {
+                                None
+                            };
+                            let index_title = title.clone().unwrap_or_default();
+                            let index_url = final_url.clone();
                             state.send_event(&RendererToBrowser::LoadFinished {
                                 navigation_id,
                                 ok: true,
@@ -6691,6 +6698,14 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 final_url,
                                 scripts_emptied,
                             });
+                            if let Some(text) = index_text {
+                                state.send_event(&RendererToBrowser::PageIndexText {
+                                    navigation_id,
+                                    url: index_url,
+                                    title: index_title,
+                                    text,
+                                });
+                            }
                             if has_login && state.login_form_reported_nav != navigation_id && !origin.is_empty() {
                                 state.login_form_reported_nav = navigation_id;
                                 state.send_event(&RendererToBrowser::LoginFormDetected { navigation_id, origin });
@@ -7151,6 +7166,7 @@ pub enum HostEvent {
     OpenFilePicker { navigation_id: u64, node: u64, multiple: bool },
     CredentialsSubmitted { navigation_id: u64, origin: String, username: String, password: String },
     LoginFormDetected { navigation_id: u64, origin: String },
+    PageIndexText { navigation_id: u64, url: String, title: String, text: String },
     A11yTreeUpdated { navigation_id: u64, title: String, focus_node: Option<u64>, nodes: Vec<slop_ipc::A11ySnapshotNode> },
     DownloadData { navigation_id: u64, url: Url, name: String, body: Vec<u8> },
     SandboxSelfTestResult { ok: bool, detail: String },
@@ -8557,6 +8573,9 @@ fn handle_renderer_push(
         }
         RendererToBrowser::LoginFormDetected { navigation_id, origin } => {
             on_event(HostEvent::LoginFormDetected { navigation_id, origin });
+        }
+        RendererToBrowser::PageIndexText { navigation_id, url, title, text } => {
+            on_event(HostEvent::PageIndexText { navigation_id, url, title, text });
         }
         RendererToBrowser::A11yTreeUpdated { navigation_id, title, focus_node, nodes } => {
             let (title, focus_node, nodes) = crate::a11y::sanitize_ipc_a11y_snapshot(title, focus_node, nodes);

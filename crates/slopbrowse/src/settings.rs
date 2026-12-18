@@ -163,6 +163,8 @@ pub struct Settings {
     pub send_gpc: bool,
     /// Automatically upgrade plain `http://` navigations to `https://` and warn before falling back to HTTP.
     pub https_only: bool,
+    /// Index visible body text of visited http(s) pages locally for full-text search (`about:search`, `@pages`).
+    pub fulltext_index: bool,
     /// Enable the built-in encrypted password manager (save prompts, login hints, and `Ctrl+Shift+L` autofill).
     /// Turn off to avoid conflicting with Bitwarden, KeePassXC, or OS autofill.
     pub password_manager: bool,
@@ -203,6 +205,7 @@ impl Default for Settings {
             strip_tracking_on_nav: true,
             send_gpc: true,
             https_only: false,
+            fulltext_index: true,
             password_manager: true,
             hide_cookie_banners: true,
             autoplay: crate::media::AutoplayPolicy::BlockUnmuted,
@@ -250,7 +253,7 @@ impl Settings {
         let js_off = self.js_disabled.join(",");
         let img_off = self.images_disabled.join(",");
         format!(
-            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nzoom_text_only\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
+            "search\t{}\nstartup\t{startup}\ndownloads\t{dir}\nzoom\t{}\nzoom_text_only\t{}\nscroll_step\t{}\nsmooth_scroll\t{}\nctrl_tab_mru\t{}\nadblock\t{}\nstrip_tracking\t{}\nsend_gpc\t{}\nhttps_only\t{}\nfulltext_index\t{}\npassword_manager\t{}\ncookie_banners\t{}\nautoplay\t{}\ntheme\t{}\nsmart_dark\t{}\ndensity\t{}\nload_stats\t{}\ncheck_updates\t{}\nadblock_paused\t{paused}\njs_disabled\t{js_off}\nimages_disabled\t{img_off}\n",
             self.search.key(),
             self.zoom,
             if self.zoom_text_only { "on" } else { "off" },
@@ -261,6 +264,7 @@ impl Settings {
             if self.strip_tracking_on_nav { "on" } else { "off" },
             if self.send_gpc { "on" } else { "off" },
             if self.https_only { "on" } else { "off" },
+            if self.fulltext_index { "on" } else { "off" },
             if self.password_manager { "on" } else { "off" },
             if self.hide_cookie_banners { "on" } else { "off" },
             self.autoplay.key(),
@@ -307,6 +311,11 @@ impl Settings {
             "https_only" => match value {
                 "on" => self.https_only = true,
                 "off" => self.https_only = false,
+                _ => {}
+            },
+            "fulltext_index" => match value {
+                "on" => self.fulltext_index = true,
+                "off" => self.fulltext_index = false,
                 _ => {}
             },
             "password_manager" => match value {
@@ -455,6 +464,7 @@ mod tests {
             strip_tracking_on_nav: false,
             send_gpc: false,
             https_only: true,
+            fulltext_index: false,
             password_manager: false,
             hide_cookie_banners: false,
             autoplay: crate::media::AutoplayPolicy::BlockAll,
@@ -470,32 +480,35 @@ mod tests {
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(&Settings::default().serialize()), Settings::default());
         assert!(Settings::default().password_manager, "built-in password manager is enabled by default");
+        assert!(Settings::default().fulltext_index, "local fulltext page index is enabled by default");
         assert!(!Settings::default().zoom_text_only, "full-page zoom is the default");
         assert_eq!(Settings::default().theme, ThemeMode::Dark);
         assert_eq!(ThemeMode::from_key("warm"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_key("slate"), Some(ThemeMode::Slate));
-        assert_eq!(Settings::parse("zoom\t333\nzoom_text_only\tmaybe\nsearch\tnope\npassword_manager\tmaybe\nwhat\tever\n"), Settings::default());
+        assert_eq!(Settings::parse("zoom\t333\nzoom_text_only\tmaybe\nsearch\tnope\npassword_manager\tmaybe\nfulltext_index\tnope\nwhat\tever\n"), Settings::default());
     }
 
     #[test]
     fn the_form_changes_what_it_sends() {
         let mut s = Settings::default();
-        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&zoom_text_only=on&adblock=off&ctrl_tab_mru=on&https_only=on&password_manager=off");
+        s.apply_form("search=google&startup=newtab&downloads=C%3A%5CUsers%5Cx%5CH%C3%A4mtat&zoom=90&zoom_text_only=on&adblock=off&ctrl_tab_mru=on&https_only=on&fulltext_index=off&password_manager=off");
         assert!(!s.adblock);
         assert!(s.ctrl_tab_mru);
         assert!(s.https_only);
+        assert!(!s.fulltext_index);
         assert!(!s.password_manager);
         assert!(s.zoom_text_only);
         assert_eq!(s.search, Search::Google);
         assert_eq!(s.startup, Startup::NewTab);
         assert_eq!(s.download_dir, Some(PathBuf::from("C:\\Users\\x\\Hämtat")));
         assert_eq!(s.zoom, 90);
-        s.apply_form("downloads=+&zoom=7&zoom_text_only=off&ctrl_tab_mru=off&https_only=off&password_manager=on");
+        s.apply_form("downloads=+&zoom=7&zoom_text_only=off&ctrl_tab_mru=off&https_only=off&fulltext_index=on&password_manager=on");
         assert_eq!(s.download_dir, None, "an empty folder means the default");
         assert_eq!(s.zoom, 90);
         assert!(!s.zoom_text_only);
         assert!(!s.ctrl_tab_mru);
         assert!(!s.https_only);
+        assert!(s.fulltext_index);
         assert!(s.password_manager);
         s.apply_form("password_manager=invalid&zoom_text_only=bogus");
         assert!(s.password_manager, "unknown password_manager value must be ignored");

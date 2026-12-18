@@ -194,6 +194,7 @@ impl Command {
             Command::ReportBug => Some(Icon::Bug),
             Command::FillPassword | Command::Page("about:passwords") => Some(Icon::Shield),
             Command::Page("about:history") => Some(Icon::History),
+            Command::Page("about:search") => Some(Icon::Search),
             Command::Page(_) => Some(Icon::Globe),
             Command::PickOption(_, _, _, _) => None,
         }
@@ -284,6 +285,7 @@ impl Command {
             Command::FillPassword => "Fyll i sparat lösenord\tCtrl+Skift+L".into(),
             Command::Page("about:bookmarks") => "Bokmärken\tCtrl+Skift+O".into(),
             Command::Page("about:history") => "Historik\tCtrl+H".into(),
+            Command::Page("about:search") => "Fulltextsök i sidor".into(),
             Command::Page("about:downloads") => "Hämtningar\tCtrl+J".into(),
             Command::OpenUpdate(tag, _) => format!("Ny version: {tag}"),
             Command::Page("about:passwords") => "Lösenord".into(),
@@ -426,6 +428,7 @@ pub fn app_commands(
         Command::Separator,
         Command::Page("about:bookmarks"),
         Command::Page("about:history"),
+        Command::Page("about:search"),
         Command::Page("about:downloads"),
         Command::Page("about:passwords"),
     ]);

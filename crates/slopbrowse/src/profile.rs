@@ -392,21 +392,66 @@ pub fn dated_tabs_folder_name(timestamp: u64) -> String {
     format!("Flikar {y:04}-{m:02}-{d:02}")
 }
 
-/// A saved bookmark: address, title, and optional folder name (empty = top-level).
+/// Normalize a user-provided tag string (comma-, semicolon-, or whitespace-separated,
+/// with optional leading `#`) into lowercase, deduplicated tag tokens.
+pub fn normalize_tags(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let trimmed = part.trim_start_matches('#').trim();
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control() && *c != ',' && *c != ';')
+            .flat_map(|c| c.to_lowercase())
+            .take(48)
+            .collect();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Format bookmark tags for input fields (`"rust, browser"`).
+pub fn format_tags(tags: &[String]) -> String {
+    tags.join(", ")
+}
+
+/// A saved bookmark: address, title, optional folder name (empty = top-level),
+/// and optional lowercase tags (`#rust`, `#läslista`, …).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
     pub folder: String,
+    pub tags: Vec<String>,
 }
 
 impl Bookmark {
     pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { url: url.into(), title: title.into(), folder: String::new() }
+        Self { url: url.into(), title: title.into(), folder: String::new(), tags: Vec::new() }
     }
 
     pub fn in_folder(url: impl Into<String>, title: impl Into<String>, folder: impl Into<String>) -> Self {
-        Self { url: url.into(), title: title.into(), folder: folder.into() }
+        Self { url: url.into(), title: title.into(), folder: folder.into(), tags: Vec::new() }
+    }
+
+    pub fn with_tags(
+        url: impl Into<String>,
+        title: impl Into<String>,
+        folder: impl Into<String>,
+        tags: Vec<String>,
+    ) -> Self {
+        Self { url: url.into(), title: title.into(), folder: folder.into(), tags }
+    }
+
+    /// Whether this bookmark carries `tag` (case-insensitive, optional leading `#`).
+    #[allow(dead_code)]
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let t = tag.trim().trim_start_matches('#').to_lowercase();
+        !t.is_empty() && self.tags.iter().any(|existing| existing == &t)
     }
 }
 
@@ -446,18 +491,20 @@ impl Bookmarks {
         DEFAULT_BOOKMARKS.iter().map(|(url, title)| Bookmark::new(*url, *title)).collect()
     }
 
-    /// One bookmark per line: `url\ttitle` (legacy/root) or `url\ttitle\tfolder`.
+    /// One bookmark per line: `url\ttitle` (legacy/root), `url\ttitle\tfolder`,
+    /// or `url\ttitle\tfolder\ttag1,tag2`.
     fn parse(text: &str) -> Vec<Bookmark> {
         text.lines()
             .filter_map(|l| {
-                let mut parts = l.splitn(3, '\t');
+                let mut parts = l.splitn(4, '\t');
                 let url = parts.next().unwrap_or("");
                 if url.is_empty() {
                     return None;
                 }
                 let title = parts.next().unwrap_or("");
                 let folder = parts.next().unwrap_or("");
-                Some(Bookmark::in_folder(url, title, folder))
+                let tags = parts.next().map(normalize_tags).unwrap_or_default();
+                Some(Bookmark::with_tags(url, title, folder, tags))
             })
             .collect()
     }
@@ -466,7 +513,15 @@ impl Bookmarks {
         self.list
             .iter()
             .map(|b| {
-                if b.folder.is_empty() {
+                if !b.tags.is_empty() {
+                    format!(
+                        "{}\t{}\t{}\t{}\n",
+                        clean(&b.url),
+                        clean(&b.title),
+                        clean(&b.folder),
+                        b.tags.join(",")
+                    )
+                } else if b.folder.is_empty() {
                     format!("{}\t{}\n", clean(&b.url), clean(&b.title))
                 } else {
                     format!("{}\t{}\t{}\n", clean(&b.url), clean(&b.title), clean(&b.folder))
@@ -486,6 +541,7 @@ impl Bookmarks {
     }
 
     /// Add `url` at top level if not already bookmarked. Returns `true` if added.
+    #[allow(dead_code)]
     pub fn add(&mut self, url: &str, title: &str) -> bool {
         if self.contains(url) {
             return false;
@@ -499,13 +555,68 @@ impl Bookmarks {
     /// already present. Returns `true` if added.
     #[allow(dead_code)]
     pub fn add_in_folder(&mut self, url: &str, title: &str, folder: &str) -> bool {
+        self.add_with_tags(url, title, folder, Vec::new())
+    }
+
+    /// Add `url` inside `folder` with normalized `tags` if `(url, folder)` is
+    /// not already present. Returns `true` if added.
+    pub fn add_with_tags(&mut self, url: &str, title: &str, folder: &str, tags: Vec<String>) -> bool {
         let folder = clean_bookmark_title(folder);
         if self.list.iter().any(|b| b.url == url && b.folder == folder) {
             return false;
         }
-        self.list.push(Bookmark::in_folder(url, clean_bookmark_title(title), folder));
+        let tags = normalize_tags(&tags.join(","));
+        self.list.push(Bookmark::with_tags(url, clean_bookmark_title(title), folder, tags));
         self.save();
         true
+    }
+
+    /// Replace the tags on the bookmark matching `(url, folder)`. Returns `true`
+    /// if a matching bookmark was found and updated.
+    pub fn set_tags(&mut self, url: &str, folder: &str, raw_tags: &str) -> bool {
+        let tags = normalize_tags(raw_tags);
+        if let Some(bm) = self.list.iter_mut().find(|b| b.url == url && b.folder == folder) {
+            bm.tags = tags;
+            self.save();
+            return true;
+        }
+        false
+    }
+
+    /// All unique tags assigned to any bookmark with `url` (ignoring `#fragment`).
+    pub fn tags_for_url(&self, url: &str) -> Vec<String> {
+        let base = url.split('#').next().unwrap_or(url);
+        let mut out = Vec::new();
+        for b in &self.list {
+            if b.url.split('#').next().unwrap_or(&b.url) == base {
+                for t in &b.tags {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `url` (ignoring `#fragment`) is bookmarked anywhere.
+    pub fn contains_base_url(&self, url: &str) -> bool {
+        let base = url.split('#').next().unwrap_or(url);
+        self.list.iter().any(|b| b.url.split('#').next().unwrap_or(&b.url) == base)
+    }
+
+    /// Distinct tags across all bookmarks with their usage counts, sorted by
+    /// count descending then alphabetically.
+    pub fn all_tags(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for b in &self.list {
+            for t in &b.tags {
+                *counts.entry(t.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
     /// Pick a unique folder name based on `base` (`"Flikar 2026-12-18"`, then
@@ -668,7 +779,8 @@ impl Bookmarks {
                                 if matches!(parsed.scheme(), "http" | "https") {
                                     let title = clean_bookmark_title(&dom.text_content(c));
                                     let folder = stack.last().cloned().unwrap_or_default();
-                                    out.push(Bookmark::in_folder(parsed.to_string(), title, folder));
+                                    let tags = dom.attribute(c, "tags").map(normalize_tags).unwrap_or_default();
+                                    out.push(Bookmark::with_tags(parsed.to_string(), title, folder, tags));
                                 }
                             }
                         }
@@ -721,7 +833,8 @@ impl Bookmarks {
                             if matches!(parsed.scheme(), "http" | "https") {
                                 let title = clean_bookmark_title(&dom.text_content(node));
                                 let folder = stack.last().cloned().unwrap_or_default();
-                                out.push(Bookmark::in_folder(parsed.to_string(), title, folder));
+                                let tags = dom.attribute(node, "tags").map(normalize_tags).unwrap_or_default();
+                                out.push(Bookmark::with_tags(parsed.to_string(), title, folder, tags));
                             }
                         }
                     }
@@ -794,10 +907,18 @@ impl Bookmarks {
              <H1>Bookmarks</H1>\n\
              <DL><p>\n",
         );
+        let tags_attr = |tags: &[String]| {
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" TAGS=\"{}\"", escape_html_attr(&tags.join(",")))
+            }
+        };
         for b in self.list.iter().filter(|b| b.folder.is_empty()) {
             let href = escape_html_attr(&b.url);
             let label = escape_html_text(&b.title);
-            out.push_str(&format!("    <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\">{label}</A>\n"));
+            let ta = tags_attr(&b.tags);
+            out.push_str(&format!("    <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\"{ta}>{label}</A>\n"));
         }
         for folder in self.folders() {
             let fname = escape_html_text(folder);
@@ -807,7 +928,8 @@ impl Bookmarks {
             for b in self.list.iter().filter(|b| b.folder == folder) {
                 let href = escape_html_attr(&b.url);
                 let label = escape_html_text(&b.title);
-                out.push_str(&format!("        <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\">{label}</A>\n"));
+                let ta = tags_attr(&b.tags);
+                out.push_str(&format!("        <DT><A HREF=\"{href}\" ADD_DATE=\"{timestamp}\"{ta}>{label}</A>\n"));
             }
             out.push_str("    </DL><p>\n");
         }
@@ -825,7 +947,18 @@ impl Bookmarks {
         &self.list
     }
 
-    /// Bookmarks whose address, title, or folder has every word of `input`.
+    fn badge_for(b: &Bookmark) -> Option<String> {
+        if !b.tags.is_empty() {
+            Some(format!("#{}", b.tags[0]))
+        } else if !b.folder.is_empty() {
+            Some(b.folder.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Bookmarks whose address, title, folder, or tags match every token of `input`.
+    /// Tokens starting with `#` specifically match bookmark tags (prefix or exact).
     pub fn matching(&self, input: &str) -> Vec<Suggestion> {
         let query = input.trim().to_lowercase();
         if query.is_empty() {
@@ -836,9 +969,18 @@ impl Bookmarks {
             .iter()
             .filter(|b| {
                 query.split_whitespace().all(|w| {
-                    b.url.to_lowercase().contains(w)
-                        || b.title.to_lowercase().contains(w)
-                        || b.folder.to_lowercase().contains(w)
+                    if let Some(tag_q) = w.strip_prefix('#') {
+                        if tag_q.is_empty() {
+                            !b.tags.is_empty()
+                        } else {
+                            b.tags.iter().any(|t| t.starts_with(tag_q))
+                        }
+                    } else {
+                        b.url.to_lowercase().contains(w)
+                            || b.title.to_lowercase().contains(w)
+                            || b.folder.to_lowercase().contains(w)
+                            || b.tags.iter().any(|t| t.contains(w))
+                    }
                 })
             })
             .filter(|b| seen.insert(b.url.as_str()))
@@ -847,14 +989,14 @@ impl Bookmarks {
                 title: b.title.clone(),
                 tab: None,
                 fill: None,
-                badge: (!b.folder.is_empty()).then(|| b.folder.clone()),
+                badge: Self::badge_for(b),
                 kind: SuggestionKind::Bookmark,
             })
             .collect()
     }
 
     /// Scoped bookmark suggestions for `@bookmarks` (lists up to `n` bookmarks
-    /// when `query` is empty, otherwise filters by every word of `query`).
+    /// when `query` is empty, otherwise filters by every word / `#tag` of `query`).
     pub fn matching_scoped(&self, query: &str, n: usize) -> Vec<Suggestion> {
         if query.trim().is_empty() {
             let mut seen = HashSet::new();
@@ -868,7 +1010,7 @@ impl Bookmarks {
                     title: b.title.clone(),
                     tab: None,
                     fill: None,
-                    badge: (!b.folder.is_empty()).then(|| b.folder.clone()),
+                    badge: Self::badge_for(b),
                     kind: SuggestionKind::Bookmark,
                 })
                 .collect();
@@ -1319,5 +1461,64 @@ mod tests {
         assert_eq!(directory_with(Some(custom.as_os_str()), Some(&exe)), Some(custom));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bookmark_tags_normalize_persist_roundtrip_and_filter() {
+        assert_eq!(
+            normalize_tags("#Rust, läslista; #rust  Browser, , ##dev"),
+            vec!["rust", "läslista", "browser", "dev"]
+        );
+        assert_eq!(format_tags(&["rust".into(), "dev".into()]), "rust, dev");
+
+        let mut b = Bookmarks::default();
+        assert!(b.add_with_tags(
+            "https://doc.rust-lang.org/book/",
+            "The Rust Book",
+            "",
+            vec!["#Rust".into(), "läslista".into()]
+        ));
+        assert!(b.add_with_tags(
+            "https://docs.rs/slop",
+            "Slop Docs",
+            "Dev",
+            vec!["rust".into(), "docs".into()]
+        ));
+        assert!(b.add("https://example.com/", "Untagged"));
+
+        // 2-col, 3-col, and 4-col TSV round-trip.
+        let tsv = b.serialize();
+        assert!(tsv.contains("https://doc.rust-lang.org/book/\tThe Rust Book\t\trust,läslista\n"));
+        assert!(tsv.contains("https://docs.rs/slop\tSlop Docs\tDev\trust,docs\n"));
+        assert!(tsv.contains("https://example.com/\tUntagged\n"));
+        assert_eq!(Bookmarks::parse(&tsv), b.list);
+
+        // Netscape HTML TAGS="..." export and import round-trip (top-level items first, then folders).
+        let html = b.export_netscape_html_at(1_797_595_200);
+        assert!(html.contains("TAGS=\"rust,läslista\""), "{html}");
+        assert!(html.contains("TAGS=\"rust,docs\""), "{html}");
+        let mut imported = Bookmarks::default();
+        assert_eq!(imported.import_netscape_html(&html), ImportSummary { added: 3, skipped: 0 });
+        assert_eq!(imported.all().len(), 3);
+        for bm in b.all() {
+            assert!(imported.all().contains(bm), "missing round-tripped bookmark: {bm:?}");
+        }
+
+        // Tag counts and queries (`#tag` and plain word).
+        assert_eq!(
+            b.all_tags(),
+            vec![("rust".into(), 2), ("docs".into(), 1), ("läslista".into(), 1)]
+        );
+        let by_hash = b.matching("#rust");
+        assert_eq!(by_hash.len(), 2);
+        assert_eq!(by_hash[0].badge.as_deref(), Some("#rust"));
+        assert_eq!(b.matching("#läs").len(), 1);
+        assert_eq!(b.matching("#rust docs").len(), 1);
+        assert_eq!(b.matching("#").len(), 2);
+
+        // Editing tags replaces them cleanly.
+        assert!(b.set_tags("https://example.com/", "", "news, #sweden"));
+        assert_eq!(b.tags_for_url("https://example.com/#section"), vec!["news", "sweden"]);
+        assert!(b.all()[2].has_tag("#SWEDEN"));
     }
 }

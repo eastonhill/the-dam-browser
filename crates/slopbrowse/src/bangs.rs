@@ -7,6 +7,7 @@
 //! tabs, saved bookmarks, or browsing history without falling back to a web
 //! search.
 
+use crate::page_index::PageIndex;
 use crate::profile::{Bookmarks, History, Suggestion, SuggestionKind};
 use crate::settings;
 
@@ -183,17 +184,20 @@ pub const BUILTIN_BANGS: &[Bang] = &[
 pub enum KeywordScope {
     /// `@tabs` (`@tab`): search and switch to open tabs.
     Tabs,
-    /// `@bookmarks` (`@bookmark`, `@bm`, `@b`): search saved bookmarks.
+    /// `@bookmarks` (`@bookmark`, `@bm`, `@b`): search saved bookmarks and `#tags`.
     Bookmarks,
     /// `@history` (`@hist`, `@h`): search browsing history.
     History,
+    /// `@pages` (`@page`, `@text`, `@search`): full-text search across visited pages and bookmarks.
+    Pages,
 }
 
 impl KeywordScope {
-    pub const ALL: [KeywordScope; 3] = [
+    pub const ALL: [KeywordScope; 4] = [
         KeywordScope::Tabs,
         KeywordScope::Bookmarks,
         KeywordScope::History,
+        KeywordScope::Pages,
     ];
 
     pub fn keyword(self) -> &'static str {
@@ -201,14 +205,16 @@ impl KeywordScope {
             KeywordScope::Tabs => "@tabs",
             KeywordScope::Bookmarks => "@bookmarks",
             KeywordScope::History => "@history",
+            KeywordScope::Pages => "@pages",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             KeywordScope::Tabs => "Sök bland öppna flikar",
-            KeywordScope::Bookmarks => "Sök bland bokmärken",
+            KeywordScope::Bookmarks => "Sök bland bokmärken och #taggar",
             KeywordScope::History => "Sök i historiken",
+            KeywordScope::Pages => "Fulltextsök i besökta sidor och bokmärken",
         }
     }
 
@@ -217,6 +223,7 @@ impl KeywordScope {
             KeywordScope::Tabs => SuggestionKind::Tab,
             KeywordScope::Bookmarks => SuggestionKind::Bookmark,
             KeywordScope::History => SuggestionKind::History,
+            KeywordScope::Pages => SuggestionKind::Search,
         }
     }
 
@@ -335,6 +342,7 @@ pub fn parse_keyword(input: &str) -> Option<KeywordMatch<'_>> {
         "tabs" | "tab" => KeywordScope::Tabs,
         "bookmarks" | "bookmark" | "bm" | "b" => KeywordScope::Bookmarks,
         "history" | "hist" | "h" => KeywordScope::History,
+        "pages" | "page" | "text" | "search" => KeywordScope::Pages,
         _ => return None,
     };
     Some(KeywordMatch { scope, query: rest })
@@ -379,12 +387,42 @@ pub fn filter_tabs(query: &str, tabs: &[(usize, String, String)], limit: usize) 
         .collect()
 }
 
+/// Format a local full-text search hit as an address-bar suggestion.
+fn hit_to_suggestion(hit: crate::page_index::SearchHit) -> Suggestion {
+    let base_title = if hit.title.is_empty() {
+        crate::profile::typed_form(&hit.url).to_string()
+    } else {
+        hit.title
+    };
+    let title = if hit.matched_in_body && !hit.snippet.is_empty() {
+        let short: String = hit.snippet.chars().take(76).collect();
+        format!("{base_title} — {short}")
+    } else {
+        base_title
+    };
+    let badge = if let Some(tag) = hit.tags.first() {
+        Some(format!("#{tag}"))
+    } else if hit.matched_in_body {
+        Some("Text".to_string())
+    } else {
+        None
+    };
+    Suggestion {
+        url: hit.url,
+        title,
+        tab: None,
+        fill: None,
+        badge,
+        kind: if hit.bookmarked { SuggestionKind::Bookmark } else { SuggestionKind::History },
+    }
+}
+
 /// Build the full list of address-bar suggestions for `typed`.
 ///
 /// * `all_tabs` holds `(tab_index, url, title)` with non-active tabs in
 ///   `all_tabs[..other_tab_count]` and optionally the active tab after them.
-/// * `@tabs` / `@bookmarks` / `@history` scopes return only items from that
-///   source and suppress the default web-search fallback.
+/// * `@tabs` / `@bookmarks` / `@history` / `@pages` scopes return only items
+///   from that source and suppress the default web-search fallback.
 /// * Partial `@…` or `!…` tokens surface keyword/bang completion hints whose
 ///   `fill` populates the address bar with the completed prefix + space.
 /// * Complete `!bang` inputs put the expanded bang search/landing row first.
@@ -394,6 +432,7 @@ pub fn suggest_for_input(
     other_tab_count: usize,
     visits: &History,
     bookmarks: &Bookmarks,
+    page_index: &PageIndex,
     search: settings::Search,
 ) -> Vec<Suggestion> {
     let q = typed.trim();
@@ -401,12 +440,51 @@ pub fn suggest_for_input(
         return Vec::new();
     }
 
-    // 1. Complete `@keyword` scope (`@tabs`, `@bookmarks`, `@history`).
+    // 1. Complete `@keyword` scope (`@tabs`, `@bookmarks`, `@history`, `@pages`).
     if let Some(kw) = parse_keyword(q) {
         return match kw.scope {
             KeywordScope::Tabs => filter_tabs(kw.query, all_tabs, MAX_SCOPED_SUGGESTIONS),
             KeywordScope::Bookmarks => bookmarks.matching_scoped(kw.query, MAX_SCOPED_SUGGESTIONS),
             KeywordScope::History => visits.suggest_history(kw.query, MAX_SCOPED_SUGGESTIONS),
+            KeywordScope::Pages => {
+                if kw.query.is_empty() {
+                    page_index
+                        .recent(MAX_SCOPED_SUGGESTIONS)
+                        .into_iter()
+                        .map(|p| {
+                            let tags = bookmarks.tags_for_url(&p.url);
+                            let bookmarked = bookmarks.contains_base_url(&p.url);
+                            Suggestion {
+                                url: p.url.clone(),
+                                title: if p.title.is_empty() {
+                                    crate::profile::typed_form(&p.url).to_string()
+                                } else {
+                                    p.title.clone()
+                                },
+                                tab: None,
+                                fill: None,
+                                badge: tags.first().map(|t| format!("#{t}")).or_else(|| Some("Text".into())),
+                                kind: if bookmarked { SuggestionKind::Bookmark } else { SuggestionKind::History },
+                            }
+                        })
+                        .collect()
+                } else {
+                    let mut rows: Vec<Suggestion> = page_index
+                        .search(kw.query, bookmarks, visits, MAX_SCOPED_SUGGESTIONS.saturating_sub(1))
+                        .into_iter()
+                        .map(hit_to_suggestion)
+                        .collect();
+                    rows.push(Suggestion {
+                        url: format!("about:search?q={}", query_encode(kw.query)),
+                        title: format!("Visa alla fulltextträffar för ”{}”", kw.query),
+                        tab: None,
+                        fill: None,
+                        badge: Some("@pages".into()),
+                        kind: SuggestionKind::Search,
+                    });
+                    rows
+                }
+            }
         };
     }
 
@@ -494,8 +572,8 @@ pub fn suggest_for_input(
         }
     }
 
-    // 5. Default unscoped suggestions: inactive open tabs, bookmarks, history,
-    //    plus a fallback search row.
+    // 5. Default unscoped suggestions: inactive open tabs, bookmarks (including
+    //    `#tags`), history, local full-text body matches, plus a fallback search row.
     let other_tabs = &all_tabs[..other_tab_count.min(all_tabs.len())];
     let marks = bookmarks.matching(typed);
     let mut out = visits.suggest(typed, other_tabs, MAX_UNSCOPED_SUGGESTIONS);
@@ -504,6 +582,21 @@ pub fn suggest_for_input(
         out.retain(|s| s.url != m.url || s.tab.is_some());
         if !out.iter().any(|s| s.url == m.url) {
             out.insert(at.min(out.len()), m);
+        }
+    }
+    if out.len() < MAX_UNSCOPED_SUGGESTIONS && q.chars().count() >= 3 {
+        let hits = page_index.search(q, bookmarks, visits, MAX_UNSCOPED_SUGGESTIONS);
+        for hit in hits {
+            if !hit.matched_in_body {
+                continue;
+            }
+            if out.iter().any(|s| s.url.split('#').next() == Some(hit.url.as_str())) {
+                continue;
+            }
+            out.push(hit_to_suggestion(hit));
+            if out.len() >= MAX_UNSCOPED_SUGGESTIONS {
+                break;
+            }
         }
     }
     out.truncate(MAX_UNSCOPED_SUGGESTIONS);
@@ -599,6 +692,7 @@ mod tests {
         history.record("https://rust-lang.org/", "Rust Language");
         let mut bookmarks = Bookmarks::default();
         bookmarks.add("https://docs.rs/", "docs.rs");
+        let page_index = PageIndex::default();
 
         // Inactive tabs first (0, 2), active tab last (1).
         let tabs = vec![
@@ -608,7 +702,7 @@ mod tests {
         ];
 
         // Bare `@tabs` lists all open tabs without any web-search row.
-        let all = suggest_for_input("@tabs", &tabs, 2, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let all = suggest_for_input("@tabs", &tabs, 2, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(all.len(), 3);
         assert!(all.iter().all(|s| s.kind == SuggestionKind::Tab && s.tab.is_some()));
         assert_eq!(all[0].tab, Some(0));
@@ -616,54 +710,78 @@ mod tests {
         assert_eq!(all[2].tab, Some(1));
 
         // `@tabs mdn css` filters by all words across title and URL.
-        let filtered = suggest_for_input("@tabs mdn css", &tabs, 2, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let filtered = suggest_for_input("@tabs mdn css", &tabs, 2, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].tab, Some(2));
         assert_eq!(filtered[0].title, "CSS — MDN");
 
         // `@tabs` can also match the active tab when no other tab matches.
-        let active_only = suggest_for_input("@tabs wikipedia", &tabs, 2, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let active_only = suggest_for_input("@tabs wikipedia", &tabs, 2, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(active_only.len(), 1);
         assert_eq!(active_only[0].tab, Some(1));
 
         // `@tabs nonexistent` returns empty (no web search fallback).
-        let none = suggest_for_input("@tabs nonexistent", &tabs, 2, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let none = suggest_for_input("@tabs nonexistent", &tabs, 2, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert!(none.is_empty());
     }
 
     #[test]
-    fn suggest_at_bookmarks_and_history_scopes() {
+    fn suggest_at_bookmarks_history_and_pages_scopes() {
         let mut history = History::default();
         history.record("https://example.com/a", "Alpha Page");
         history.record("https://example.com/b", "Beta Page");
         let mut bookmarks = Bookmarks::default();
-        bookmarks.add("https://rust-lang.org/", "Rust");
+        bookmarks.add_with_tags("https://rust-lang.org/", "Rust", "", vec!["systems".into(), "lang".into()]);
         bookmarks.add("https://github.com/", "GitHub");
+        let mut page_index = PageIndex::default();
+        page_index.record_at(
+            "https://example.com/a",
+            "Alpha Page",
+            "An unforgettable phrase about northern hydroelectric dams and beavers.",
+            1_700_000_100,
+        );
 
-        let bm_all = suggest_for_input("@bookmarks", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let bm_all = suggest_for_input("@bookmarks", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(bm_all.len(), 2);
         assert!(bm_all.iter().all(|s| s.kind == SuggestionKind::Bookmark));
 
-        let bm_rust = suggest_for_input("@bookmarks rust", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let bm_rust = suggest_for_input("@bookmarks rust", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(bm_rust.len(), 1);
         assert_eq!(bm_rust[0].url, "https://rust-lang.org/");
 
-        let hist_all = suggest_for_input("@history", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let bm_tag = suggest_for_input("@bookmarks #sys", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
+        assert_eq!(bm_tag.len(), 1);
+        assert_eq!(bm_tag[0].url, "https://rust-lang.org/");
+        assert_eq!(bm_tag[0].badge.as_deref(), Some("#systems"));
+
+        let hist_all = suggest_for_input("@history", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(hist_all.len(), 2);
         assert!(hist_all.iter().all(|s| s.kind == SuggestionKind::History));
 
-        let hist_beta = suggest_for_input("@history beta", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let hist_beta = suggest_for_input("@history beta", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(hist_beta.len(), 1);
         assert_eq!(hist_beta[0].url, "https://example.com/b");
+
+        let pages_hits = suggest_for_input("@pages hydroelectric dams", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
+        assert_eq!(pages_hits.len(), 2);
+        assert_eq!(pages_hits[0].url, "https://example.com/a");
+        assert_eq!(pages_hits[0].badge.as_deref(), Some("Text"));
+        assert!(pages_hits[0].title.contains("hydroelectric dams"));
+        assert_eq!(pages_hits[1].url, "about:search?q=hydroelectric+dams");
+
+        // Unscoped input also surfaces full-text body hits before the web search row.
+        let unscoped = suggest_for_input("hydroelectric dams", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
+        assert!(unscoped.iter().any(|s| s.url == "https://example.com/a" && s.badge.as_deref() == Some("Text")));
     }
 
     #[test]
     fn suggest_bang_and_partial_discovery() {
         let history = History::default();
         let bookmarks = Bookmarks::default();
+        let page_index = PageIndex::default();
 
         // Complete bang shows search row with badge.
-        let rows = suggest_for_input("!mdn grid", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let rows = suggest_for_input("!mdn grid", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].url, "https://developer.mozilla.org/en-US/search?q=grid");
         assert_eq!(rows[0].badge.as_deref(), Some("!mdn"));
@@ -671,7 +789,7 @@ mod tests {
         assert!(rows[0].title.contains("MDN Web Docs"));
 
         // Partial `!` lists core bangs with fill strings.
-        let bang_hints = suggest_for_input("!", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let bang_hints = suggest_for_input("!", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(bang_hints.len(), MAX_UNSCOPED_SUGGESTIONS);
         assert_eq!(bang_hints[0].fill.as_deref(), Some("!w "));
         assert_eq!(bang_hints[1].fill.as_deref(), Some("!yt "));
@@ -681,15 +799,20 @@ mod tests {
         assert_eq!(bang_hints[5].fill.as_deref(), Some("!mdn "));
 
         // Partial `!m` narrows to bangs starting with `m`.
-        let m_hints = suggest_for_input("!m", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        let m_hints = suggest_for_input("!m", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert!(m_hints.iter().any(|s| s.fill.as_deref() == Some("!mdn ")));
         assert!(m_hints.iter().any(|s| s.fill.as_deref() == Some("!maps ")));
 
-        // Partial `@t` narrows to `@tabs`.
-        let at_hints = suggest_for_input("@t", &[], 0, &history, &bookmarks, settings::Search::DuckDuckGo);
+        // Partial `@t` narrows to `@tabs`, `@p` narrows to `@pages`.
+        let at_hints = suggest_for_input("@t", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
         assert_eq!(at_hints.len(), 1);
         assert_eq!(at_hints[0].fill.as_deref(), Some("@tabs "));
         assert_eq!(at_hints[0].badge.as_deref(), Some("@tabs"));
+
+        let at_p = suggest_for_input("@p", &[], 0, &history, &bookmarks, &page_index, settings::Search::DuckDuckGo);
+        assert_eq!(at_p.len(), 1);
+        assert_eq!(at_p[0].fill.as_deref(), Some("@pages "));
+        assert_eq!(at_p[0].badge.as_deref(), Some("@pages"));
     }
 
     #[test]

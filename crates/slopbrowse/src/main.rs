@@ -56,6 +56,7 @@ mod media_process;
 mod multiprocess;
 mod security_ui;
 mod pages;
+mod page_index;
 mod passwords;
 mod pdf;
 mod peek;
@@ -775,7 +776,7 @@ fn new_tab_page(visits: &profile::History, bookmarks: &profile::Bookmarks) -> Pa
 /// The history page (Ctrl+H): the last pages visited, newest first.
 #[allow(dead_code)]
 fn history_page(visits: &profile::History) -> Page {
-    pages::history_page(visits, "", &theme::Theme::for_mode(settings::Settings::load().theme))
+    pages::history_page(visits, &page_index::PageIndex::default(), "", &theme::Theme::for_mode(settings::Settings::load().theme))
 }
 
 const DOWNLOADS: &str = pages::DOWNLOADS;
@@ -792,6 +793,7 @@ fn download_bar_contents(d: &downloads::Download) -> (String, bool, Vec<view::Ba
 }
 
 const BOOKMARKS: &str = pages::BOOKMARKS;
+const SEARCH: &str = pages::SEARCH;
 const PASSWORDS: &str = pages::PASSWORDS;
 const SETTINGS: &str = pages::SETTINGS;
 const HTTPS_ONLY: &str = pages::HTTPS_ONLY;
@@ -1248,10 +1250,37 @@ fn cli_builtin_page(
     theme: &theme::Theme,
     fake_update: Option<&update::ReleaseInfo>,
 ) -> Option<Page> {
-    match target {
+    let (base, query_str) = target.split_once('?').unwrap_or((target, ""));
+    let param = |name: &str| {
+        settings::form_pairs(query_str)
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    };
+    match base {
         NEW_TAB => Some(pages::new_tab_page(&profile::History::load(), &profile::Bookmarks::load(), theme, &build_info(), fake_update)),
-        BOOKMARKS => Some(pages::bookmarks_page(&profile::Bookmarks::load(), "", None, theme)),
-        "about:history" => Some(pages::history_page(&profile::History::load(), "", theme)),
+        BOOKMARKS => {
+            let q = param("tag")
+                .map(|t| if t.trim().is_empty() { String::new() } else { format!("#{}", t.trim().trim_start_matches('#')) })
+                .or_else(|| param("q"))
+                .unwrap_or_default();
+            Some(pages::bookmarks_page(&profile::Bookmarks::load(), &page_index::PageIndex::load(), &q, None, theme))
+        }
+        "about:history" => {
+            let q = param("q").unwrap_or_default();
+            Some(pages::history_page(&profile::History::load(), &page_index::PageIndex::load(), &q, theme))
+        }
+        SEARCH => {
+            let q = param("q").unwrap_or_default();
+            Some(pages::search_page(
+                &page_index::PageIndex::load(),
+                &profile::Bookmarks::load(),
+                &profile::History::load(),
+                &q,
+                settings.fulltext_index,
+                theme,
+            ))
+        }
         DOWNLOADS => Some(pages::downloads_page(&downloads::Downloads::load(), theme)),
         PASSWORDS => Some(pages::passwords_page(&passwords::PasswordStore::load(), settings.password_manager, "", None, None, theme)),
         SETTINGS => Some(pages::settings_page(settings, None, theme)),
@@ -5377,6 +5406,8 @@ struct App {
     /// address being typed, with the one picked by ↑ and ↓.
     visits: profile::History,
     bookmarks: profile::Bookmarks,
+    /// Local full-text index of visited pages (`page-index.tsv`).
+    page_index: page_index::PageIndex,
     suggestions: Vec<profile::Suggestion>,
     suggestion: Option<usize>,
     suggestion_hover: Option<usize>,
@@ -5472,6 +5503,8 @@ struct App {
     spinner_origin: Instant,
     /// Filter query for `about:history`.
     history_query: String,
+    /// Query for `about:search`.
+    search_query: String,
     /// Filter query and one-shot notice for `about:bookmarks`.
     bookmarks_query: String,
     bookmarks_notice: Option<String>,
@@ -5875,6 +5908,7 @@ impl App {
             menu_hover: None,
             visits: profile::History::load(),
             bookmarks: profile::Bookmarks::load(),
+            page_index: page_index::PageIndex::load(),
             suggestions: Vec::new(),
             suggestion: None,
             suggestion_hover: None,
@@ -5930,6 +5964,7 @@ impl App {
             passwords_notice: None,
             spinner_origin: Instant::now(),
             history_query: String::new(),
+            search_query: String::new(),
             bookmarks_query: String::new(),
             bookmarks_notice: None,
             prev_scroll_y: None,
@@ -7612,6 +7647,7 @@ impl App {
             menu::Command::ReportBug,
             menu::Command::Page("about:bookmarks"),
             menu::Command::Page("about:history"),
+            menu::Command::Page("about:search"),
             menu::Command::Page("about:downloads"),
             menu::Command::Page("about:passwords"),
             menu::Command::Page("about:settings"),
@@ -8338,9 +8374,46 @@ impl App {
 
     fn navigate_to_input(&mut self, input: &str) {
         match parse_user_input(input, self.settings.search) {
-            Ok(url) => self.navigate(url, true),
+            Ok(url) => self.navigate_from_chrome(url),
             Err(e) => self.show(message_page(Url::parse("about:error").unwrap(), "Ogiltig adress", &e, "#c5221f")),
         }
+    }
+
+    /// Navigate from trusted browser chrome (address bar / suggestion row),
+    /// honoring read-only query filters on `about:search`, `about:bookmarks`,
+    /// and `about:history` while keeping mutating `about:*` actions strictly
+    /// gated by `from_itself`.
+    fn navigate_from_chrome(&mut self, url: Url) {
+        if url.scheme() == "about" && let Some(q) = url.query() {
+            let fields = settings::form_pairs(q);
+            let field = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            match url.path() {
+                "search" => {
+                    if let Some(val) = field("q") {
+                        self.search_query = val.to_string();
+                    }
+                    return self.navigate(Url::parse(SEARCH).unwrap(), true);
+                }
+                "bookmarks" => {
+                    if let Some(tag) = field("tag") {
+                        let t = tag.trim().trim_start_matches('#');
+                        self.bookmarks_query = if t.is_empty() { String::new() } else { format!("#{t}") };
+                        return self.navigate(Url::parse(BOOKMARKS).unwrap(), true);
+                    } else if let Some(val) = field("q") {
+                        self.bookmarks_query = val.to_string();
+                        return self.navigate(Url::parse(BOOKMARKS).unwrap(), true);
+                    }
+                }
+                "history" => {
+                    if let Some(val) = field("q") {
+                        self.history_query = val.to_string();
+                        return self.navigate(Url::parse(pages::HISTORY).unwrap(), true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.navigate(url, true);
     }
 
     fn navigate(&mut self, url: Url, record_history: bool) {
@@ -8730,11 +8803,20 @@ impl App {
             NEW_TAB => Some(pages::new_tab_page(&self.visits, &self.bookmarks, &theme, &build_info(), self.available_update.as_ref())),
             BOOKMARKS => Some(pages::bookmarks_page(
                 &self.bookmarks,
+                &self.page_index,
                 &self.bookmarks_query,
                 self.bookmarks_notice.as_deref(),
                 &theme,
             )),
-            "about:history" => Some(pages::history_page(&self.visits, &self.history_query, &theme)),
+            "about:history" => Some(pages::history_page(&self.visits, &self.page_index, &self.history_query, &theme)),
+            SEARCH => Some(pages::search_page(
+                &self.page_index,
+                &self.bookmarks,
+                &self.visits,
+                &self.search_query,
+                self.settings.fulltext_index,
+                &theme,
+            )),
             DOWNLOADS => Some(pages::downloads_page(&self.downloads, &theme)),
             PASSWORDS => Some(pages::passwords_page(
                 &self.passwords,
@@ -8786,8 +8868,24 @@ impl App {
         match page {
             "bookmarks" => {
                 self.bookmarks_notice = None;
-                if let Some(q) = field("q") {
+                if let Some(tag) = field("tag") {
+                    let t = tag.trim().trim_start_matches('#');
+                    self.bookmarks_query = if t.is_empty() { String::new() } else { format!("#{t}") };
+                } else if let Some(q) = field("q") {
                     self.bookmarks_query = q.to_string();
+                } else if let Some(edit_url) = field("edit_tags_url") {
+                    let folder = field("edit_tags_folder").unwrap_or("");
+                    let raw_tags = field("edit_tags").unwrap_or("");
+                    if self.bookmarks.set_tags(edit_url, folder, raw_tags) {
+                        let norm = profile::normalize_tags(raw_tags);
+                        let msg = if norm.is_empty() {
+                            "Taggar borttagna från bokmärket.".to_string()
+                        } else {
+                            format!("Sparade taggar: {}", norm.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "))
+                        };
+                        self.bookmarks_notice = Some(msg);
+                        self.show_toast("Taggar sparade");
+                    }
                 } else if let Some(remove) = field("remove") {
                     let removed = match field("folder") {
                         Some(folder) => self.bookmarks.remove_in_folder(remove, folder),
@@ -8821,10 +8919,11 @@ impl App {
                 } else if let Some(raw_url) = field("add_url") {
                     let trimmed = raw_url.trim();
                     let title = field("add_title").unwrap_or("").trim();
+                    let tags = profile::normalize_tags(field("add_tags").unwrap_or(""));
                     match parse_user_url(trimmed) {
                         Ok(u) if matches!(u.scheme(), "http" | "https") => {
                             let url_str = u.to_string();
-                            if self.bookmarks.add(&url_str, title) {
+                            if self.bookmarks.add_with_tags(&url_str, title, "", tags) {
                                 self.bookmarks_notice = Some(format!("Lade till bokmärke: {url_str}"));
                                 self.show_toast("Bokmärke sparat");
                             } else {
@@ -8852,8 +8951,16 @@ impl App {
                 } else if let Some(remove) = field("remove") {
                     if self.visits.remove(remove) {
                         self.visits.save();
+                        if self.page_index.remove(remove) {
+                            self.page_index.save();
+                        }
                         self.show_toast("Borttagen ur historiken");
                     }
+                }
+            }
+            "search" => {
+                if let Some(q) = field("q") {
+                    self.search_query = q.to_string();
                 }
             }
             "downloads" => {
@@ -8940,7 +9047,14 @@ impl App {
                     Some("history") => {
                         self.visits.clear();
                         self.visits.save();
-                        self.settings_notice = Some("Historiken har rensats.".into());
+                        self.page_index.clear();
+                        self.page_index.save();
+                        self.settings_notice = Some("Historiken och sökindexet har rensats.".into());
+                    }
+                    Some("page_index") => {
+                        self.page_index.clear();
+                        self.page_index.save();
+                        self.settings_notice = Some("Det lokala sökindexet har rensats.".into());
                     }
                     Some("cookies") => {
                         self.client.clear_cookies();
@@ -11076,6 +11190,21 @@ impl App {
                     }
                 }
             }
+            multiprocess::HostEvent::PageIndexText { navigation_id, url, title, text } => {
+                if navigation_id == self.navigation && self.settings.fulltext_index {
+                    let site_lock = self.remote.as_ref().and_then(|r| r.site_lock());
+                    if validate_load_finished_url(site_lock, &url).is_ok() {
+                        if self.page_index.record(&url, &title, &text) {
+                            self.page_index.save();
+                        }
+                    } else {
+                        diag::event(
+                            "ipc_policy_violation",
+                            &[("kind", "PageIndexTextSiteLockMismatch".into()), ("url", diag::redact_log_url(&url))],
+                        );
+                    }
+                }
+            }
             multiprocess::HostEvent::EditState { navigation_id, editing } => {
                 if navigation_id == self.navigation {
                     self.page_editing = editing;
@@ -11705,7 +11834,15 @@ impl App {
             Some((a, b)) if b == self.edit.text().len() => &self.edit.text()[..a],
             _ => self.edit.text(),
         };
-        self.suggestions = bangs::suggest_for_input(typed, &tabs, other_tab_count, &self.visits, &self.bookmarks, self.settings.search);
+        self.suggestions = bangs::suggest_for_input(
+            typed,
+            &tabs,
+            other_tab_count,
+            &self.visits,
+            &self.bookmarks,
+            &self.page_index,
+            self.settings.search,
+        );
         self.suggestion = None;
     }
 
@@ -11726,7 +11863,7 @@ impl App {
         self.stop_editing();
         match (s.tab, Url::parse(&s.url)) {
             (Some(tab), _) if tab < self.tabs.len() => self.switch_to(tab),
-            (_, Ok(url)) => self.navigate(url, true),
+            (_, Ok(url)) => self.navigate_from_chrome(url),
             _ => {}
         }
     }
@@ -11780,8 +11917,15 @@ impl App {
                         match kw.scope {
                             bangs::KeywordScope::Bookmarks => self.navigate_to_input(pages::BOOKMARKS),
                             bangs::KeywordScope::History => self.navigate_to_input(pages::HISTORY),
+                            bangs::KeywordScope::Pages => {
+                                self.search_query.clear();
+                                self.navigate_to_input(pages::SEARCH);
+                            }
                             bangs::KeywordScope::Tabs => {}
                         }
+                    } else if kw.scope == bangs::KeywordScope::Pages {
+                        self.search_query = kw.query.to_string();
+                        self.navigate_to_input(pages::SEARCH);
                     }
                     return;
                 }
@@ -13482,6 +13626,12 @@ impl App {
                 self.current = Some(shown);
                 self.visits.record(&page.url.to_string(), page.title.as_deref().unwrap_or_default());
                 self.visits.save();
+                if self.settings.fulltext_index && matches!(page.url.scheme(), "http" | "https") {
+                    let body_text = page_index::extract_page_text(&page.dom);
+                    if self.page_index.record(&page.url.to_string(), page.title.as_deref().unwrap_or_default(), &body_text) {
+                        self.page_index.save();
+                    }
+                }
                 self.save_session();
                 if self.devtools.open {
                     self.devtools_refresh_all();
@@ -14859,23 +15009,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snap.folder, "Flikar 2026-12-18");
-        let bm_page = pages::bookmarks_page(&bm, "", Some("Importerade 2 bokmärken."), &theme);
+        let mut bm_index = page_index::PageIndex::default();
+        bm_index.record_at(
+            "https://rust-lang.org/",
+            "Rust Language",
+            "Fearless concurrency and zero-cost abstractions in systems programming.",
+            1_797_595_200,
+        );
+        bm.set_tags("https://rust-lang.org/", "", "systems, #lang");
+        let bm_page = pages::bookmarks_page(&bm, &bm_index, "", Some("Importerade 2 bokmärken."), &theme);
         let bm_html = bugreport::dom_markup(&bm_page.dom);
         assert!(bm_html.contains("Rust Language") && bm_html.contains("Docs.rs"));
         assert!(bm_html.contains("Flikar 2026-12-18") && bm_html.contains("Tab Alpha") && bm_html.contains("Tab Beta"));
         assert!(bm_html.contains("Importerade 2 bokmärken."));
+        assert!(bm_html.contains("#systems") && bm_html.contains("#lang"), "{bm_html}");
         let bm_links: Vec<&str> = bm_page.dom.descendants(slop_html::Document::ROOT).filter_map(|n| bm_page.dom.attribute(n, "href")).collect();
         assert!(bm_links.contains(&"about:bookmarks?import=1"), "{bm_links:?}");
         assert!(bm_links.contains(&"about:bookmarks?export=1"), "{bm_links:?}");
+        assert!(bm_links.contains(&"about:bookmarks?tag=systems"), "{bm_links:?}");
         assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?remove=")), "{bm_links:?}");
         assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?open_folder=")), "{bm_links:?}");
         assert!(bm_links.iter().any(|l| l.starts_with("about:bookmarks?remove_folder=")), "{bm_links:?}");
-        let bm_filtered = pages::bookmarks_page(&bm, "rust", None, &theme);
+        let bm_filtered = pages::bookmarks_page(&bm, &bm_index, "rust", None, &theme);
         let bm_filtered_html = bugreport::dom_markup(&bm_filtered.dom);
         assert!(bm_filtered_html.contains("Rust Language") && !bm_filtered_html.contains("Docs.rs"));
-        let bm_folder_filtered = pages::bookmarks_page(&bm, "2026-12-18", None, &theme);
+        let bm_tag_filtered = pages::bookmarks_page(&bm, &bm_index, "#systems", None, &theme);
+        let bm_tag_html = bugreport::dom_markup(&bm_tag_filtered.dom);
+        assert!(bm_tag_html.contains("Rust Language") && !bm_tag_html.contains("Docs.rs"));
+        let bm_body_filtered = pages::bookmarks_page(&bm, &bm_index, "\"zero-cost abstractions\"", None, &theme);
+        let bm_body_html = bugreport::dom_markup(&bm_body_filtered.dom);
+        assert!(bm_body_html.contains("Rust Language") && bm_body_html.contains("<mark>zero-cost abstractions</mark>"));
+        let bm_folder_filtered = pages::bookmarks_page(&bm, &bm_index, "2026-12-18", None, &theme);
         let bm_folder_html = bugreport::dom_markup(&bm_folder_filtered.dom);
         assert!(bm_folder_html.contains("Tab Alpha") && !bm_folder_html.contains("Docs.rs"));
+
+        // Local full-text search page (`about:search`) finds indexed phrases & tags.
+        let mut visits = profile::History::default();
+        visits.record("https://rust-lang.org/", "Rust Language");
+        let search_pg = pages::search_page(&bm_index, &bm, &visits, "\"fearless concurrency\"", true, &theme);
+        let search_html = bugreport::dom_markup(&search_pg.dom);
+        assert!(search_html.contains("Rust Language") && search_html.contains("#systems"));
+        assert!(search_html.contains("<mark>Fearless concurrency</mark>"), "{search_html}");
+
+        // History page also matches indexed body text and displays a highlighted snippet.
+        let hist_pg = pages::history_page(&visits, &bm_index, "zero-cost", &theme);
+        let hist_html = bugreport::dom_markup(&hist_pg.dom);
+        assert!(hist_html.contains("Rust Language") && hist_html.contains("<mark>zero-cost</mark>"), "{hist_html}");
     }
 
     #[test]

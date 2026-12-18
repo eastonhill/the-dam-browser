@@ -801,6 +801,14 @@ pub enum RendererToBrowser {
         navigation_id: u64,
         layers: Vec<OopifLayer>,
     },
+    /// Cleaned visible body text of a loaded `http(s)` page for the browser's
+    /// local full-text search index (capped in the renderer before IPC).
+    PageIndexText {
+        navigation_id: u64,
+        url: String,
+        title: String,
+        text: String,
+    },
 }
 
 impl Encode for RendererToBrowser {
@@ -1001,6 +1009,13 @@ impl Encode for RendererToBrowser {
                     }
                 }
             }
+            Self::PageIndexText { navigation_id, url, title, text } => {
+                enc.put_u8(25);
+                enc.put_u64(*navigation_id);
+                enc.put_str(url);
+                enc.put_str(title);
+                enc.put_str(text);
+            }
         }
     }
 }
@@ -1142,6 +1157,12 @@ impl Decode for RendererToBrowser {
                 }
                 Ok(Self::OopifLayers { navigation_id, layers })
             }
+            25 => Ok(Self::PageIndexText {
+                navigation_id: dec.get_u64()?,
+                url: dec.get_str()?,
+                title: dec.get_str()?,
+                text: dec.get_str()?,
+            }),
             d => Err(CodecError::InvalidDiscriminant(d)),
         }
     }
@@ -2551,6 +2572,12 @@ mod tests {
             RendererToBrowser::LoginFormDetected {
                 navigation_id: 9,
                 origin: "https://example.com".into(),
+            },
+            RendererToBrowser::PageIndexText {
+                navigation_id: 9,
+                url: "https://example.com/article".into(),
+                title: "Article Title".into(),
+                text: "Indexed body text for local full-text search.".into(),
             },
             RendererToBrowser::A11yTreeUpdated {
                 navigation_id: 9,
