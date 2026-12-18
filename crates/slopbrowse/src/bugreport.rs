@@ -2247,13 +2247,33 @@ impl App {
                     let _ = write!(out, "{}{}:{}", if i > 0 { "," } else { "" }, json(name), json(value));
                 }
                 out.push_str("},\"tabs\":[");
+                let dup_analysis = self.duplicate_analysis();
                 for i in 0..self.tabs.len() {
                     let url = if i == self.active { self.current.as_ref() } else { self.tabs[i].current.as_ref() };
                     let url = url.map(Url::to_string).unwrap_or_default();
-                    let _ = write!(out, "{}{{\"number\":{},\"shown\":{},\"url\":{},\"title\":{}}}", if i > 0 { "," } else { "" }, i + 1, i == self.active, json(&url), json(&self.tab_title(i)));
+                    let dup = dup_analysis.kind(i);
+                    let _ = write!(
+                        out,
+                        "{}{{\"number\":{},\"shown\":{},\"url\":{},\"title\":{},\"duplicate\":{},\"duplicate_copies\":{},\"duplicate_closable\":{}}}",
+                        if i > 0 { "," } else { "" },
+                        i + 1,
+                        i == self.active,
+                        json(&url),
+                        json(&self.tab_title(i)),
+                        dup.is_duplicate(),
+                        dup.copies(),
+                        dup.is_closable()
+                    );
                 }
                 let remote = self.remote.as_ref().map_or("null".to_string(), |r| r.pid().to_string());
-                let _ = write!(out, "],\"renderer_pid\":{remote},\"browser_pid\":{},\"log_file\":{}}}\n", std::process::id(), json(&crate::diag::log_path().map(|p| p.display().to_string()).unwrap_or_default()));
+                let _ = write!(
+                    out,
+                    "],\"duplicate_groups\":{},\"duplicate_closable_count\":{},\"renderer_pid\":{remote},\"browser_pid\":{},\"log_file\":{}}}\n",
+                    dup_analysis.group_count,
+                    dup_analysis.closable_count(),
+                    std::process::id(),
+                    json(&crate::diag::log_path().map(|p| p.display().to_string()).unwrap_or_default())
+                );
                 Reply::json(out)
             }
             Query::Console { last } => {

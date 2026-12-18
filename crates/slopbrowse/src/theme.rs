@@ -81,6 +81,7 @@ pub struct Theme {
     pub success: Color,
     pub success_soft: Color,
     pub warning: Color,
+    pub warning_soft: Color,
     // Popups, menus, dialogs
     pub popup_bg: Color,
     pub popup_border: Color,
@@ -155,6 +156,7 @@ impl Theme {
             success: rgb(56, 184, 124),            // #38b87c
             success_soft: rgb(19, 40, 29),         // #13281d
             warning: rgb(240, 164, 41),            // #f0a429
+            warning_soft: rgb(54, 36, 14),         // #36240e
             popup_bg: rgb(31, 22, 16),             // #1f1610
             popup_border: rgb(78, 54, 38),         // #4e3626
             popup_hover: rgb(44, 31, 22),          // #2c1f16
@@ -216,6 +218,7 @@ impl Theme {
             success: rgb(27, 138, 87),             // #1b8a57
             success_soft: rgb(230, 246, 238),      // #e6f6ee
             warning: rgb(184, 110, 0),             // #b86e00
+            warning_soft: rgb(254, 241, 214),      // #fef1d6
             popup_bg: rgb(255, 255, 255),          // #ffffff
             popup_border: rgb(211, 191, 168),      // #d3bfa8
             popup_hover: rgb(255, 251, 245),       // #fffbf5
@@ -276,6 +279,7 @@ impl Theme {
             success: rgb(21, 128, 61),
             success_soft: rgb(220, 252, 231),
             warning: rgb(180, 83, 9),
+            warning_soft: rgb(254, 243, 199),
             popup_bg: rgb(255, 255, 255),
             popup_border: rgb(212, 216, 224),
             popup_hover: rgb(241, 244, 249),

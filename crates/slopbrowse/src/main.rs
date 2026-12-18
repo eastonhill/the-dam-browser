@@ -74,6 +74,7 @@ mod split;
 mod settings;
 mod stream;
 mod sysdec;
+mod tab_duplicates;
 mod tab_mru;
 mod theme;
 mod timestretch;
@@ -1811,7 +1812,7 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
         let address = shown_address(&page.url);
         let title = page.title.clone().unwrap_or_else(|| page.url.to_string());
         let about_icon = (page.url.scheme() == "about").then(icons::app_icon_image).flatten();
-        let tabs = [chrome::TabView { title: &title, pinned: false, loading: false, audible: false, muted: false, favicon: about_icon.as_ref() }];
+        let tabs = [chrome::TabView { title: &title, pinned: false, loading: false, audible: false, muted: false, duplicate: tab_duplicates::DuplicateKind::None, favicon: about_icon.as_ref() }];
         let mut cache = chrome::ChromeCache::default();
         let mut geo = chrome::ChromeGeometry::default();
         let stats = client.stats();
@@ -1838,6 +1839,7 @@ fn screenshot(args: &[String], scripts: bool, gpu: bool, no_chrome: bool, multip
             adblock_blocked: stats.blocked,
             is_web_page: matches!(page.url.scheme(), "http" | "https"),
             menu_open: std::env::var_os("SLOP_SHOW_MENU").is_some(),
+            preview_close_duplicates: false,
             update_available: fake_update.is_some(),
             site_popover_open: false,
             hover: chrome::ChromeHover::None,
@@ -6691,6 +6693,39 @@ impl App {
         if i == self.active { self.muted } else { self.tabs.get(i).is_some_and(|t| t.muted) }
     }
 
+    fn tab_container(&self, i: usize) -> containers::ContainerId {
+        if i == self.active { self.container } else { self.tabs.get(i).map_or(containers::ContainerId::Default, |t| t.container) }
+    }
+
+    pub(crate) fn duplicate_analysis(&self) -> tab_duplicates::DuplicateAnalysis {
+        let urls: Vec<Option<String>> = (0..self.tabs.len()).map(|i| self.tab_url(i).map(|u| u.to_string())).collect();
+        let slots: Vec<tab_duplicates::TabSlot<'_>> = (0..self.tabs.len())
+            .map(|i| tab_duplicates::TabSlot {
+                url: urls[i].as_deref(),
+                pinned: self.tab_pinned(i),
+                container: self.tab_container(i),
+            })
+            .collect();
+        tab_duplicates::analyze(&slots, self.active)
+    }
+
+    fn previewing_close_duplicates(&self) -> bool {
+        if let Some(m) = &self.menu {
+            if let Some(row) = self.menu_hover {
+                if matches!(m.commands.get(row), Some(menu::Command::CloseDuplicateTabs(_))) {
+                    return true;
+                }
+            }
+        }
+        if let Some(p) = &self.palette {
+            let row = p.hover.unwrap_or(p.selected);
+            if matches!(p.chosen_action(row), Some(power::PaletteAction::Command(menu::Command::CloseDuplicateTabs(_)))) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Unload a background tab's DOM/layout/fonts/renderer to free RAM while
     /// preserving title, favicon, scroll position, history, and form drafts.
     fn hibernate_tab(&mut self, i: usize, manual: bool) -> bool {
@@ -6849,16 +6884,7 @@ impl App {
     }
 
     fn tab_menu_info(&self, i: usize) -> menu::TabMenuInfo {
-        let mut seen = std::collections::HashSet::new();
-        let mut has_duplicates = false;
-        for idx in 0..self.tabs.len() {
-            if let Some(u) = self.tab_url(idx) {
-                if !seen.insert(u.to_string()) {
-                    has_duplicates = true;
-                    break;
-                }
-            }
-        }
+        let closable_duplicates = self.duplicate_analysis().closable_count();
         let same_domain = self.tab_url(i).and_then(|u| u.host().map(|h| h.to_ascii_lowercase())).and_then(|host| {
             let count = (0..self.tabs.len())
                 .filter(|&idx| !self.tab_pinned(idx) && self.tab_url(idx).and_then(|u| u.host().map(|h| h.to_ascii_lowercase())).as_deref() == Some(host.as_str()))
@@ -6871,7 +6897,7 @@ impl App {
             muted: self.tab_muted(i),
             count: self.tabs.len(),
             has_closed: !self.closed.is_empty(),
-            has_duplicates,
+            closable_duplicates,
             same_domain,
         }
     }
@@ -6940,26 +6966,7 @@ impl App {
     }
 
     fn close_duplicate_tabs(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        // Pinned tabs and the active tab take priority when deduplicating.
-        for idx in 0..self.tabs.len() {
-            if self.tab_pinned(idx) || idx == self.active {
-                if let Some(u) = self.tab_url(idx) {
-                    seen.insert(u.to_string());
-                }
-            }
-        }
-        let mut to_close = Vec::new();
-        for idx in 0..self.tabs.len() {
-            if self.tab_pinned(idx) || idx == self.active {
-                continue;
-            }
-            if let Some(u) = self.tab_url(idx) {
-                if !seen.insert(u.to_string()) {
-                    to_close.push(idx);
-                }
-            }
-        }
+        let to_close = self.duplicate_analysis().closable_indices;
         let count = to_close.len();
         for idx in to_close.into_iter().rev() {
             self.close_tab(idx);
@@ -7460,15 +7467,23 @@ impl App {
         self.zapper_mode = false;
         let mut items: Vec<power::PaletteItem> = Vec::new();
         // 1. Open tabs
+        let dup_analysis = self.duplicate_analysis();
         for i in 0..self.tabs.len() {
             let title = self.tab_title(i);
             let sub = self.tab_url(i).map(|u| profile::typed_form(&u.to_string()).to_string()).unwrap_or_default();
+            let dup = dup_analysis.kind(i);
+            let shortcut = match (i == self.active, dup.is_duplicate()) {
+                (true, true) => format!("Aktiv · ×{}", dup.copies()),
+                (true, false) => "Aktiv".into(),
+                (false, true) => format!("Dubblett ×{}", dup.copies()),
+                (false, false) => String::new(),
+            };
             items.push(power::PaletteItem {
                 kind: power::PaletteKind::Tab,
                 icon: if self.tab_pinned(i) { icons::Icon::Pin } else { icons::Icon::Tab },
                 title,
                 subtitle: sub,
-                shortcut: if i == self.active { "Aktiv".into() } else { String::new() },
+                shortcut,
                 active: i == self.active,
                 action: power::PaletteAction::SwitchTab(i),
             });
@@ -7510,7 +7525,7 @@ impl App {
             menu::Command::NewContainerTab(containers::ContainerId::Work),
             menu::Command::NewContainerTab(containers::ContainerId::Personal),
             menu::Command::NewContainerTab(containers::ContainerId::Shopping),
-            menu::Command::CloseDuplicateTabs,
+            menu::Command::CloseDuplicateTabs(dup_analysis.closable_count()),
             menu::Command::CloseTabsLeft(self.active),
             menu::Command::CloseTabsRight(self.active),
             menu::Command::CloseOtherTabs(self.active),
@@ -7720,10 +7735,13 @@ impl App {
 
     fn open_tab_switcher(&mut self) {
         let s = self.scale();
+        let dup_analysis = self.duplicate_analysis();
         let commands: Vec<menu::Command> = (0..self.tabs.len())
             .map(|i| {
                 let prefix = if i == self.active { "● " } else { "" };
-                menu::Command::SwitchTab(i, format!("{prefix}{}", self.tab_title(i)))
+                let dup = dup_analysis.kind(i);
+                let suffix = if dup.is_duplicate() { format!(" [×{}]", dup.copies()) } else { String::new() };
+                menu::Command::SwitchTab(i, format!("{prefix}{}{suffix}", self.tab_title(i)))
             })
             .collect();
         if commands.is_empty() {
@@ -7911,7 +7929,7 @@ impl App {
             C::CloseTabsLeft(i) => self.close_tabs_left(i),
             C::CloseTabsRight(i) => self.close_tabs_right(i),
             C::CloseSameDomainTabs(i, _, _) => self.close_same_domain_tabs(i),
-            C::CloseDuplicateTabs => self.close_duplicate_tabs(),
+            C::CloseDuplicateTabs(_) => self.close_duplicate_tabs(),
             C::HibernateTab(i) => {
                 if self.hibernate_tab(i, true) {
                     self.show_toast("Flik satt i viloläge (RAM frigjort)");
@@ -12177,6 +12195,7 @@ impl App {
             let top_px = (top_css * scale).round() as i32;
             let top_h = top_px.max(0) as u32;
             let titles: Vec<String> = (0..self.tabs.len()).map(|i| self.tab_title(i)).collect();
+            let dup_analysis = self.duplicate_analysis();
             let tab_views: Vec<chrome::TabView> = (0..self.tabs.len())
                 .map(|i| {
                     let (pinned, loading, audible, muted, favicon) = if i == self.active {
@@ -12184,9 +12203,10 @@ impl App {
                     } else {
                         (self.tabs[i].pinned, self.tabs[i].loading, self.tabs[i].audible, self.tabs[i].muted, self.tabs[i].favicon.as_ref())
                     };
-                    chrome::TabView { title: &titles[i], pinned, loading, audible, muted, favicon }
+                    chrome::TabView { title: &titles[i], pinned, loading, audible, muted, duplicate: dup_analysis.kind(i), favicon }
                 })
                 .collect();
+            let preview_close_duplicates = self.previewing_close_duplicates();
             let spinner_frame = ((self.spinner_origin.elapsed().as_millis() / 85) % 12) as u8;
             let (progress, info, info_alert) = self.toolbar_info();
             let load_stats = if self.load_info.started.is_some() { self.client.stats() - self.load_info.stats_start } else { slop_net::Stats::default() };
@@ -12216,6 +12236,7 @@ impl App {
                 adblock_blocked: load_stats.blocked,
                 is_web_page,
                 menu_open: self.menu.as_ref().is_some_and(|m| m.app),
+                preview_close_duplicates,
                 update_available: self.available_update.is_some(),
                 site_popover_open: self.site_popover,
                 hover: self.chrome_hover,
@@ -12680,6 +12701,7 @@ impl App {
             chrome::paint_status(&mut self.canvas, &mut self.fonts, &mut self.chrome_cache, &status, self.cursor, &theme, scale);
         }
         let titles: Vec<String> = (0..self.tabs.len()).map(|i| self.tab_title(i)).collect();
+        let dup_analysis = self.duplicate_analysis();
         let tab_views: Vec<chrome::TabView> = (0..self.tabs.len())
             .map(|i| {
                 let (pinned, loading, audible, muted, favicon) = if i == self.active {
@@ -12687,9 +12709,10 @@ impl App {
                 } else {
                     (self.tabs[i].pinned, self.tabs[i].loading, self.tabs[i].audible, self.tabs[i].muted, self.tabs[i].favicon.as_ref())
                 };
-                chrome::TabView { title: &titles[i], pinned, loading, audible, muted, favicon }
+                chrome::TabView { title: &titles[i], pinned, loading, audible, muted, duplicate: dup_analysis.kind(i), favicon }
             })
             .collect();
+        let preview_close_duplicates = self.previewing_close_duplicates();
         let spinner_frame = ((self.spinner_origin.elapsed().as_millis() / 85) % 12) as u8;
         let (progress, info, info_alert) = self.toolbar_info();
         let load_stats = if self.load_info.started.is_some() { self.client.stats() - self.load_info.stats_start } else { slop_net::Stats::default() };
@@ -12719,6 +12742,7 @@ impl App {
             adblock_blocked: load_stats.blocked,
             is_web_page,
             menu_open: self.menu.as_ref().is_some_and(|m| m.app),
+            preview_close_duplicates,
             update_available: self.available_update.is_some(),
             site_popover_open: self.site_popover,
             hover: self.chrome_hover,

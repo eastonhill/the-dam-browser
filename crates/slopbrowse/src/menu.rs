@@ -56,8 +56,9 @@ pub enum Command {
     CloseTabsRight(usize),
     /// Close non-pinned tabs sharing `host` (tab index, host, count).
     CloseSameDomainTabs(usize, String, usize),
-    /// Close duplicate open tabs keeping the active/pinned copy.
-    CloseDuplicateTabs,
+    /// Close duplicate open tabs keeping the active/pinned copy (carries the
+    /// number of closable duplicates, or `0` for the generic palette entry).
+    CloseDuplicateTabs(usize),
     /// Hibernate a background tab to free RAM while preserving scroll/title/drafts.
     HibernateTab(usize),
     /// Hibernate all eligible inactive background tabs.
@@ -168,7 +169,7 @@ impl Command {
             | Command::CloseTabsLeft(_)
             | Command::CloseTabsRight(_)
             | Command::CloseSameDomainTabs(_, _, _)
-            | Command::CloseDuplicateTabs => Some(Icon::Close),
+            | Command::CloseDuplicateTabs(_) => Some(Icon::Close),
             Command::SortTabsByDomain => Some(Icon::Sort),
             Command::StartZapper | Command::ToggleDeSticky => Some(Icon::Zap),
             Command::ResetZappedHost => Some(Icon::Reload),
@@ -239,7 +240,7 @@ impl Command {
             Command::CloseTabsLeft(_) => "Stäng flikar till vänster".into(),
             Command::CloseTabsRight(_) => "Stäng flikar till höger".into(),
             Command::CloseSameDomainTabs(_, host, count) => format!("Stäng {count} flikar från {host}"),
-            Command::CloseDuplicateTabs => "Stäng dubblettflikar".into(),
+            Command::CloseDuplicateTabs(count) => crate::tab_duplicates::close_command_label(*count),
             Command::HibernateTab(_) => "Vila flik (frigör RAM)".into(),
             Command::HibernateInactiveTabs => "Vila inaktiva flikar (frigör RAM)".into(),
             Command::ToggleSplitView => "Dela vy (Split View)\tCtrl+Alt+S".into(),
@@ -350,7 +351,7 @@ pub struct TabMenuInfo {
     pub muted: bool,
     pub count: usize,
     pub has_closed: bool,
-    pub has_duplicates: bool,
+    pub closable_duplicates: usize,
     pub same_domain: Option<(String, usize)>,
 }
 
@@ -382,8 +383,8 @@ pub fn tab_commands(info: TabMenuInfo) -> Vec<Command> {
             out.push(Command::CloseSameDomainTabs(tab, host, n));
         }
     }
-    if info.has_duplicates {
-        out.push(Command::CloseDuplicateTabs);
+    if info.closable_duplicates > 0 {
+        out.push(Command::CloseDuplicateTabs(info.closable_duplicates));
     }
     out.push(Command::Separator);
     if info.count > 2 {
@@ -600,14 +601,19 @@ mod tests {
         assert_eq!(Command::Page("about:settings").label(), "Inställningar");
         assert_eq!(Command::Page("about:bookmarks").label(), "Bokmärken\tCtrl+Skift+O");
         assert_eq!(Command::BookmarkAllTabs.label(), "Bokmärk alla flikar\tCtrl+Skift+D");
-        let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, has_duplicates: true, same_domain: Some(("sv.wikipedia.org".into(), 2)) });
+        let mid = tab_commands(TabMenuInfo { tab: 1, pinned: false, muted: false, count: 3, has_closed: true, closable_duplicates: 2, same_domain: Some(("sv.wikipedia.org".into(), 2)) });
         assert!(mid.contains(&Command::CloseTabsLeft(1)) && mid.contains(&Command::CloseTabsRight(1)));
-        assert!(mid.contains(&Command::CloseDuplicateTabs));
+        assert!(mid.contains(&Command::CloseDuplicateTabs(2)));
+        assert_eq!(Command::CloseDuplicateTabs(1).label(), "Stäng 1 dubblettflik");
+        assert_eq!(Command::CloseDuplicateTabs(2).label(), "Stäng 2 dubblettflikar");
+        assert_eq!(Command::CloseDuplicateTabs(0).label(), "Stäng dubblettflikar");
         assert!(mid.contains(&Command::SortTabsByDomain));
         assert!(mid.contains(&Command::CopyAllTabsMarkdown) && mid.contains(&Command::BookmarkAllTabs));
         assert!(mid.contains(&Command::ToggleMuteTab(1, false)));
         assert!(mid.contains(&Command::CloseSameDomainTabs(1, "sv.wikipedia.org".into(), 2)));
-        assert!(!tab_commands(TabMenuInfo { tab: 0, pinned: false, muted: false, count: 3, has_closed: false, has_duplicates: false, same_domain: None }).contains(&Command::CloseTabsLeft(0)));
-        assert!(!tab_commands(TabMenuInfo { tab: 2, pinned: false, muted: true, count: 3, has_closed: false, has_duplicates: false, same_domain: None }).contains(&Command::CloseTabsRight(2)));
+        let no_dups = tab_commands(TabMenuInfo { tab: 0, pinned: false, muted: false, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None });
+        assert!(!no_dups.contains(&Command::CloseTabsLeft(0)));
+        assert!(!no_dups.iter().any(|c| matches!(c, Command::CloseDuplicateTabs(_))));
+        assert!(!tab_commands(TabMenuInfo { tab: 2, pinned: false, muted: true, count: 3, has_closed: false, closable_duplicates: 0, same_domain: None }).contains(&Command::CloseTabsRight(2)));
     }
 }

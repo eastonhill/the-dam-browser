@@ -109,6 +109,7 @@ pub struct TabView<'a> {
     pub loading: bool,
     pub audible: bool,
     pub muted: bool,
+    pub duplicate: crate::tab_duplicates::DuplicateKind,
     pub favicon: Option<&'a Image>,
 }
 
@@ -135,6 +136,9 @@ pub struct ChromeState<'a> {
     pub adblock_blocked: u64,
     pub is_web_page: bool,
     pub menu_open: bool,
+    /// True while hovering/highlighting `CloseDuplicateTabs` in a menu or the
+    /// command palette so every closable duplicate tab lights up in preview.
+    pub preview_close_duplicates: bool,
     pub update_available: bool,
     pub site_popover_open: bool,
     pub hover: ChromeHover,
@@ -162,6 +166,7 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
         t.loading.hash(&mut h);
         t.audible.hash(&mut h);
         t.muted.hash(&mut h);
+        t.duplicate.hash(&mut h);
         t.favicon.map(|f| f.rgba.as_ptr() as usize).hash(&mut h);
     }
     state.active.hash(&mut h);
@@ -195,6 +200,7 @@ pub fn chrome_hash(state: &ChromeState, width: u32, scale: f32) -> u64 {
     state.adblock_blocked.hash(&mut h);
     state.is_web_page.hash(&mut h);
     state.menu_open.hash(&mut h);
+    state.preview_close_duplicates.hash(&mut h);
     state.update_available.hash(&mut h);
     state.site_popover_open.hash(&mut h);
     std::mem::discriminant(&state.hover).hash(&mut h);
@@ -407,7 +413,15 @@ pub fn tooltip_for(hover: ChromeHover, state: &ChromeState) -> Option<String> {
             }
         }),
         ChromeHover::TabOverflowLeft | ChromeHover::TabOverflowRight => Some("Visa alla öppna flikar (Ctrl+Skift+A)".into()),
-        ChromeHover::Tab(i) => state.tabs.get(i).map(|t| t.title.to_string()),
+        ChromeHover::Tab(i) => state.tabs.get(i).map(|t| match t.duplicate {
+            crate::tab_duplicates::DuplicateKind::None => t.title.to_string(),
+            crate::tab_duplicates::DuplicateKind::Kept { copies, .. } => {
+                format!("{} — dubblettflik ({copies} kopior, behålls vid rensning)", t.title)
+            }
+            crate::tab_duplicates::DuplicateKind::Closable { copies, .. } => {
+                format!("{} — dubblettflik ({copies} kopior, stängs av ”Stäng dubblettflikar”)", t.title)
+            }
+        }),
         ChromeHover::Star => Some(match state.bookmarked {
             Some(true) => "Ta bort bokmärke (Ctrl+D)".into(),
             _ => "Bokmärk den här sidan (Ctrl+D)".into(),
@@ -483,20 +497,31 @@ fn paint_tabs(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut ChromeCa
     let r_top = (m.tab_radius * s).round() as i32;
     let ui = view::ui_font(fonts);
     let size = (if m.tab_height < 28.0 { 11.8 } else { 12.5 }) * s;
+    let hovered_dup_group = if state.preview_close_duplicates {
+        None
+    } else {
+        match state.hover {
+            ChromeHover::Tab(hi) | ChromeHover::TabClose(hi) | ChromeHover::TabAudio(hi) => {
+                state.tabs.get(hi).and_then(|tb| tb.duplicate.group())
+            }
+            _ => None,
+        }
+    };
 
     // 1. Pinned tabs on the left (compact favicon-only).
     for &idx in &pinned_indices {
         let tab = &state.tabs[idx];
         let is_active = idx == state.active;
         let is_hover = state.hover == ChromeHover::Tab(idx) || state.hover == ChromeHover::TabAudio(idx);
+        let group_linked = hovered_dup_group.is_some() && tab.duplicate.group() == hovered_dup_group;
         let rect = Rect::new(x_css * s, tab_top_css * s, PINNED_TAB_W * s, tab_h_css * s);
         if is_active {
             fill_rrect(canvas, cache, rect, [r_top, r_top, 0, 0], t.tab_active_bg, 255);
             // Subtle accent cap on pinned active tab.
-            fill_rrect(canvas, cache, Rect::new(rect.x + 8.0 * s, rect.y, rect.w - 16.0 * s, (2.5 * s).max(2.0),), [2; 4], t.accent, 255);
-        } else if is_hover {
+            fill_rrect(canvas, cache, Rect::new(rect.x + 8.0 * s, rect.y, rect.w - 16.0 * s, (2.5 * s).max(2.0),), [2; 4], if group_linked { t.warning } else { t.accent }, 255);
+        } else if is_hover || group_linked {
             let hr = Rect::new(rect.x + 1.0 * s, rect.y + 1.0 * s, rect.w - 2.0 * s, rect.h - 3.0 * s);
-            fill_rrect(canvas, cache, hr, [r_top - 1; 4], t.tab_hover_bg, 255);
+            fill_rrect(canvas, cache, hr, [r_top - 1; 4], if group_linked && !is_hover { t.warning_soft } else { t.tab_hover_bg }, 255);
         }
         if tab.audible || tab.muted {
             let icon = if tab.muted { Icon::VolumeOff } else { Icon::VolumeOn };
@@ -511,6 +536,23 @@ fn paint_tabs(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut ChromeCa
             geo.loading_spinners.push(rect);
         } else {
             draw_tab_icon(canvas, cache, tab, rect.x, rect.y, rect.w, rect.h, state.spinner_frame, s, t, is_active);
+        }
+        if tab.duplicate.is_duplicate() {
+            let dot = (5.5 * s).round().max(4.0);
+            let halo = dot + (2.0 * s).round().max(2.0);
+            let cx = rect.x + rect.w - 6.5 * s;
+            let cy = rect.y + 6.5 * s;
+            let halo_col = if is_active {
+                t.tab_active_bg
+            } else if is_hover {
+                t.tab_hover_bg
+            } else if group_linked {
+                t.warning_soft
+            } else {
+                t.strip_bg
+            };
+            fill_rrect(canvas, cache, Rect::new(cx - halo / 2.0, cy - halo / 2.0, halo, halo), [(halo / 2.0).round() as i32; 4], halo_col, 255);
+            fill_rrect(canvas, cache, Rect::new(cx - dot / 2.0, cy - dot / 2.0, dot, dot), [(dot / 2.0).round() as i32; 4], t.warning, 255);
         }
         geo.tabs.push((idx, rect, None));
         x_css += PINNED_TAB_W + 2.0;
@@ -553,20 +595,35 @@ fn paint_tabs(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut ChromeCa
             let is_active = idx == state.active;
             let is_hover = state.hover == ChromeHover::Tab(idx) || state.hover == ChromeHover::TabClose(idx) || state.hover == ChromeHover::TabAudio(idx);
             let is_dragged = state.dragging_tab == Some(idx);
+            let close_preview = state.preview_close_duplicates && tab.duplicate.is_closable();
+            let group_linked = hovered_dup_group.is_some() && tab.duplicate.group() == hovered_dup_group;
             let rect = Rect::new(x_css * s, tab_top_css * s, tw * s, tab_h_css * s);
 
             if is_active {
                 fill_rrect(canvas, cache, rect, [r_top, r_top, 0, 0], t.tab_active_bg, 255);
                 if is_dragged {
                     fill_rrect(canvas, cache, Rect::new(rect.x + 4.0 * s, rect.y, rect.w - 8.0 * s, (2.5 * s).max(2.0)), [2; 4], t.tab_drag_ring, 255);
+                } else if group_linked {
+                    fill_rrect(canvas, cache, Rect::new(rect.x + 8.0 * s, rect.y, rect.w - 16.0 * s, (2.0 * s).max(2.0)), [2; 4], t.warning, 255);
                 }
             } else {
-                if is_hover {
+                if close_preview {
+                    let hr = Rect::new(rect.x + 2.0 * s, rect.y + 1.0 * s, rect.w - 4.0 * s, rect.h - 3.0 * s);
+                    fill_rrect(canvas, cache, hr, [r_top - 1; 4], t.danger_soft, 255);
+                } else if is_hover {
                     let hr = Rect::new(rect.x + 2.0 * s, rect.y + 1.0 * s, rect.w - 4.0 * s, rect.h - 3.0 * s);
                     fill_rrect(canvas, cache, hr, [r_top - 1; 4], t.tab_hover_bg, 255);
+                } else if group_linked {
+                    let hr = Rect::new(rect.x + 2.0 * s, rect.y + 1.0 * s, rect.w - 4.0 * s, rect.h - 3.0 * s);
+                    fill_rrect(canvas, cache, hr, [r_top - 1; 4], t.warning_soft, 255);
+                }
+                if close_preview {
+                    fill_rrect(canvas, cache, Rect::new(rect.x + 6.0 * s, rect.y, rect.w - 12.0 * s, (2.5 * s).max(2.0)), [2; 4], t.danger, 255);
+                } else if tab.duplicate.is_closable() || group_linked {
+                    fill_rrect(canvas, cache, Rect::new(rect.x + 8.0 * s, rect.y, rect.w - 16.0 * s, (2.0 * s).max(2.0)), [2; 4], t.warning, 255);
                 }
                 let next_is_active = regular_indices.get(first + slot + 1).is_some_and(|&n| n == state.active);
-                if !is_hover && !next_is_active && slot + 1 < fit {
+                if !is_hover && !close_preview && !group_linked && !next_is_active && slot + 1 < fit {
                     let sep_h = (m.tab_height * 0.44 * s).round() as i32;
                     let sep_y = ((m.tab_height * 0.30) * s).round() as i32;
                     canvas.fill_rect((rect.x + rect.w - 1.0) as i32, sep_y, s.max(1.0) as i32, sep_h, t.tab_sep);
@@ -602,10 +659,45 @@ fn paint_tabs(canvas: &mut Canvas, fonts: &mut FontLibrary, cache: &mut ChromeCa
                 text_right = audio_rect.x - 4.0 * s;
             }
 
+            // Duplicate-tab badge pill (×2, ×3, …) right of title, left of audio/close.
+            if tab.duplicate.is_duplicate() {
+                let badge_label = format!("×{}", tab.duplicate.copies());
+                let badge_font_sz = 10.0 * s;
+                let badge_w = fonts.get(ui).measure(&badge_label, badge_font_sz) + 8.0 * s;
+                let badge_h = (15.0 * s).min(rect.h - 6.0 * s).max(11.0 * s);
+                let badge_x = text_right - badge_w;
+                if badge_x >= icon_box.x + icon_box.w + 20.0 * s {
+                    let badge_rect = Rect::new(badge_x, rect.y + (rect.h - badge_h) / 2.0, badge_w, badge_h);
+                    let br = [(badge_h / 2.0).round() as i32; 4];
+                    let (pill_bg, pill_border, pill_fg) = if close_preview {
+                        (t.danger, None, 0xffffff)
+                    } else if tab.duplicate.is_closable() || group_linked {
+                        (t.warning_soft, Some(t.warning), t.warning)
+                    } else {
+                        (t.warning_soft, None, t.warning)
+                    };
+                    fill_rrect(canvas, cache, badge_rect, br, pill_bg, 255);
+                    if let Some(border_col) = pill_border {
+                        stroke_rrect(canvas, cache, badge_rect, br, s.round().max(1.0) as i32, border_col, 255);
+                    }
+                    let font = fonts.get(ui);
+                    let badge_baseline = badge_rect.y + badge_rect.h / 2.0 + badge_font_sz * 0.34;
+                    font.draw(canvas, &badge_label, badge_rect.x + 4.0 * s, badge_baseline, badge_font_sz, pill_fg);
+                    text_right = badge_rect.x - 4.0 * s;
+                }
+            }
+
             // Title text
             let font = fonts.get(ui);
             let baseline = rect.y + rect.h / 2.0 + size * 0.34;
-            font.draw_clipped(canvas, tab.title, icon_box.x + icon_box.w + 5.0 * s, baseline, size, if is_active { t.text } else { t.muted }, text_right);
+            let title_col = if close_preview {
+                t.danger
+            } else if is_active {
+                t.text
+            } else {
+                t.muted
+            };
+            font.draw_clipped(canvas, tab.title, icon_box.x + icon_box.w + 5.0 * s, baseline, size, title_col, text_right);
 
             if show_close {
                 let close_hover = state.hover == ChromeHover::TabClose(idx);
@@ -1923,8 +2015,8 @@ mod tests {
         let mut cache = ChromeCache::default();
         let mut geo = ChromeGeometry::default();
         let tabs = [
-            TabView { title: "Pinned", pinned: true, loading: false, audible: false, muted: false, favicon: None },
-            TabView { title: "Example", pinned: false, loading: true, audible: true, muted: false, favicon: None },
+            TabView { title: "Pinned", pinned: true, loading: false, audible: false, muted: false, duplicate: crate::tab_duplicates::DuplicateKind::None, favicon: None },
+            TabView { title: "Example", pinned: false, loading: true, audible: true, muted: false, duplicate: crate::tab_duplicates::DuplicateKind::None, favicon: None },
         ];
         let state = ChromeState {
             tabs: &tabs,
@@ -1948,6 +2040,7 @@ mod tests {
             adblock_blocked: 7,
             is_web_page: true,
             menu_open: false,
+            preview_close_duplicates: false,
             update_available: false,
             site_popover_open: false,
             hover: ChromeHover::None,
@@ -1976,5 +2069,115 @@ mod tests {
         assert_eq!(geo.hit(center(info).0, center(info).1), ChromeHover::LoadInfo);
         assert_eq!(geo.hit(center(geo.bug).0, center(geo.bug).1), ChromeHover::Bug);
         assert_eq!(geo.hit(center(geo.menu).0, center(geo.menu).1), ChromeHover::Menu);
+    }
+
+    #[test]
+    fn duplicate_tab_indicators_render_distinct_pixels_hash_and_tooltips() {
+        use crate::tab_duplicates::DuplicateKind;
+
+        fn make_state<'a>(tabs: &'a [TabView<'a>], hover: ChromeHover, preview: bool, mode: ThemeMode) -> ChromeState<'a> {
+            ChromeState {
+                tabs,
+                active: 1,
+                dragging_tab: None,
+                spinner_frame: 0,
+                can_back: false,
+                can_forward: false,
+                address: "https://example.com/",
+                edit: None,
+                bookmarked: Some(false),
+                loading: false,
+                zoom: 1.0,
+                progress: None,
+                info: "",
+                info_alert: false,
+                error_count: 0,
+                show_load_stats: false,
+                adblock_enabled: true,
+                adblock_paused: false,
+                adblock_blocked: 0,
+                is_web_page: true,
+                menu_open: false,
+                preview_close_duplicates: preview,
+                update_available: false,
+                site_popover_open: false,
+                hover,
+                pressed: None,
+                theme: Theme::for_mode(mode),
+                metrics: Metrics::for_density(Density::Normal),
+                gpu_loading_overlay: false,
+            }
+        }
+
+        let unique_tabs = [
+            TabView { title: "Pinned", pinned: true, loading: false, audible: false, muted: false, duplicate: DuplicateKind::None, favicon: None },
+            TabView { title: "Example", pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::None, favicon: None },
+            TabView { title: "Example", pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::None, favicon: None },
+        ];
+        let dup_tabs = [
+            TabView { title: "Pinned", pinned: true, loading: false, audible: false, muted: false, duplicate: DuplicateKind::Kept { group: 1, copies: 3 }, favicon: None },
+            TabView { title: "Example", pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::Kept { group: 1, copies: 3 }, favicon: None },
+            TabView { title: "Example", pinned: false, loading: false, audible: false, muted: false, duplicate: DuplicateKind::Closable { group: 1, copies: 3 }, favicon: None },
+        ];
+
+        // chrome_hash must invalidate when duplicate state or close-preview toggles.
+        let s_unique = make_state(&unique_tabs, ChromeHover::None, false, ThemeMode::Dark);
+        let s_dup = make_state(&dup_tabs, ChromeHover::None, false, ThemeMode::Dark);
+        let s_preview = make_state(&dup_tabs, ChromeHover::None, true, ThemeMode::Dark);
+        assert_ne!(chrome_hash(&s_unique, 1100, 1.0), chrome_hash(&s_dup, 1100, 1.0));
+        assert_ne!(chrome_hash(&s_dup, 1100, 1.0), chrome_hash(&s_preview, 1100, 1.0));
+
+        // Tooltips clearly report kept vs closable duplicate counts.
+        assert_eq!(tooltip_for(ChromeHover::Tab(1), &s_unique).as_deref(), Some("Example"));
+        let kept_tip = tooltip_for(ChromeHover::Tab(1), &s_dup).unwrap();
+        assert!(kept_tip.contains("3 kopior") && kept_tip.contains("behålls"), "unexpected kept tooltip: {kept_tip}");
+        let closable_tip = tooltip_for(ChromeHover::Tab(2), &s_dup).unwrap();
+        assert!(closable_tip.contains("3 kopior") && closable_tip.contains("Stäng dubblettflikar"), "unexpected closable tooltip: {closable_tip}");
+
+        // Rendering across all three themes paints distinct pixels for unique vs duplicate vs close-preview.
+        let mut fonts = FontLibrary::new();
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Slate] {
+            let mut cache = ChromeCache::default();
+            let mut geo = ChromeGeometry::default();
+            let mut c_unique = Canvas::new(900, 80);
+            let mut c_dup = Canvas::new(900, 80);
+            let mut c_hover = Canvas::new(900, 80);
+            let mut c_preview = Canvas::new(900, 80);
+
+            paint_toolbar(&mut c_unique, &mut fonts, &mut cache, &make_state(&unique_tabs, ChromeHover::None, false, mode), 1.0, &mut geo);
+            paint_toolbar(&mut c_dup, &mut fonts, &mut cache, &make_state(&dup_tabs, ChromeHover::None, false, mode), 1.0, &mut geo);
+            paint_toolbar(&mut c_hover, &mut fonts, &mut cache, &make_state(&dup_tabs, ChromeHover::Tab(1), false, mode), 1.0, &mut geo);
+            paint_toolbar(&mut c_preview, &mut fonts, &mut cache, &make_state(&dup_tabs, ChromeHover::None, true, mode), 1.0, &mut geo);
+
+            assert_ne!(c_unique.pixels, c_dup.pixels, "duplicate indicator must visibly change tab strip in {mode:?}");
+            assert_ne!(c_dup.pixels, c_hover.pixels, "hovering a duplicate tab must visually link sibling duplicates in {mode:?}");
+            assert_ne!(c_dup.pixels, c_preview.pixels, "close-duplicate preview must visually highlight closable tabs in {mode:?}");
+
+            // Verify exact semantic colors land inside the expected tab rects.
+            let theme = Theme::for_mode(mode);
+            let rect_has_color = |canvas: &Canvas, rect: Rect, col: Color| -> bool {
+                let target = col & 0x00ff_ffff;
+                let x0 = (rect.x.floor() as usize).min(canvas.width);
+                let x1 = (rect.x + rect.w).ceil().min(canvas.width as f32) as usize;
+                let y0 = (rect.y.floor() as usize).min(canvas.height);
+                let y1 = (rect.y + rect.h).ceil().min(canvas.height as f32) as usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if (canvas.pixels[y * canvas.width + x] & 0x00ff_ffff) == target {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            let pinned_rect = geo.tabs[0].1;
+            let kept_rect = geo.tabs[1].1;
+            let closable_rect = geo.tabs[2].1;
+            assert!(rect_has_color(&c_dup, pinned_rect, theme.warning), "pinned duplicate tab must show warning dot in {mode:?}");
+            assert!(rect_has_color(&c_dup, closable_rect, theme.warning), "closable duplicate tab must show warning badge/bar in {mode:?}");
+            assert!(rect_has_color(&c_preview, closable_rect, theme.danger), "close-preview must highlight closable tab in danger color in {mode:?}");
+            assert!(!rect_has_color(&c_preview, pinned_rect, theme.danger), "close-preview must not highlight pinned tab in danger color in {mode:?}");
+            assert!(!rect_has_color(&c_preview, kept_rect, theme.danger), "close-preview must not highlight active kept tab in danger color in {mode:?}");
+        }
     }
 }
