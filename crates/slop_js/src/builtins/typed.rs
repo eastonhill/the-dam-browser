@@ -580,8 +580,14 @@ impl Runtime {
             }
         }
     }
-    pub(crate) fn typed_index_of_fast(&self, o: ObjId, start: usize, target: &Value) -> Option<i64> {
+    /// `len_before` is the length read before `fromIndex` was coerced
+    /// (§23.2.3.16/17 step 3); if coercion resized or detached the buffer,
+    /// the spec loop over the old length must run, so this returns None.
+    pub(crate) fn typed_index_of_fast(&self, o: ObjId, start: usize, target: &Value, len_before: usize) -> Option<i64> {
         let (kind, buf, off, len) = self.typed_info(o)?;
+        if len != len_before {
+            return None;
+        }
         if start >= len {
             return Some(-1);
         }

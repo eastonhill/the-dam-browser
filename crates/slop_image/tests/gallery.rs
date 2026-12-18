@@ -6,8 +6,18 @@
 use slop_image::{Image, decode};
 use std::path::PathBuf;
 
-fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/image-gallery/images")
+/// The gallery lives in the workshop repository since the repo split
+/// (`SlopBrowse/tools/image-gallery`). `SLOP_IMAGE_GALLERY` points at its
+/// `images` directory; otherwise the old in-tree path and the sibling
+/// checkout `../SlopBrowse` are tried.
+fn dir() -> Option<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        std::env::var_os("SLOP_IMAGE_GALLERY").map(PathBuf::from),
+        Some(root.join("../../tools/image-gallery/images")),
+        Some(root.join("../../../SlopBrowse/tools/image-gallery/images")),
+    ];
+    candidates.into_iter().flatten().find(|d| d.join("manifest.txt").is_file())
 }
 
 /// Largest difference in any channel and the mean, skipping pixels that
@@ -28,7 +38,11 @@ fn difference(a: &Image, b: &Image) -> (u8, f64) {
 
 #[test]
 fn every_gallery_picture_matches_its_reference() {
-    let manifest = std::fs::read_to_string(dir().join("manifest.txt")).expect("run tools/image-gallery/generate.py");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: image gallery not found (set SLOP_IMAGE_GALLERY to SlopBrowse/tools/image-gallery/images)");
+        return;
+    };
+    let manifest = std::fs::read_to_string(dir.join("manifest.txt")).expect("run tools/image-gallery/generate.py");
     let mut failures = Vec::new();
     let mut count = 0;
     for line in manifest.lines() {
@@ -36,8 +50,8 @@ fn every_gallery_picture_matches_its_reference() {
         let (Some(file), Some(reference), Some(tol)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let tol: u8 = tol.parse().unwrap();
         count += 1;
-        let expected = decode(&std::fs::read(dir().join(reference)).unwrap()).unwrap();
-        let result = match decode(&std::fs::read(dir().join(file)).unwrap()) {
+        let expected = decode(&std::fs::read(dir.join(reference)).unwrap()).unwrap();
+        let result = match decode(&std::fs::read(dir.join(file)).unwrap()) {
             Err(e) => Err(format!("{e}")),
             Ok(image) if (image.width, image.height) != (expected.width, expected.height) => {
                 Err(format!("{}x{}, expected {}x{}", image.width, image.height, expected.width, expected.height))

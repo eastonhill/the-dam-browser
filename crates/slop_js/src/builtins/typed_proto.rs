@@ -306,7 +306,7 @@ fn ta_includes(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
     let start = if n >= 0.0 { n } else { (len as f64 + n).max(0.0) } as usize;
     let target = arg(args, 0);
     if !matches!(target, Value::Number(v) if v.is_nan())
-        && let Some(pos) = rt.typed_index_of_fast(o, start, &target)
+        && let Some(pos) = rt.typed_index_of_fast(o, start, &target, len)
     {
         return Ok(Value::Bool(pos >= 0));
     }
@@ -329,7 +329,7 @@ fn ta_index_of(rt: &mut Runtime, this: &Value, args: &[Value]) -> R {
     }
     let start = if n >= 0.0 { n } else { (len as f64 + n).max(0.0) } as usize;
     let target = arg(args, 0);
-    if let Some(pos) = rt.typed_index_of_fast(o, start, &target) {
+    if let Some(pos) = rt.typed_index_of_fast(o, start, &target, len) {
         return Ok(Value::Number(pos as f64));
     }
     for k in start..len {
