@@ -724,7 +724,7 @@ pub(crate) fn length_with_font(s: &str, reference: f32, font_size: f32) -> Optio
     if s.is_empty() {
         return None;
     }
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("calc(") && s.ends_with(')') {
+    if s.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"calc(")) && s.ends_with(')') {
         let mut parser = CalcParser::new(&s[5..s.len() - 1], reference, font_size);
         let val = parser.parse_add()?;
         parser.skip_ws();
@@ -828,7 +828,7 @@ impl<'a> CalcParser<'a> {
             return None;
         }
         let rest = std::str::from_utf8(&self.src[self.pos..]).ok()?;
-        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("calc(") {
+        if rest.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"calc(")) {
             self.pos += 5;
             let v = self.parse_add()?;
             self.skip_ws();
@@ -1653,7 +1653,7 @@ fn path_data(v: &str) -> Option<&str> {
     if v.is_empty() || v.eq_ignore_ascii_case("none") {
         return None;
     }
-    if v.len() >= 5 && v[..5].eq_ignore_ascii_case("path(") {
+    if v.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"path(")) {
         let inner = v[5..].strip_suffix(')')?.trim();
         let inner = inner.trim_matches(|c| c == '"' || c == '\'');
         return (!inner.is_empty()).then_some(inner);
@@ -5642,5 +5642,26 @@ mod tests {
         );
         assert_eq!(pixel(&img_anim, 30, 60), [0, 128, 0, 255], "animated viewBox stretches green half over left");
         assert_eq!(pixel(&img_anim, 180, 60), [0, 128, 0, 255], "animated viewBox stretches green half over right");
+    }
+
+    #[test]
+    fn multibyte_utf8_prefix_checks_do_not_panic() {
+        // Byte offset 5 lands inside the 3-byte U+FFFD char (bytes 3..6).
+        let bad = "abc\u{FFFD})";
+        assert_eq!(length_with_font(bad, 100.0, 16.0), None);
+        assert_eq!(length_with_font(&format!("calc({bad})"), 100.0, 16.0), None);
+        assert_eq!(path_data(bad), Some(bad));
+
+        // End-to-end SVG render with non-ASCII gradient stop offset and path d.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                <defs><linearGradient id="g"><stop offset="{bad}" stop-color="red"/></linearGradient></defs>
+                <rect width="32" height="32" fill="url(#g)"/>
+                <path d="{bad}" fill="blue"/>
+            </svg>"#
+        );
+        let parsed = Svg::parse(&svg).expect("svg parses");
+        let img = parsed.render(32, 32);
+        assert_eq!((img.width, img.height), (32, 32));
     }
 }

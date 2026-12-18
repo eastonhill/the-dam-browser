@@ -18,6 +18,12 @@ slop_url = { path = "../crates/slop_url" }
 slop_image = { path = "../crates/slop_image" }
 slop_js = { path = "../crates/slop_js" }
 slop_wasm = { path = "../crates/slop_wasm" }
+slop_font = { path = "../crates/slop_font" }
+slop_media = { path = "../crates/slop_media" }
+slop_svg = { path = "../crates/slop_svg" }
+slop_brotli = { path = "../crates/slop_brotli" }
+slop_deflate = { path = "../crates/slop_deflate" }
+slop_quic = { path = "../crates/slop_quic" }
 
 [[bin]]
 name = "fuzz_ipc_codec"
@@ -52,4 +58,29 @@ doc = false
 [[bin]]
 name = "fuzz_wasm"
 path = "fuzz_targets/fuzz_wasm.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_font"
+path = "fuzz_targets/fuzz_font.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_media"
+path = "fuzz_targets/fuzz_media.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_svg"
+path = "fuzz_targets/fuzz_svg.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_compression"
+path = "fuzz_targets/fuzz_compression.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_quic"
+path = "fuzz_targets/fuzz_quic.rs"
 doc = false

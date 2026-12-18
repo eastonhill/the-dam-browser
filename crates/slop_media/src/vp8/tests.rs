@@ -1848,3 +1848,20 @@ fn bad_frames_are_errors_not_panics() {
     }
     assert!(d.decode(&key).unwrap().is_some());
 }
+
+#[test]
+fn tiny_huge_dimension_keyframe_rejected_immediately() {
+    // 18-byte fuzz_media timeout repro: declares 3584x10087 keyframe with first_size=0.
+    let bomb = [
+        0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x4e, 0x67, 0x67, 0x53, 0x00, 0x00, 0x53, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    let mut d = Decoder::new();
+    let t0 = std::time::Instant::now();
+    assert_eq!(d.decode(&bomb), Err(Error::Truncated));
+    // Same with non-zero tiny first_size=1.
+    let mut bomb2 = bomb;
+    bomb2[0] = 0x30; // first_size = 1
+    assert_eq!(d.decode(&bomb2), Err(Error::Truncated));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+}

@@ -293,8 +293,17 @@ impl Decoder {
                 _ => return Err(Error::NoKeyFrame),
             }
         };
-        if first_size > rest.len() {
+        if first_size == 0 || first_size > rest.len() {
             return Err(Error::Truncated);
+        }
+        // Keyframe macroblock modes use fixed RFC 6386 probabilities (~1.67 bits/MB
+        // minimum), so a tiny first partition cannot encode a huge frame. Reject
+        // before allocating multi-megabyte frame buffers.
+        if key_frame {
+            let mb_count = size.0.div_ceil(16) * size.1.div_ceil(16);
+            if first_size.saturating_add(16) < mb_count / 16 {
+                return Err(Error::Truncated);
+            }
         }
         let (first, rest) = rest.split_at(first_size);
         let mut br = BoolDecoder::new(first);
@@ -319,7 +328,7 @@ impl Decoder {
             self.infos = vec![MbInfo::OUTSIDE; self.mb_w * self.mb_h];
         }
         let mut frame =
-            self.decode_macroblocks(&header, &state, references.as_ref(), &mut br, &mut parts);
+            self.decode_macroblocks(&header, &state, references.as_ref(), &mut br, &mut parts)?;
         loop_filter(&mut frame, &self.filter_infos(&header, &state));
         let frame = Arc::new(frame);
 
@@ -396,7 +405,7 @@ impl Decoder {
         refs: Option<&[Arc<Frame>; 3]>,
         br: &mut BoolDecoder,
         parts: &mut [BoolDecoder],
-    ) -> Frame {
+    ) -> Result<Frame, Error> {
         let (mb_w, mb_h) = (self.mb_w, self.mb_h);
         let mut frame = Frame::blank(self.width, self.height);
         let (ys, uvs) = (frame.y_stride, frame.uv_stride);
@@ -449,6 +458,9 @@ impl Decoder {
             }
 
             for mb_x in 0..mb_w {
+                if br.exhausted() || tokens.exhausted() {
+                    return Err(Error::Truncated);
+                }
                 let i = mb_y * mb_w + mb_x;
                 // Section 19.3, the macroblock header.
                 let mut mb = MbInfo::OUTSIDE;
@@ -706,7 +718,7 @@ impl Decoder {
                 }
             }
         }
-        frame
+        Ok(frame)
     }
 }
 

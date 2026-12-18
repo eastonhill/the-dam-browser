@@ -20,12 +20,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, FontError> {
 /// Assemble an sfnt from its tables.
 fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     tables.sort_by_key(|t| t.0);
-    let count = tables.len() as u16;
+    let count = u16::try_from(tables.len()).unwrap_or(u16::MAX);
     let entry_selector = 15u16.saturating_sub(count.max(1).leading_zeros() as u16);
-    let search_range = 16 << entry_selector;
+    let search_range = 16u16.wrapping_shl(u32::from(entry_selector));
     let mut out = Vec::with_capacity(12 + tables.iter().map(|t| 16 + t.1.len() + 3).sum::<usize>());
     out.extend_from_slice(&flavor.to_be_bytes());
-    for v in [count, search_range, entry_selector, (count * 16).wrapping_sub(search_range)] {
+    for v in [count, search_range, entry_selector, count.wrapping_mul(16).wrapping_sub(search_range)] {
         out.extend_from_slice(&v.to_be_bytes());
     }
     let mut offset = 12 + 16 * tables.len();
@@ -46,6 +46,9 @@ fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
 fn woff1(d: &[u8]) -> Result<Vec<u8>, FontError> {
     let flavor = rd_u32(d, 4).ok_or(Truncated)?;
     let count = rd_u16(d, 12).ok_or(Truncated)? as usize;
+    if count > 4095 {
+        return Err(Malformed("too many WOFF tables"));
+    }
     let mut tables = Vec::with_capacity(count);
     let mut total = 0usize;
     for i in 0..count {
@@ -157,6 +160,9 @@ fn woff2(d: &[u8]) -> Result<Vec<u8>, FontError> {
         return Err(Unsupported("WOFF2 font collections"));
     }
     let count = rd_u16(d, 12).ok_or(Truncated)? as usize;
+    if count > 4095 {
+        return Err(Malformed("too many WOFF tables"));
+    }
     let compressed_size = rd_u32(d, 20).ok_or(Truncated)? as usize;
 
     struct Entry {
@@ -436,5 +442,18 @@ mod tests {
         // not copied once per directory entry.
         let entries = vec![(b"test", 8, 0); 1000];
         assert!(matches!(woff1(&woff(&entries, &data)), Err(Malformed(_))));
+    }
+
+    #[test]
+    fn woff_rejects_excessive_table_count_without_overflow() {
+        // count = 4096 would overflow u16 searchRange/rangeShift in build_sfnt.
+        let mut hdr = b"wOFF\0\x01\0\0".to_vec();
+        hdr.extend([0; 4]);
+        hdr.extend(4096u16.to_be_bytes());
+        hdr.resize(44, 0);
+        assert!(matches!(woff1(&hdr), Err(Malformed(_))));
+        hdr[..4].copy_from_slice(b"wOF2");
+        hdr.resize(48, 0);
+        assert!(matches!(woff2(&hdr), Err(Malformed(_))));
     }
 }
