@@ -3332,7 +3332,10 @@ pub unsafe extern "C" fn jit_call_op(ctx: *mut JitCtx, pc: usize, argc: u32) -> 
                     } else if n == 1 {
                         if fptr == crate::builtins::array::push as *const () as usize {
                             if let Value::Object(arr_id) = rt.heap.val_stack[slen - 2] {
-                                let can_fast = {
+                                // As in `Array.prototype.push` itself: an index on the prototype
+                                // chain (a setter on `Array.prototype[n]`, say) must be [[Set]]
+                                // through, and it may freeze the array before `length` is set.
+                                let can_fast = !crate::builtins::array::proto_has_indices(rt, arr_id) && {
                                     let obj = rt.heap.get(arr_id);
                                     obj.extensible
                                         && matches!(&obj.kind, Kind::Array(a) if a.sparse == 0 && a.len_writable && a.elems.len() == a.len as usize && (a.len as usize + 1) < u32::MAX as usize)

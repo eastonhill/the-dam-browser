@@ -276,8 +276,17 @@ pub(crate) fn proto_has_indices(rt: &Runtime, o: ObjId) -> bool {
             }
             Kind::String(s) if !s.is_empty() => return true,
             _ => {
-                if obj.props.iter().any(|(k, _)| matches!(k, PropKey::Index(_))) {
-                    return true;
+                let h = &rt.heap;
+                let known = h.no_index_proto.get() == p.0 && h.no_index_epoch.get() == h.proto_epoch;
+                if !known {
+                    if obj.props.iter().any(|(k, _)| matches!(k, PropKey::Index(_))) {
+                        return true;
+                    }
+                    // Only a prototype's key additions bump the epoch.
+                    if obj.is_proto {
+                        h.no_index_proto.set(p.0);
+                        h.no_index_epoch.set(h.proto_epoch);
+                    }
                 }
             }
         }

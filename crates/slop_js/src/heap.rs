@@ -4062,6 +4062,11 @@ pub struct Heap {
     pub ta_len_protos: [std::cell::Cell<u64>; 4],
     pub ta_len_epoch: std::cell::Cell<u64>,
     pub ta_len_next: std::cell::Cell<u8>,
+    /// An ordinary prototype object (`ObjId` index; `u32::MAX`: none) seen to have no index
+    /// keys at `proto_epoch` `no_index_epoch`; adding a key to a prototype bumps the epoch.
+    /// Saves `builtins::array::proto_has_indices` a scan of `Object.prototype` on every `push`.
+    pub no_index_proto: std::cell::Cell<u32>,
+    pub no_index_epoch: std::cell::Cell<u64>,
     pub allocated: usize,
     pub threshold: usize,
     /// Approximate bytes allocated since the last collection.
@@ -4128,6 +4133,8 @@ impl Heap {
             ta_len_protos: std::array::from_fn(|_| std::cell::Cell::new(u64::MAX)),
             ta_len_epoch: std::cell::Cell::new(0),
             ta_len_next: std::cell::Cell::new(0),
+            no_index_proto: std::cell::Cell::new(u32::MAX),
+            no_index_epoch: std::cell::Cell::new(0),
             allocated: 0,
             threshold: 20_000,
             bytes: 0,
@@ -4172,6 +4179,8 @@ impl Heap {
             ta_len_protos: std::array::from_fn(|_| std::cell::Cell::new(u64::MAX)),
             ta_len_epoch: std::cell::Cell::new(0),
             ta_len_next: std::cell::Cell::new(0),
+            no_index_proto: std::cell::Cell::new(u32::MAX),
+            no_index_epoch: std::cell::Cell::new(0),
             allocated: self.allocated,
             threshold: self.threshold,
             bytes: self.bytes,

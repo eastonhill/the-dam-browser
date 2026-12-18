@@ -4849,3 +4849,48 @@ fn jit_typed_array_length_respects_prototype_chain() {
         "ok"
     "#);
 }
+
+/// `arr.push(x)` called from compiled code must go through indices on the prototype chain like
+/// `Array.prototype.push` does: a setter on `Array.prototype[n]` runs, and if it freezes the
+/// array or makes `length` non-writable, setting `length` throws (test262
+/// `Array/prototype/push/set-length-array-*`, found with `SLOP_JIT_THRESHOLD=1`).
+#[test]
+fn jit_array_push_respects_prototype_setters() {
+    run(r#"
+        function tryPush(a, v) { try { a.push(v); return "ok " + a.length; } catch (e) { return e.constructor.name; } }
+        for (let t = 0; t < 200; t++) assertEq(tryPush([], 1), "ok 1");
+
+        const a = [];
+        let calls = 0;
+        Object.defineProperty(Array.prototype, "0", { set(_) { calls++; Object.freeze(a); }, configurable: true });
+        assertEq(tryPush(a, 1), "TypeError", "frozen by the prototype's setter");
+        assertEq(a.length, 0);
+        assertEq(a.hasOwnProperty(0), false);
+        assertEq(calls, 1);
+        delete Array.prototype[0];
+
+        const b = [1, 2];
+        Object.defineProperty(Array.prototype, "2", { set(_) { Object.defineProperty(b, "length", { writable: false }); }, configurable: true });
+        assertEq(tryPush(b, 3), "TypeError", "length made non-writable by the setter");
+        assertEq(b.length, 2);
+        delete Array.prototype[2];
+
+        for (let t = 0; t < 50; t++) assertEq(tryPush([7], 8), "ok 2", "fast path again afterwards");
+
+        // Indices added to Object.prototype after `push` has seen it without any
+        // (builtins::array::proto_has_indices remembers that until the prototype changes).
+        let seen = 0;
+        Object.defineProperty(Object.prototype, "1", { set(_) { seen++; }, configurable: true });
+        const c = [0];
+        assertEq(tryPush(c, 5), "ok 2", "setter on Object.prototype[1]");
+        assertEq(seen, 1);
+        assertEq(c.hasOwnProperty(1), false);
+        delete Object.prototype[1];
+        Object.prototype[3] = "inherited";
+        const d = [0, 1, 2];
+        assertEq(tryPush(d, 9), "ok 4");
+        assertEq(d[3], 9, "a plain inherited index does not stop the push");
+        delete Object.prototype[3];
+        "ok"
+    "#);
+}
