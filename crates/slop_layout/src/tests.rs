@@ -5225,3 +5225,66 @@ fn try_update_hit_transforms_patches_2d_translate_without_items() {
     let rb = reference.boxes.iter().find(|b| b.node == id).unwrap().transformed_border_box();
     assert!((pb[0] - rb[0]).abs() < 0.01 && (pb[1] - rb[1]).abs() < 0.01 && (pb[2] - rb[2]).abs() < 0.01 && (pb[3] - rb[3]).abs() < 0.01, "patched={pb:?} ref={rb:?}");
 }
+
+#[test]
+fn flex_row_stretch_skip_and_relayout_cases_are_exact() {
+    let html = r#"<style>
+      body { margin: 0; }
+      .row { display: flex; flex-direction: row; width: 400px; }
+      .def-row { display: flex; flex-direction: row; width: 400px; height: 120px; }
+      .col-plain { display: flex; flex-direction: column; width: 100px; }
+      .col-grow { display: flex; flex-direction: column; width: 100px; }
+      .col-end { display: flex; flex-direction: column; justify-content: flex-end; width: 100px; }
+      .col-abs { display: flex; flex-direction: column; position: relative; width: 100px; }
+      .abs-bot { position: absolute; bottom: 4px; left: 0; right: 0; height: 16px; }
+      .tall { height: 200px; width: 100px; }
+      .short { height: 30px; }
+      .grow { flex-grow: 1; }
+      .pct { height: 50%; }
+    </style>
+    <div class="row">
+      <div id="plain_col" class="col-plain"><div id="plain_child" class="short"></div></div>
+      <div id="abs_col" class="col-abs"><div class="short"></div><div id="abs_bot" class="abs-bot"></div></div>
+      <div id="tall1" class="tall"></div>
+    </div>
+    <div class="row">
+      <div id="prefix_tall" class="tall"></div>
+      <div id="grow_col" class="col-grow"><div id="grow_child" class="short grow"></div></div>
+      <div id="end_col" class="col-end"><div id="end_child" class="short"></div></div>
+    </div>
+    <div class="def-row">
+      <div id="def_col" class="col-plain"><div id="def_pct" class="pct"></div></div>
+    </div>"#;
+    let doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let styles = slop_style::style_document(&doc, &sheets, &env);
+    let res = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let box_of = |id: &str| {
+        let n = node_of(&doc, id);
+        res.boxes.iter().find(|b| b.node == n).unwrap_or_else(|| panic!("missing box {id}"))
+    };
+
+    // Plain column-flex item stretched via set_height: height=200, child stays at top (y=0, h=30).
+    assert!((box_of("plain_col").h - 200.0).abs() < 0.5);
+    assert!((box_of("plain_child").y - 0.0).abs() < 0.5);
+    assert!((box_of("plain_child").h - 30.0).abs() < 0.5);
+    // Abspos bottom-anchored child inside stretched flex item must relocate to bottom (200 - 4 - 16 = 180).
+    assert!((box_of("abs_bot").y - 180.0).abs() < 0.5);
+
+    // Prefix-skipped row: prefix_tall keeps y=200/h=200, grow_child stretches to 200, end_child aligns to bottom (y=370).
+    assert!((box_of("prefix_tall").y - 200.0).abs() < 0.5);
+    assert!((box_of("prefix_tall").h - 200.0).abs() < 0.5);
+    assert!((box_of("grow_child").h - 200.0).abs() < 0.5);
+    assert!((box_of("end_child").y - 370.0).abs() < 0.5);
+
+    // Definite-height single-line row pre-forces stretched height in pass 0: 50% of 120 = 60.
+    assert!((box_of("def_col").h - 120.0).abs() < 0.5);
+    assert!((box_of("def_pct").h - 60.0).abs() < 0.5);
+}

@@ -9475,6 +9475,69 @@ impl PreparedSheets {
         meta.anc_attrs.contains(&name.to_ascii_lowercase())
     }
 
+    /// Element-aware counterpart of [`Self::attr_change_affects_descendants`]:
+    /// checks whether any ancestor attribute selector for `name` can match `e`
+    /// AND actually changes its match state between `old` and `new`.
+    /// Prevents a single `[style*="..."]` or `[data-*="..."]` ancestor rule in
+    /// a large stylesheet from forcing deep subtree restyles on every element.
+    pub fn attr_change_affects_descendants_on(&self, e: &slop_html::ElementData, quirks: bool, name: &str, old: Option<&str>, new: Option<&str>) -> bool {
+        let meta = &self.prepared.meta;
+        let is_html = e.namespace == slop_html::Namespace::Html;
+        let anc_attr_matches = |lower: &str, filter_class_id: bool| -> bool {
+            let Some(entries) = meta.anc_attr_entries.get(lower) else {
+                return false;
+            };
+            let unknown_vals = old.is_none() && new.is_none();
+            entries.iter().any(|&(c, enclosing, a)| {
+                if !unknown_vals && a.matches_value(old, is_html) == a.matches_value(new, is_html) {
+                    return false;
+                }
+                let compound_ok = |comp: &slop_css::selector::Compound| -> bool {
+                    if filter_class_id && !quirks {
+                        compound_may_match_element(comp, e)
+                    } else if let Some(tag) = &comp.tag {
+                        e.name.eq_ignore_ascii_case(tag)
+                    } else {
+                        true
+                    }
+                };
+                compound_ok(c) && enclosing.is_none_or(compound_ok)
+            })
+        };
+        if name == "class" {
+            if quirks {
+                return true;
+            }
+            if anc_attr_matches("class", false) {
+                return true;
+            }
+            let (old, new) = (old.unwrap_or(""), new.unwrap_or(""));
+            let changed = |a: &str, b: &str| a.split_ascii_whitespace().any(|c| !b.split_ascii_whitespace().any(|d| d == c) && meta.anc_classes.contains(c));
+            return changed(old, new) || changed(new, old);
+        }
+        if name == "id" {
+            if quirks {
+                return true;
+            }
+            if anc_attr_matches("id", false) {
+                return true;
+            }
+            return old != new && (old.is_some_and(|v| meta.anc_ids.contains(v)) || new.is_some_and(|v| meta.anc_ids.contains(v)));
+        }
+        if name == "style" {
+            return anc_attr_matches("style", true);
+        }
+        if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
+            return true;
+        }
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        anc_attr_matches(lower.as_ref(), true)
+    }
+
     /// Whether moving element `e`'s siblings around (inserting or removing
     /// one) can change styles; `next`/`prev`: `e` is the element right
     /// after/before the place of the change (both when that place is not
@@ -11288,6 +11351,9 @@ struct SelectorMeta<'a> {
     /// Lowercase attribute names appearing in a non-subject compound with a
     /// descendant/child combinator to its right (or inside a nested selector context).
     anc_attrs: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
+    /// Per-attribute ancestor compound entries `(compound, enclosing, attr_selector)`
+    /// for element- and value-aware descendant invalidation.
+    anc_attr_entries: values::FastMap<String, Vec<(&'a slop_css::selector::Compound, Option<&'a slop_css::selector::Compound>, &'a slop_css::selector::AttrSelector)>>,
     /// Any selector contains `+` or `~`.
     has_sibling_combinators: bool,
     /// Classes appearing in a compound on the left of `+` or `~`.
@@ -11612,6 +11678,11 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
             };
             if is_anc {
                 insert_str_set(&mut meta.anc_attrs, lower.as_ref());
+                if let Some(list) = meta.anc_attr_entries.get_mut(lower.as_ref()) {
+                    list.push((c, enclosing, a));
+                } else {
+                    meta.anc_attr_entries.insert(lower.as_ref().to_string(), vec![(c, enclosing, a)]);
+                }
             }
             insert_str_set(&mut meta.used_attrs, lower.as_ref());
         }
@@ -23547,5 +23618,42 @@ mod tests {
         assert!(prepared.restyle_subtrees_timed(&doc, &mut map, &[reader], &empty, None).is_none());
         let full = prepared.style(&doc, &empty, None);
         assert_eq!(full.before.get(&reader).map(|p| p.content.as_str()), Some("5"));
+    }
+
+    #[test]
+    fn attr_change_affects_descendants_on_filters_element_and_value_delta() {
+        let html = r#"<!doctype html><html><head><style>
+            .card[style*="display: none"] .inner { color: red; }
+            section[style] p { color: green; }
+            [data-mode="dark"] span { color: blue; }
+        </style></head><body>
+            <div id="other" style="opacity: 1"><span>a</span></div>
+            <div id="card" class="card" style="opacity: 1"><span class="inner">b</span></div>
+            <section id="sec" style="opacity: 1"><p>c</p></section>
+        </body></html>"#;
+        let doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let el = |id: &str| {
+            let n = doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+            doc.element(n).unwrap()
+        };
+
+        // Unrelated element changing inline style never matches `.card[style*=...]` or `section[style]`.
+        assert!(!prepared.attr_change_affects_descendants_on(el("other"), false, "style", Some("opacity: 1"), Some("opacity: 0.5")));
+        assert!(!prepared.attr_change_affects_descendants_on(el("other"), false, "style", None, Some("opacity: 1")));
+
+        // `.card` changing style without flipping `display: none` stays shallow; flipping it triggers deep.
+        assert!(!prepared.attr_change_affects_descendants_on(el("card"), false, "style", Some("opacity: 1"), Some("opacity: 0")));
+        assert!(prepared.attr_change_affects_descendants_on(el("card"), false, "style", Some("opacity: 1"), Some("display: none")));
+
+        // `section[style]` presence selector: Some -> Some does not flip match; None -> Some does.
+        assert!(!prepared.attr_change_affects_descendants_on(el("sec"), false, "style", Some("opacity: 1"), Some("opacity: 0.2")));
+        assert!(prepared.attr_change_affects_descendants_on(el("sec"), false, "style", None, Some("opacity: 1")));
+
+        // `[data-mode="dark"]`: unchanged non-matching values stay shallow; flipping to "dark" triggers deep.
+        assert!(!prepared.attr_change_affects_descendants_on(el("other"), false, "data-mode", Some("light"), Some("auto")));
+        assert!(prepared.attr_change_affects_descendants_on(el("other"), false, "data-mode", Some("light"), Some("dark")));
     }
 }

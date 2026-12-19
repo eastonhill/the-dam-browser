@@ -1574,6 +1574,42 @@ impl StyleDirty {
         existing.push(raw);
     }
 
+    const MAX_ROOTS: usize = 1024;
+
+    /// Drop any root covered by a non-shallow ancestor already in `roots`
+    /// (as well as out-of-bounds nodes). Returns `true` if `Document::ROOT`
+    /// is present as a non-shallow root (requiring `StyleDirty::Full`).
+    fn compact_with_dom(roots: &mut Vec<NodeId>, dom: &Document) -> bool {
+        let mut deep: HashSet<NodeId> = HashSet::with_capacity(roots.len());
+        for &raw in roots.iter() {
+            if raw & slop_style::SHALLOW_ROOT == 0 {
+                if raw == Document::ROOT {
+                    return true;
+                }
+                deep.insert(raw);
+            }
+        }
+        if deep.is_empty() {
+            roots.retain(|&raw| (raw & !slop_style::SHALLOW_ROOT) < dom.nodes.len());
+            return false;
+        }
+        roots.retain(|&raw| {
+            let id = raw & !slop_style::SHALLOW_ROOT;
+            if id >= dom.nodes.len() {
+                return false;
+            }
+            let mut cur = dom.parent(id);
+            while let Some(anc) = cur {
+                if deep.contains(&anc) {
+                    return false;
+                }
+                cur = dom.parent(anc);
+            }
+            true
+        });
+        false
+    }
+
     pub fn merge(&mut self, other: StyleDirty) {
         match (&mut *self, other) {
             (_, StyleDirty::Clean) | (StyleDirty::Full, _) => {}
@@ -1583,7 +1619,7 @@ impl StyleDirty {
                 for r in roots {
                     Self::push_merged_root(&mut dedup, r);
                 }
-                if dedup.len() > 512 {
+                if dedup.len() > Self::MAX_ROOTS {
                     *self = StyleDirty::Full;
                 } else {
                     *self = StyleDirty::Subtrees(dedup);
@@ -1593,7 +1629,7 @@ impl StyleDirty {
                 for r in roots {
                     Self::push_merged_root(existing, r);
                 }
-                if existing.len() > 512 {
+                if existing.len() > Self::MAX_ROOTS {
                     *self = StyleDirty::Full;
                 }
             }
@@ -1601,27 +1637,55 @@ impl StyleDirty {
     }
 
     pub fn merge_roots(&mut self, roots: &[NodeId]) {
+        self.merge_roots_with_dom(None, roots);
+    }
+
+    /// Merge dirty subtree roots, compacting descendants covered by already-dirty
+    /// non-shallow ancestors when `dom` is available before overflowing to `Full`.
+    /// Returns `true` iff this call promoted `self` from non-`Full` to `Full`.
+    pub fn merge_roots_with_dom(&mut self, dom: Option<&Document>, roots: &[NodeId]) -> bool {
         match self {
             StyleDirty::Clean => {
-                let mut dedup = Vec::with_capacity(roots.len());
+                let mut dedup = Vec::with_capacity(roots.len().min(Self::MAX_ROOTS + 1));
                 for &r in roots {
                     Self::push_merged_root(&mut dedup, r);
                 }
-                if dedup.len() > 512 {
+                if dedup.len() > 256
+                    && let Some(dom) = dom
+                    && Self::compact_with_dom(&mut dedup, dom)
+                {
                     *self = StyleDirty::Full;
-                } else {
-                    *self = StyleDirty::Subtrees(dedup);
+                    return true;
                 }
+                if dedup.len() > Self::MAX_ROOTS {
+                    *self = StyleDirty::Full;
+                    return true;
+                }
+                *self = StyleDirty::Subtrees(dedup);
+                false
             }
             StyleDirty::Subtrees(existing) => {
+                let prev_len = existing.len();
                 for &r in roots {
                     Self::push_merged_root(existing, r);
                 }
-                if existing.len() > 512 {
+                let crossed = (prev_len <= 256 && existing.len() > 256)
+                    || (prev_len <= 512 && existing.len() > 512)
+                    || existing.len() > Self::MAX_ROOTS;
+                if crossed
+                    && let Some(dom) = dom
+                    && Self::compact_with_dom(existing, dom)
+                {
                     *self = StyleDirty::Full;
+                    return true;
                 }
+                if existing.len() > Self::MAX_ROOTS {
+                    *self = StyleDirty::Full;
+                    return true;
+                }
+                false
             }
-            StyleDirty::Full => {}
+            StyleDirty::Full => false,
         }
     }
 }
@@ -3351,6 +3415,7 @@ impl State {
         self.touch_subtrees_with_dom(borrow.as_deref(), roots);
     }
 
+    #[track_caller]
     fn touch_subtrees_with_dom(&self, dom: Option<&Document>, roots: &[NodeId]) {
         self.bump_main();
         self.dirty.set(true);
@@ -3364,7 +3429,7 @@ impl State {
                 }
             }
         }
-        self.ui_style_dirty.borrow_mut().merge_roots(roots);
+        self.ui_style_dirty.borrow_mut().merge_roots_with_dom(dom, roots);
         {
             let mut cache = self.styles.borrow_mut();
             if !cache.is_empty() {
@@ -3405,10 +3470,15 @@ impl State {
         self.miss_time.set(Duration::ZERO);
         self.geometry_fresh.set(false);
         if self.last_styles.borrow().is_none() {
+            if !matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
+                self.full_reason.set(std::panic::Location::caller());
+            }
             *self.style_dirty.borrow_mut() = StyleDirty::Full;
             return;
         }
-        self.style_dirty.borrow_mut().merge_roots(roots);
+        if self.style_dirty.borrow_mut().merge_roots_with_dom(dom, roots) {
+            self.full_reason.set(std::panic::Location::caller());
+        }
     }
 
     /// An attribute on connected element `id` changed (set or removed).
@@ -3457,12 +3527,14 @@ impl State {
         // Inline `style="..."` only affects `id`'s own style (plus inherited
         // properties, which `SHALLOW_ROOT` propagates automatically) unless a
         // CSS rule literally contains a `[style...]` attribute selector.
-        if name == "style" && !p.uses_attr("style") {
+        if name == "style" {
             if new_val.is_some_and(|v| v.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))) {
                 self.ui_resources_dirty.set(self.ui_resources_dirty.get() | UI_RES_BG);
             }
-            self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
-            return;
+            if !p.uses_attr("style") {
+                self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
+                return;
+            }
         }
         let attr_res = match name {
             "src" | "srcset" | "sizes" | "loading" | "poster" => UI_RES_IMAGES,
@@ -3547,11 +3619,21 @@ impl State {
             return;
         }
         let doc_el = dom.document_element();
+        let affects_desc = p.attr_change_affects_descendants_on(e, quirks, name, old_val, new_val);
         if Some(id) == doc_el {
+            let mut has_roots = Vec::new();
+            if !affects_desc
+                && !matches!(name, "dir" | "lang" | "inert")
+                && p.collect_has_for_attr(dom, id, name, old_val, new_val, &mut has_roots)
+                && has_roots.is_empty()
+            {
+                self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
+                return;
+            }
             self.touch_style_full();
             return;
         }
-        let self_root = if p.attr_change_affects_descendants(quirks, name, old_val, new_val) {
+        let self_root = if affects_desc {
             id
         } else {
             id | slop_style::SHALLOW_ROOT
@@ -4103,7 +4185,7 @@ impl State {
             frame.style_dirty = StyleDirty::Full;
             return;
         }
-        let self_root = if p.attr_change_affects_descendants(quirks, name, old_val, new_val) {
+        let self_root = if p.attr_change_affects_descendants_on(e, quirks, name, old_val, new_val) {
             id
         } else {
             id | slop_style::SHALLOW_ROOT
@@ -11278,24 +11360,25 @@ fn set_attr_raw(st: &State, id: NodeId, name: &str, value: &str) {
 
 fn set_style_attr_fast(st: &State, id: NodeId, value: &str) {
     let mut dom = st.dom.borrow_mut();
-    if dom.attribute_ns(id, None, "style").map(|a| a.value.as_str()) != Some(value) {
+    let old_val = dom.attribute_ns(id, None, "style").map(|a| a.value.clone());
+    if old_val.as_deref() != Some(value) {
         let connected = State::in_main_doc(&dom, id);
         dom.set_attribute_ns(id, None, "style", value);
         if connected {
-            st.touch_attr(&dom, id, "style", None, Some(value));
+            st.touch_attr(&dom, id, "style", old_val.as_deref(), Some(value));
         } else {
-            st.touch_detached_attr(&dom, id, "style", None, Some(value));
+            st.touch_detached_attr(&dom, id, "style", old_val.as_deref(), Some(value));
         }
     }
 }
 
 fn remove_style_attr_fast(st: &State, id: NodeId) {
     let mut dom = st.dom.borrow_mut();
-    if dom.remove_attribute_ns(id, None, "style").is_some() {
+    if let Some(removed) = dom.remove_attribute_ns(id, None, "style") {
         if State::in_main_doc(&dom, id) {
-            st.touch_attr(&dom, id, "style", None, None);
+            st.touch_attr(&dom, id, "style", Some(removed.value.as_str()), None);
         } else {
-            st.touch_detached_attr(&dom, id, "style", None, None);
+            st.touch_detached_attr(&dom, id, "style", Some(removed.value.as_str()), None);
         }
     }
 }
@@ -32420,6 +32503,50 @@ mod tests {
         assert!(
             h.state.timers.borrow().is_empty(),
             "reading document.timeline.currentTime must not schedule a 0 ms timer"
+        );
+    }
+
+    #[test]
+    fn style_dirty_compacts_covered_descendants_and_keeps_style_attr_shallow() {
+        let html = r#"<!doctype html><html><head><style>
+            .card[style*="display: none"] .inner { color: red; }
+        </style></head><body>
+            <div id="host" style="opacity: 1"><div id="child">hello</div></div>
+            <div id="container"></div>
+        </body></html>"#;
+        let mut h = host(html);
+        h.loaded();
+        // Force initial geometry + styles so incremental tracking is active.
+        let _ = h.eval_string("document.getElementById('host').offsetWidth");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // Mutating inline `style` on `#host` must stay SHALLOW_ROOT even though
+        // the stylesheet has `.card[style*="display: none"] .inner`.
+        h.eval_string("document.getElementById('host').style.opacity = '0.5';");
+        match &*h.state.style_dirty.borrow() {
+            StyleDirty::Subtrees(roots) => {
+                assert_eq!(roots.len(), 1);
+                assert_ne!(roots[0] & slop_style::SHALLOW_ROOT, 0, "unrelated element inline style must stay shallow");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+
+        // Flush geometry, then insert 600 descendants under `#container` and mutate
+        // each one's inline style: ancestor compaction must prevent StyleDirty::Full.
+        let _ = h.eval_string("document.getElementById('host').offsetWidth");
+        h.eval_string(r#"
+            (() => {
+                const c = document.getElementById('container');
+                for (let i = 0; i < 600; i++) {
+                    const d = document.createElement('div');
+                    d.style.opacity = String((i % 10) / 10);
+                    c.appendChild(d);
+                }
+            })()
+        "#);
+        assert!(
+            !matches!(*h.state.style_dirty.borrow(), StyleDirty::Full),
+            "600 child mutations under one container must compact instead of overflowing to StyleDirty::Full"
         );
     }
 }

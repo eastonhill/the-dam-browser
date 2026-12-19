@@ -189,6 +189,109 @@ fn has_percent_height_descendant(box_: &BlockBox) -> bool {
     }
 }
 
+/// Whether `box_` has an out-of-flow absolutely-positioned descendant whose
+/// vertical geometry depends on `box_`'s containing-block height.
+fn has_dependent_abspos(box_: &BlockBox) -> bool {
+    let Content::Blocks(children) = &box_.content else { return false };
+    children.iter().any(|k| {
+        let ks = &k.style;
+        if ks.position == slop_style::Position::Absolute {
+            return !ks.bottom.is_auto()
+                || ks.align_self.is_some()
+                || [&ks.height, &ks.max_height, &ks.top, &ks.bottom].iter().any(|v| matches!(v, Size::Len(l) if l.has_percentage()))
+                || ks.min_height.has_percentage()
+                || ks.height_intrinsic == 5
+                || ks.min_height_intrinsic == 5
+                || ks.max_height_intrinsic == 5;
+        }
+        if ks.is_positioned() || ks.has_transform() || ks.perspective.is_some() || ks.will_change_abspos_cb {
+            // Establishes its own containing block for its abspos descendants.
+            return false;
+        }
+        has_dependent_abspos(k)
+    })
+}
+
+/// Whether a `Kind::Flex` item stretched taller (`h > cur_h`) in a `flex_row`
+/// actually needs a full relayout rather than an in-place `set_height`.
+/// Returns `true` conservatively whenever stretching could move or resize any
+/// child, paint decoration, or containing-block-dependent layer.
+fn flex_needs_stretch_relayout(item: &BlockBox, h: f32, cur_h: f32) -> bool {
+    if h <= cur_h {
+        return true;
+    }
+    let st = &item.style;
+    if st.writing_mode != 0
+        || st.flex_wrap
+        || st.flex_wrap_reverse
+        || st.flex_reverse
+        || st.gaps.is_some()
+        || !matches!(st.column_rule_style, "none" | "hidden")
+        || st.row_gap.has_percentage()
+        || st.has_transform()
+        || st.perspective.is_some()
+        || st.will_change_abspos_cb
+        || st.outline.is_some()
+        || st.backdrop_blur > 0.01
+        || st.backdrop_filter.is_some()
+        || st.filter.is_some()
+        || st.filter_blur > 0.01
+        || st.filter_shadow.is_some()
+        || st.border_image.is_some()
+        || st.clip_shape.is_some()
+        || st.clip_rect.is_some()
+        || !st.mask.is_empty()
+        || st.border_radius.iter().any(slop_style::Length::has_percentage)
+        || st.border_radius_v.iter().any(slop_style::Length::has_percentage)
+    {
+        return true;
+    }
+    let Content::Blocks(children) = &item.content else {
+        return true;
+    };
+    if st.flex_column {
+        if main_justify(st) != Justify::Start {
+            return true;
+        }
+        for c in children {
+            if c.style.is_out_of_flow() {
+                continue;
+            }
+            let (cs, _) = item_style(c);
+            if cs.flex_grow > 0.0
+                || cs.margin[0].is_auto()
+                || cs.margin[2].is_auto()
+                || matches!(&cs.flex_basis, Size::Len(l) if l.has_percentage())
+                || cs.flex_basis_intrinsic == 5
+                || cs.collapsed
+                || c.style.orthogonal != 0
+                || cs.height_intrinsic == 5
+                || cs.min_height_intrinsic == 5
+                || cs.max_height_intrinsic == 5
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        for c in children {
+            if c.style.is_out_of_flow() {
+                continue;
+            }
+            let (cs, _) = item_style(c);
+            if cs.margin[0].is_auto() || cs.margin[2].is_auto() || cs.collapsed || c.style.orthogonal != 0 {
+                return true;
+            }
+            let ca = cross_align(st, cs);
+            let invariant = matches!(ca, Align::Start | Align::SelfStart) || (ca == Align::Stretch && !cs.height.is_auto());
+            if !invariant {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Double-precision counterpart of `distribute_flex` so repeated spacing steps
 /// don't drift by 1 ULP across many items or lines.
 fn distribute_flex_f64(justify: Justify, free: f64, n: usize, safe: bool) -> (f64, f64) {
@@ -1967,6 +2070,8 @@ impl<'b> Engine<'_, 'b> {
         }
         let begin = self.mark();
         let mut forced: Option<Vec<Option<f32>>> = None;
+        let mut pre_forced: Option<Vec<Option<f32>>> = None;
+        let mut preserved: Option<Vec<Placed<'b>>> = None;
         let mut pass = 0;
         let mut collapse_measuring = has_collapsed;
         if collapse_measuring {
@@ -1977,6 +2082,7 @@ impl<'b> Engine<'_, 'b> {
             let trim_bs = (s.margin_trim & slop_style::MARGIN_TRIM_BLOCK_START) != 0;
             let trim_be = (s.margin_trim & slop_style::MARGIN_TRIM_BLOCK_END) != 0;
             let num_lines = lines.len();
+            let mut preserved_line0 = preserved.take();
             for (line_idx, range) in lines.iter().enumerate() {
                 let is_collapsed = |i: usize| collapse_struts.as_ref().is_some_and(|st| st[i].is_some());
                 let n_vis = if collapse_struts.is_some() {
@@ -2012,7 +2118,13 @@ impl<'b> Engine<'_, 'b> {
                 }
 
                 let mut x = cx as f64 + offset;
-                let mut placed = Vec::with_capacity(n_vis);
+                let keep_prefix = if line_idx == 0 { preserved_line0.as_ref().map_or(0, Vec::len) } else { 0 };
+                let mut placed = if line_idx == 0 {
+                    preserved_line0.take().unwrap_or_else(|| Vec::with_capacity(n_vis))
+                } else {
+                    Vec::with_capacity(n_vis)
+                };
+                let mut vis_idx = 0usize;
                 for i in range.clone() {
                     if is_collapsed(i) {
                         continue;
@@ -2023,6 +2135,15 @@ impl<'b> Engine<'_, 'b> {
                         x += auto_share;
                     }
                     let outer = flex[i].size as f64 + flex[i].margins as f64;
+                    if vis_idx < keep_prefix {
+                        vis_idx += 1;
+                        x += outer + col_gap as f64 + spacing;
+                        if st.margin[end_side].is_auto() {
+                            x += auto_share;
+                        }
+                        continue;
+                    }
+                    vis_idx += 1;
                     let item_x = if mirror { (cx as f64 + cw as f64 - (x - cx as f64) - outer) as f32 } else { x as f32 };
                     let is_first_line = if s.flex_wrap_reverse { line_idx + 1 == num_lines } else { line_idx == 0 };
                     let is_last_line = if s.flex_wrap_reverse { line_idx == 0 } else { line_idx + 1 == num_lines };
@@ -2030,15 +2151,27 @@ impl<'b> Engine<'_, 'b> {
                     let mb = if trim_be && is_last_line { 0.0 } else { margin(&st.margin[2], cw) };
                     let start = self.mark();
                     let forced_h = forced.as_deref().and_then(|f| f[i]).or_else(|| {
-                        if pass == 0 && !s.flex_wrap && num_lines == 1 && definite {
-                            if let Some(ah) = avail_h {
-                                if st.align_self.unwrap_or(s.align_items) == Align::Stretch
-                                    && st.height.is_auto()
-                                    && !st.margin[0].is_auto()
-                                    && !st.margin[2].is_auto()
-                                    && (st.overflow_scroll_container || st.overflow_sc_y)
+                        if pass == 0 && !s.flex_wrap && num_lines == 1 && definite && !has_collapsed && !s.flex_wrap_reverse {
+                            if let Some(ah) = avail_h.filter(|&ah| max_h.is_none_or(|mh| mh >= ah)) {
+                                let (ist, _) = item_style(item);
+                                if ist.align_self.unwrap_or(s.align_items) == Align::Stretch
+                                    && ist.height.is_auto()
+                                    && !ist.margin[0].is_auto()
+                                    && !ist.margin[2].is_auto()
                                 {
-                                    return Some(clamp_cross_h(st, ah - mt - mb));
+                                    let pre_wants = ist.overflow_scroll_container
+                                        || ist.overflow_sc_y
+                                        || matches!(item.kind, Kind::Flex | Kind::Grid | Kind::Table { .. })
+                                        || item.style.orthogonal != 0
+                                        || item.node.is_some_and(|n| self.buttons.contains(&n))
+                                        || has_percent_height_descendant(item)
+                                        || (ist.is_positioned() && has_dependent_abspos(item))
+                                        || matches!(&item.content, Content::Inline(inlines) if inlines.iter().any(|it| matches!(it, Item::Replaced(r) if r.stretch)));
+                                    if pre_wants {
+                                        let fh = clamp_cross_h(ist, ah.max(0.0) - mt - mb);
+                                        pre_forced.get_or_insert_with(|| vec![None; items.len()])[i] = Some(fh);
+                                        return Some(fh);
+                                    }
                                 }
                             }
                         }
@@ -2225,6 +2358,8 @@ impl<'b> Engine<'_, 'b> {
                 collapse_measuring = false;
                 self.measuring -= 1;
                 forced = None;
+                pre_forced = None;
+                preserved = None;
                 pass = 0;
                 self.rewind(begin);
                 continue;
@@ -2239,33 +2374,34 @@ impl<'b> Engine<'_, 'b> {
                     for p in &line.placed {
                         let (st, _) = item_style(p.item);
                         let stretched = st.align_self.unwrap_or(s.align_items) == Align::Stretch && st.height.is_auto() && !st.margin[0].is_auto() && !st.margin[2].is_auto();
-                        let percent_children = has_percent_height_descendant(p.item);
-                        fn has_dependent_abspos(box_: &BlockBox) -> bool {
-                            let Content::Blocks(children) = &box_.content else { return false };
-                            children.iter().any(|k| {
-                                let ks = &k.style;
-                                if ks.position == slop_style::Position::Absolute {
-                                    return (!ks.top.is_auto() && !ks.bottom.is_auto())
-                                        || [&ks.height, &ks.max_height, &ks.top, &ks.bottom].iter().any(|v| matches!(v, Size::Len(l) if l.has_percentage()))
-                                        || ks.min_height.has_percentage();
-                                }
-                                if ks.is_positioned() || ks.has_transform() || ks.perspective.is_some() || ks.will_change_abspos_cb {
-                                    // Establishes its own containing block for its abspos descendants.
-                                    return false;
-                                }
-                                has_dependent_abspos(k)
-                            })
+                        if !stretched {
+                            continue;
                         }
-                        let abspos_children = st.is_positioned() && has_dependent_abspos(p.item);
-                        let wants = matches!(p.item.kind, Kind::Flex | Kind::Grid | Kind::Table { .. })
-                            || p.item.style.orthogonal != 0
+                        let h = clamp_cross_h(st, line.height - p.mt - p.mb);
+                        let item_idx = items.iter().position(|it| std::ptr::eq(*it, p.item));
+                        if let Some(i) = item_idx
+                            && pre_forced.as_deref().and_then(|pf| pf[i]).is_some_and(|fh| (fh - h).abs() <= 0.5)
+                        {
+                            // Already laid out at this exact definite stretched height in pass 0.
+                            continue;
+                        }
+                        let percent_children = has_percent_height_descendant(p.item);
+                        let abspos_children = (st.is_positioned() || st.has_transform() || st.perspective.is_some() || st.will_change_abspos_cb)
+                            && has_dependent_abspos(p.item);
+                        let wants = match p.item.kind {
+                            Kind::Flex => flex_needs_stretch_relayout(p.item, h, p.r.height),
+                            Kind::Grid | Kind::Table { .. } => true,
+                            _ => false,
+                        } || p.item.style.orthogonal != 0
                             || st.overflow_scroll_container
                             || st.overflow_sc_y
                             || p.item.node.is_some_and(|n| self.buttons.contains(&n))
                             || percent_children
                             || abspos_children
-                            || matches!(&p.item.content, Content::Inline(items) if items.iter().any(|i| matches!(i, Item::Replaced(r) if r.stretch)));
-                        let h = clamp_cross_h(st, line.height - p.mt - p.mb);
+                            || matches!(&p.item.content, Content::Inline(inlines) if inlines.iter().any(|i| matches!(i, Item::Replaced(r) if r.stretch)));
+                        if !wants {
+                            continue;
+                        }
                         // Percentages in it resolve against the stretched
                         // height even when that is the height it has.
                         let has_definite_h_constraint = avail_h.is_some()
@@ -2277,8 +2413,8 @@ impl<'b> Engine<'_, 'b> {
                                 && (matches!(p.item.kind, Kind::Block)
                                     || (matches!(p.item.kind, Kind::Flex) && (!p.item.style.flex_column || has_definite_h_constraint))
                                     || (matches!(p.item.kind, Kind::Grid) && has_definite_h_constraint)));
-                        if stretched && wants && size_changed {
-                            if let Some(i) = items.iter().position(|it| std::ptr::eq(*it, p.item)) {
+                        if size_changed {
+                            if let Some(i) = item_idx {
                                 forced.get_or_insert_with(|| vec![None; items.len()])[i] = Some(h);
                                 any = true;
                             }
@@ -2286,8 +2422,36 @@ impl<'b> Engine<'_, 'b> {
                     }
                 }
                 if any {
+                    // On a single-line flex row, keep any unchanged leading items
+                    // (including ones already laid out at their final pre-forced
+                    // height in pass 0) intact and only rewind from the first item
+                    // whose height actually changed.
+                    let mut rewind_to = begin;
+                    if laid.len() == 1
+                        && let Some(f) = forced.as_ref()
+                    {
+                        let line0 = &mut laid[0].placed;
+                        let first_dirty = line0.iter().position(|p| {
+                            items.iter().position(|it| std::ptr::eq(*it, p.item)).is_some_and(|i| f[i].is_some())
+                        });
+                        if let Some(k) = first_dirty.filter(|&k| k > 0) {
+                            rewind_to = line0[k].start;
+                            line0.truncate(k);
+                            preserved = Some(std::mem::take(line0));
+                        }
+                    }
+                    // Carry over any items that were already pre-forced in pass 0
+                    // so re-laid-out items after `first_dirty` keep their definite
+                    // stretched height too.
+                    if let (Some(f), Some(pf)) = (forced.as_mut(), pre_forced.as_ref()) {
+                        for (dst, &src) in f.iter_mut().zip(pf.iter()) {
+                            if dst.is_none() && src.is_some() {
+                                *dst = src;
+                            }
+                        }
+                    }
                     pass = 1;
-                    self.rewind(begin);
+                    self.rewind(rewind_to);
                     continue;
                 }
             }

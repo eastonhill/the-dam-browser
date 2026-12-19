@@ -127,6 +127,31 @@ pub struct AttrSelector {
     want_lower: Option<String>,
 }
 
+impl AttrSelector {
+    /// Whether an attribute with value `value` (or absent when `None`) matches
+    /// this selector's operator/value condition.
+    pub fn matches_value(&self, value: Option<&str>, is_html: bool) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        match &self.op {
+            None => true,
+            Some((op, want)) => {
+                let ci = self.case_insensitive || (!self.case_sensitive && is_html && self.html_ci);
+                if ci {
+                    if value.is_ascii() && want.is_ascii() {
+                        attr_value_matches_ascii_ci(*op, value, want)
+                    } else {
+                        attr_value_matches(*op, &value.to_lowercase(), self.want_lower.as_deref().unwrap_or(want))
+                    }
+                } else {
+                    attr_value_matches(*op, value, want)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PseudoClass {
     Root,
