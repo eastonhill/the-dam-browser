@@ -2063,14 +2063,20 @@ impl LayoutResult {
                     continue;
                 }
                 if doc.shadow_root(root).is_some() || doc.children(root).iter().any(|&c| doc.element(c).is_some()) {
-                    let pruned = doc.shadow_root(root).is_none()
-                        && !doc.element(root).is_some_and(|e| e.is_html("slot"))
+                    let shadow_sr = doc.shadow_root(root);
+                    let pruned = !doc.element(root).is_some_and(|e| e.is_html("slot") || e.is_html("details"))
                         && match (old_rc, new_rc) {
                             (Some(old), Some(new)) => {
-                                old.inherited_for_children_eq(new)
+                                old.inherited_for_children_eq_ignoring_cursor(new)
                                     && doc.children(root).iter().all(|&c| {
                                         doc.element(c).is_none()
                                             || new_styles.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                                    })
+                                    && shadow_sr.is_none_or(|sr| {
+                                        doc.children(sr).iter().all(|&c| {
+                                            doc.element(c).is_none()
+                                                || new_styles.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                                        })
                                     })
                             }
                             _ => false,

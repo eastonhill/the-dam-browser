@@ -1909,6 +1909,11 @@ pub struct ComputedStyle {
     pub cursor: &'static str,
     /// Full computed `cursor` value when custom image/URL layers are present. Inherited.
     pub cursor_full: Option<Arc<str>>,
+    /// Whether `cursor` was inherited from the parent (rather than explicitly
+    /// specified as a non-`inherit` value on this element). Used to propagate
+    /// ancestor cursor-only changes (e.g. YouTube `ytp-autohide` `cursor: none`)
+    /// without re-cascading the subtree.
+    pub cursor_inherited: bool,
     /// `overscroll-behavior-x` / `overscroll-behavior-y` ("auto", "contain", "none").
     pub overscroll_x: &'static str,
     pub overscroll_y: &'static str,
@@ -2764,6 +2769,7 @@ impl ComputedStyle {
             user_select_none: false,
             cursor: "auto",
             cursor_full: None,
+            cursor_inherited: true,
             overscroll_x: "auto",
             overscroll_y: "auto",
             opacity: 1.0,
@@ -3136,6 +3142,7 @@ impl ComputedStyle {
             user_select_none: parent.user_select_none,
             cursor: parent.cursor,
             cursor_full: parent.cursor_full.clone(),
+            cursor_inherited: true,
             overscroll_x: "auto",
             overscroll_y: "auto",
             opacity: 1.0,
@@ -3262,6 +3269,18 @@ impl ComputedStyle {
     /// True when every inherited property (excluding custom properties `--*`)
     /// has the same value on `self` and `other`.
     pub fn inherited_for_children_eq_ignoring_custom(&self, other: &Self) -> bool {
+        self.inherited_for_children_eq_inner(other, false)
+    }
+
+    /// True when every inherited property (including custom properties `--*`,
+    /// excluding `cursor` / `cursor_full`) has the same value on `self` and `other`.
+    #[inline]
+    pub fn inherited_for_children_eq_ignoring_cursor(&self, other: &Self) -> bool {
+        self.inherited_for_children_eq_inner(other, true)
+            && (Arc::ptr_eq(&self.custom, &other.custom) || self.custom == other.custom)
+    }
+
+    fn inherited_for_children_eq_inner(&self, other: &Self, ignore_cursor: bool) -> bool {
         let in_xform = |s: &Self| {
             s.in_transform || (s.has_transform() && s.display != Display::Inline && s.table_column == 0)
         };
@@ -3289,8 +3308,7 @@ impl ComputedStyle {
             && self.caret_shape == other.caret_shape
             && self.caret_animation == other.caret_animation
             && self.user_select_none == other.user_select_none
-            && self.cursor == other.cursor
-            && self.cursor_full == other.cursor_full
+            && (ignore_cursor || (self.cursor == other.cursor && self.cursor_full == other.cursor_full))
             && self.paint_opacity.to_bits() == other.paint_opacity.to_bits()
             && self.color == other.color
             && self.color_rich == other.color_rich
@@ -3544,6 +3562,7 @@ impl ComputedStyle {
             user_select_none: _,
             cursor: _,
             cursor_full: _,
+            cursor_inherited: _,
             overscroll_x: _,
             overscroll_y: _,
             opacity: _,
@@ -10010,13 +10029,44 @@ impl PreparedSheets {
         if roots.is_empty() {
             return None;
         }
-        let run = || restyle_subtrees_prepared(&self.prepared, doc, &self.env, map, roots, containers, timeline);
+        let run = || restyle_subtrees_prepared(&self.prepared, doc, &self.env, map, roots, containers, None, timeline);
         let run = || if !self.prepared.meta.has_entries.is_empty() { slop_css::selector::with_has_cache(doc, run) } else { run() };
         if self.prepared.meta.uses_sibling_info {
             slop_css::selector::with_sibling_cache(doc, run)
         } else {
             run()
         }
+    }
+
+    /// Like [`Self::restyle_subtrees_timed`], also speculatively seeding newly
+    /// inserted query containers from already-laid-out matching containers in
+    /// `containers` so uniform lists/feeds (e.g. YouTube sidebar & feed cards)
+    /// converge in a single layout pass instead of two. Callers MUST still run
+    /// the post-layout `sizes == containers` check, which automatically re-runs
+    /// on any misprediction.
+    pub fn restyle_subtrees_timed_predicting(
+        &self,
+        doc: &Document,
+        map: &mut StyleMap,
+        roots: &[NodeId],
+        containers: &mut HashMap<NodeId, (f32, f32)>,
+        timeline: Option<&mut Animations>,
+    ) -> Option<bool> {
+        if roots.is_empty() {
+            return None;
+        }
+        let mut predicted: Option<HashMap<NodeId, (f32, f32)>> = None;
+        let run = || restyle_subtrees_prepared(&self.prepared, doc, &self.env, map, roots, containers, Some(&mut predicted), timeline);
+        let run = || if !self.prepared.meta.has_entries.is_empty() { slop_css::selector::with_has_cache(doc, run) } else { run() };
+        let res = if self.prepared.meta.uses_sibling_info {
+            slop_css::selector::with_sibling_cache(doc, run)
+        } else {
+            run()
+        };
+        if let (Some(true), Some(eff)) = (res, predicted) {
+            *containers = eff;
+        }
+        res
     }
 }
 
@@ -11130,6 +11180,251 @@ fn propagate_custom_props<'a>(
         );
     }
     true
+}
+
+/// Propagates a `cursor`-only inherited change from a shallow `root` down its
+/// composed subtree without selector matching or cascade, stopping at any
+/// descendant that explicitly overrides `cursor` (`!cursor_inherited`).
+fn propagate_cursor(
+    doc: &Document,
+    map: &mut StyleMap,
+    root: NodeId,
+    new_cursor: &'static str,
+    new_cursor_full: &Option<Arc<str>>,
+    dbg_restyle: bool,
+) {
+    let t0 = if dbg_restyle { Some(std::time::Instant::now()) } else { None };
+    let mut patched_rc: values::FastMap<usize, (Rc<ComputedStyle>, Rc<ComputedStyle>)> = values::FastMap::default();
+    let mut visited_count = 0usize;
+
+    let has_before = !map.before.is_empty();
+    let has_after = !map.after.is_empty();
+    let has_placeholder = !map.placeholder.is_empty();
+    let has_first_letter = !map.first_letter.is_empty();
+    let has_first_line = !map.first_line.is_empty();
+    let has_marker = !map.marker.is_empty();
+    let has_marker_style = !map.marker_style.is_empty();
+    let has_file_selector = !map.file_selector_button.is_empty();
+    let has_details_content = !map.details_content.is_empty();
+    let has_dc_before = !map.details_content_before.is_empty();
+    let has_dc_after = !map.details_content_after.is_empty();
+    let has_dc_fl = !map.details_content_first_letter.is_empty();
+    let has_dc_fli = !map.details_content_first_line.is_empty();
+    let has_smg = !map.scroll_marker_group.is_empty();
+    let has_sm = !map.scroll_marker.is_empty();
+    let has_any_pseudos = has_before
+        || has_after
+        || has_placeholder
+        || has_first_letter
+        || has_first_line
+        || has_marker
+        || has_marker_style
+        || has_file_selector
+        || has_details_content
+        || has_dc_before
+        || has_dc_after
+        || has_dc_fl
+        || has_dc_fli
+        || has_smg
+        || has_sm;
+
+    #[inline]
+    fn patch_rc(
+        rc: &mut Rc<ComputedStyle>,
+        new_cursor: &'static str,
+        new_cursor_full: &Option<Arc<str>>,
+        patched_rc: &mut values::FastMap<usize, (Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+    ) {
+        if rc.cursor == new_cursor && rc.cursor_full == *new_cursor_full {
+            return;
+        }
+        if let Some(unique) = Rc::get_mut(rc) {
+            unique.cursor = new_cursor;
+            unique.cursor_full = new_cursor_full.clone();
+            return;
+        }
+        let ptr = Rc::as_ptr(rc) as usize;
+        if let Some((_, updated)) = patched_rc.get(&ptr) {
+            *rc = updated.clone();
+            return;
+        }
+        let old_keepalive = rc.clone();
+        let mut cloned = (**rc).clone();
+        cloned.cursor = new_cursor;
+        cloned.cursor_full = new_cursor_full.clone();
+        let updated = Rc::new(cloned);
+        patched_rc.insert(ptr, (old_keepalive, updated.clone()));
+        *rc = updated;
+    }
+
+    struct Ctx<'a> {
+        doc: &'a Document,
+        map: &'a mut StyleMap,
+        new_cursor: &'static str,
+        new_cursor_full: &'a Option<Arc<str>>,
+        patched_rc: &'a mut values::FastMap<usize, (Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+        visited_count: &'a mut usize,
+        has_any_pseudos: bool,
+        has_before: bool,
+        has_after: bool,
+        has_placeholder: bool,
+        has_first_letter: bool,
+        has_first_line: bool,
+        has_marker: bool,
+        has_marker_style: bool,
+        has_file_selector: bool,
+        has_details_content: bool,
+        has_dc_before: bool,
+        has_dc_after: bool,
+        has_dc_fl: bool,
+        has_dc_fli: bool,
+        has_smg: bool,
+        has_sm: bool,
+    }
+
+    fn visit_children(ctx: &mut Ctx<'_>, parent: NodeId) {
+        if let Some(sr) = ctx.doc.shadow_root(parent) {
+            if ctx.map.nodes[parent].is_some() {
+                ctx.map.nodes[sr] = ctx.map.nodes[parent].clone();
+                let mut updated_slots: values::FastMap<&str, bool> = values::FastMap::default();
+                let mut has_slots = false;
+                visit_shadow_children(ctx, sr, &mut updated_slots, &mut has_slots);
+                // Visit light children of shadow host according to flat-tree slot inheritance.
+                for &child in ctx.doc.children(parent) {
+                    let Some(el_data) = ctx.doc.element(child) else { continue };
+                    let inherits_from_updated = if has_slots {
+                        let slot_name = el_data.attr("slot").unwrap_or("");
+                        match updated_slots.get(slot_name) {
+                            Some(&slot_updated) => slot_updated,
+                            None => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if inherits_from_updated {
+                        visit_element(ctx, child, None, &mut false);
+                    }
+                }
+            }
+            return;
+        }
+        for &child in ctx.doc.children(parent) {
+            visit_element(ctx, child, None, &mut false);
+        }
+    }
+
+    fn visit_shadow_children<'a>(
+        ctx: &mut Ctx<'a>,
+        parent: NodeId,
+        updated_slots: &mut values::FastMap<&'a str, bool>,
+        has_slots: &mut bool,
+    ) {
+        for &child in ctx.doc.children(parent) {
+            visit_element(ctx, child, Some(updated_slots), has_slots);
+        }
+    }
+
+    fn visit_element<'a>(
+        ctx: &mut Ctx<'a>,
+        el: NodeId,
+        mut slot_tracker: Option<&mut values::FastMap<&'a str, bool>>,
+        has_slots: &mut bool,
+    ) {
+        let Some(el_data) = ctx.doc.element(el) else { return };
+        let Some(el_rc) = ctx.map.nodes[el].as_mut() else { return };
+        if !el_rc.cursor_inherited {
+            // Explicit non-inherit `cursor` blocks propagation to this element and its subtree.
+            // Record any `<slot>` inside this blocked shadow subtree so slotted light children
+            // know their flat parent did not receive the new cursor.
+            if let Some(tracker) = slot_tracker {
+                for n in std::iter::once(el).chain(ctx.doc.descendants(el)) {
+                    if let Some(se) = ctx.doc.element(n).filter(|e| e.is_html("slot")) {
+                        *has_slots = true;
+                        tracker.entry(se.attr("name").unwrap_or("")).or_insert(false);
+                    }
+                }
+            }
+            return;
+        }
+        *ctx.visited_count += 1;
+        let el_hidden = el_rc.display == Display::None && el_rc.table_column == 0;
+        patch_rc(el_rc, ctx.new_cursor, ctx.new_cursor_full, ctx.patched_rc);
+        if ctx.has_any_pseudos {
+            let new_c = ctx.new_cursor;
+            let new_cf = ctx.new_cursor_full;
+            let patch_p = |prc: &mut Rc<ComputedStyle>, map_rc: &mut values::FastMap<usize, (Rc<ComputedStyle>, Rc<ComputedStyle>)>| {
+                if prc.cursor_inherited {
+                    patch_rc(prc, new_c, new_cf, map_rc);
+                }
+            };
+            if ctx.has_before && let Some(ps) = ctx.map.before.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+            if ctx.has_after && let Some(ps) = ctx.map.after.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+            if ctx.has_placeholder && let Some(ps) = ctx.map.placeholder.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_first_letter && let Some(ps) = ctx.map.first_letter.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_first_line && let Some(ps) = ctx.map.first_line.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_marker && let Some(ps) = ctx.map.marker.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+            if ctx.has_marker_style && let Some(ps) = ctx.map.marker_style.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_file_selector && let Some(ps) = ctx.map.file_selector_button.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_details_content && let Some(ps) = ctx.map.details_content.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_dc_before && let Some(ps) = ctx.map.details_content_before.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+            if ctx.has_dc_after && let Some(ps) = ctx.map.details_content_after.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+            if ctx.has_dc_fl && let Some(ps) = ctx.map.details_content_first_letter.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_dc_fli && let Some(ps) = ctx.map.details_content_first_line.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_smg && let Some(ps) = ctx.map.scroll_marker_group.get_mut(&el) { patch_p(ps, ctx.patched_rc); }
+            if ctx.has_sm && let Some(ps) = ctx.map.scroll_marker.get_mut(&el) { patch_p(&mut ps.style, ctx.patched_rc); }
+        }
+        if el_data.is_html("slot")
+            && let Some(ref mut tracker) = slot_tracker
+        {
+            *has_slots = true;
+            tracker.entry(el_data.attr("name").unwrap_or("")).or_insert(true);
+        }
+        if !el_hidden {
+            if let Some(tracker) = slot_tracker {
+                if ctx.doc.shadow_root(el).is_some() {
+                    visit_children(ctx, el);
+                } else {
+                    visit_shadow_children(ctx, el, tracker, has_slots);
+                }
+            } else {
+                visit_children(ctx, el);
+            }
+        }
+    }
+
+    let mut ctx = Ctx {
+        doc,
+        map,
+        new_cursor,
+        new_cursor_full,
+        patched_rc: &mut patched_rc,
+        visited_count: &mut visited_count,
+        has_any_pseudos,
+        has_before,
+        has_after,
+        has_placeholder,
+        has_first_letter,
+        has_first_line,
+        has_marker,
+        has_marker_style,
+        has_file_selector,
+        has_details_content,
+        has_dc_before,
+        has_dc_after,
+        has_dc_fl,
+        has_dc_fli,
+        has_smg,
+        has_sm,
+    };
+    visit_children(&mut ctx, root);
+    if dbg_restyle && visited_count >= 64 {
+        let tag = doc.element(root).map(|e| e.name.as_str()).unwrap_or("");
+        let ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        eprintln!(
+            "[restyle] cursor shallow root={root} <{tag}> cursor={new_cursor} patched={visited_count} cloned_rc={} in {ms:.2} ms",
+            patched_rc.len()
+        );
+    }
 }
 
 /// Marks a root given to [`PreparedSheets::restyle_subtrees_checked`] as
@@ -15838,6 +16133,7 @@ fn restyle_subtrees_prepared(
     map: &mut StyleMap,
     roots: &[NodeId],
     containers: &HashMap<NodeId, (f32, f32)>,
+    mut predict_out: Option<&mut Option<HashMap<NodeId, (f32, f32)>>>,
     mut timeline: Option<&mut Animations>,
 ) -> Option<bool> {
     let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs, anc_inv: _, author: _, sheet_var_indices: _ } = p;
@@ -15938,6 +16234,53 @@ fn restyle_subtrees_prepared(
     let mut sibling_cache: values::FastMap<NodeId, Vec<(NodeId, Rc<ComputedStyle>, Option<Arc<animation::StaticBeforeChange>>)>> = values::FastMap::default();
     // Cache strict-ancestor inspection for consecutive roots sharing a parent.
     let mut cached_root_parent: Option<(NodeId, bool, Option<NodeId>, bool, (f32, f32))> = None;
+    let mut eff_containers: Option<HashMap<NodeId, (f32, f32)>> = None;
+    let mut container_sigs: Option<values::FastMap<(&str, Option<&str>, Option<&str>, u8), (f32, f32)>> = None;
+    fn maybe_predict_container<'d>(
+        doc: &'d Document,
+        containers: &HashMap<NodeId, (f32, f32)>,
+        el: NodeId,
+        el_data: &'d slop_html::ElementData,
+        raw_parent: Option<NodeId>,
+        st: &ComputedStyle,
+        map_nodes: &[Option<Rc<ComputedStyle>>],
+        eff_containers: &mut Option<HashMap<NodeId, (f32, f32)>>,
+        container_sigs: &mut Option<values::FastMap<(&'d str, Option<&'d str>, Option<&'d str>, u8), (f32, f32)>>,
+    ) {
+        if containers.is_empty()
+            || !st.container
+            || st.display == Display::None
+            || !container::is_size_container_eligible(st)
+        {
+            return;
+        }
+        let stype = st.container_type & 0x3;
+        if stype < 1 || eff_containers.as_ref().unwrap_or(containers).contains_key(&el) {
+            return;
+        }
+        let first_cls = |e: &'d slop_html::ElementData| -> Option<&'d str> {
+            e.attr_null_ns("class").and_then(|c| c.split_ascii_whitespace().next())
+        };
+        let sigs = container_sigs.get_or_insert_with(|| {
+            let mut m = values::FastMap::default();
+            for (&cid, &sz) in containers {
+                if let Some(ce) = doc.element(cid)
+                    && let Some(cs) = map_nodes.get(cid).and_then(Option::as_ref)
+                    && cs.container
+                {
+                    let ctype = cs.container_type & 0x3;
+                    let ptag = doc.parent(cid).and_then(|p| doc.element(p)).map(|pe| pe.name.as_str());
+                    m.entry((ce.name.as_str(), first_cls(ce), ptag, ctype)).or_insert(sz);
+                }
+            }
+            m
+        });
+        let ptag = raw_parent.and_then(|p| doc.element(p)).map(|pe| pe.name.as_str());
+        if let Some(&pred_sz) = sigs.get(&(el_data.name.as_str(), first_cls(el_data), ptag, stype)) {
+            let eff = eff_containers.get_or_insert_with(|| containers.clone());
+            eff.insert(el, pred_sz);
+        }
+    }
 
     while let Some(std::cmp::Reverse((_, _, root))) = work_queue.pop() {
         if visited.contains(&root) {
@@ -15972,7 +16315,7 @@ fn restyle_subtrees_prepared(
                                     root_in_container = true;
                                     let stype = s.container_type & 0x3;
                                     if stype >= 1 && container::is_size_container_eligible(s) && !anc_hidden {
-                                        if let Some(&(w, h)) = containers.get(&anc) {
+                                        if let Some(&(w, h)) = eff_containers.as_ref().unwrap_or(containers).get(&anc) {
                                             let vertical = s.writing_mode != 0;
                                             if cw.is_none() && (stype >= 2 || !vertical) {
                                                 cw = Some(w);
@@ -16067,6 +16410,26 @@ fn restyle_subtrees_prepared(
                     if let Some(sr) = shadow_sr {
                         map.nodes[sr] = map.nodes[root].clone();
                     }
+                    break;
+                }
+                if direct_children_ok
+                    && !doc.element(root).is_some_and(|e| e.is_html("details"))
+                    && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
+                    && old.inherited_for_children_eq_ignoring_cursor(new)
+                {
+                    let new_cursor = new.cursor;
+                    let new_cursor_full = new.cursor_full.clone();
+                    let need_custom_reuse = !Arc::ptr_eq(&old.custom, &new.custom);
+                    if need_custom_reuse
+                        && let Some(rc) = map.nodes[root].as_mut()
+                    {
+                        Rc::make_mut(rc).custom = Arc::clone(&old.custom);
+                    }
+                    if let Some(sr) = shadow_sr {
+                        map.nodes[sr] = map.nodes[root].clone();
+                    }
+                    propagate_cursor(doc, map, root, new_cursor, &new_cursor_full, dbg_restyle);
+                    sibling_cache.clear();
                     break;
                 }
                 if direct_children_ok
@@ -16198,7 +16561,8 @@ fn restyle_subtrees_prepared(
             };
             local_container.insert(el, in_container);
 
-            let seen = if containers.is_empty() {
+            let active_containers = eff_containers.as_ref().unwrap_or(containers);
+            let seen = if active_containers.is_empty() {
                 default_seen
             } else if el == root {
                 root_seen
@@ -16208,7 +16572,7 @@ fn restyle_subtrees_prepared(
                     let stype = ps.container_type & 0x3;
                     if stype >= 1
                         && container::is_size_container_eligible(ps)
-                        && let Some(&(w, h)) = containers.get(&p)
+                        && let Some(&(w, h)) = active_containers.get(&p)
                     {
                         let vertical = ps.writing_mode != 0;
                         if stype >= 2 || !vertical {
@@ -16223,7 +16587,7 @@ fn restyle_subtrees_prepared(
             } else {
                 root_seen
             };
-            if !containers.is_empty() {
+            if !active_containers.is_empty() {
                 local_seen.insert(el, seen);
             }
             let seen_bits = (seen.0.to_bits(), seen.1.to_bits());
@@ -16232,6 +16596,8 @@ fn restyle_subtrees_prepared(
             let any_pseudos_in_map = !map.before.is_empty()
                 || !map.after.is_empty()
                 || !map.marker.is_empty()
+                || !map.marker_style.is_empty()
+                || !map.marker_none.is_empty()
                 || !map.first_letter.is_empty()
                 || !map.first_line.is_empty()
                 || !map.placeholder.is_empty();
@@ -16239,6 +16605,8 @@ fn restyle_subtrees_prepared(
                 && ((!map.before.is_empty() && map.before.contains_key(&el))
                     || (!map.after.is_empty() && map.after.contains_key(&el))
                     || (!map.marker.is_empty() && map.marker.contains_key(&el))
+                    || (!map.marker_style.is_empty() && map.marker_style.contains_key(&el))
+                    || (!map.marker_none.is_empty() && map.marker_none.contains(&el))
                     || (!map.first_letter.is_empty() && map.first_letter.contains_key(&el))
                     || (!map.first_line.is_empty() && map.first_line.contains_key(&el)));
 
@@ -16297,6 +16665,9 @@ fn restyle_subtrees_prepared(
                         }
                         None => layout_changed = true,
                     }
+                }
+                if predict_out.is_some() {
+                    maybe_predict_container(doc, containers, el, el_data, raw_parent, &shared, &map.nodes, &mut eff_containers, &mut container_sigs);
                 }
                 map.nodes[el] = Some(shared);
                 continue;
@@ -16362,7 +16733,7 @@ fn restyle_subtrees_prepared(
                                 }
                             }
                         } else if r.containers.is_empty()
-                            || container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, containers, env, root_font_size)
+                            || container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, eff_containers.as_ref().unwrap_or(containers), env, root_font_size)
                         {
                             matched.push((i, inv_prox));
                         }
@@ -16393,7 +16764,7 @@ fn restyle_subtrees_prepared(
                                 }
                             }
                         } else if r.containers.is_empty()
-                            || container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, containers, env, root_font_size)
+                            || container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, eff_containers.as_ref().unwrap_or(containers), env, root_font_size)
                         {
                             matched.push((i, inv_prox));
                         }
@@ -16441,7 +16812,7 @@ fn restyle_subtrees_prepared(
                             continue;
                         }
                         if !r.containers.is_empty()
-                            && !container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, containers, env, root_font_size)
+                            && !container::evaluate_all(&r.containers, el, doc, &|n| doc.flat_parent(n), map, eff_containers.as_ref().unwrap_or(containers), env, root_font_size)
                         {
                             continue;
                         }
@@ -16581,6 +16952,9 @@ fn restyle_subtrees_prepared(
                             list.push((el, shared.clone(), shared_sb));
                         }
                     }
+                }
+                if predict_out.is_some() {
+                    maybe_predict_container(doc, containers, el, el_data, raw_parent, &shared, &map.nodes, &mut eff_containers, &mut container_sigs);
                 }
                 map.nodes[el] = Some(shared);
             } else {
@@ -16728,15 +17102,35 @@ fn restyle_subtrees_prepared(
                     }
                 }
 
+                // Capture any previous layout-affecting pseudo-elements before clearing
+                // so unchanged pseudos do not falsely mark `layout_changed = true`.
+                let (old_before, old_after, old_marker, old_marker_style, old_marker_none, old_first_line, old_first_letter) =
+                    if !layout_changed && had_layout_pseudos {
+                        (
+                            if !map.before.is_empty() { map.before.remove(&el) } else { None },
+                            if !map.after.is_empty() { map.after.remove(&el) } else { None },
+                            if !map.marker.is_empty() { map.marker.remove(&el) } else { None },
+                            if !map.marker_style.is_empty() { map.marker_style.remove(&el) } else { None },
+                            !map.marker_none.is_empty() && map.marker_none.remove(&el),
+                            if !map.first_line.is_empty() { map.first_line.remove(&el) } else { None },
+                            if !map.first_letter.is_empty() { map.first_letter.remove(&el) } else { None },
+                        )
+                    } else {
+                        (None, None, None, None, false, None, None)
+                    };
                 if any_pseudos_in_map {
                     map.clear_pseudos(el);
                 }
                 let style = Rc::new(style);
                 let prev_node_style = map.nodes[el].replace(style.clone());
+                if predict_out.is_some() {
+                    maybe_predict_container(doc, containers, el, el_data, raw_parent, &style, &map.nodes, &mut eff_containers, &mut container_sigs);
+                }
+                let active_containers = eff_containers.as_ref().unwrap_or(containers);
                 if !pending_pseudo_cq.is_empty() {
                     for &(kind, rule_idx, inv_prox) in &pending_pseudo_cq {
                         let r = &rules[rule_idx];
-                        if !container::evaluate_all_for_pseudo(&r.containers, el, doc, &|n| doc.flat_parent(n), map, containers, env, root_font_size) {
+                        if !container::evaluate_all_for_pseudo(&r.containers, el, doc, &|n| doc.flat_parent(n), map, active_containers, env, root_font_size) {
                             continue;
                         }
                         let target = match kind {
@@ -16757,7 +17151,7 @@ fn restyle_subtrees_prepared(
                         }
                     }
                 }
-                let pseudo_cq_size = container_size_including_self(el, &style, seen, containers);
+                let pseudo_cq_size = container_size_including_self(el, &style, seen, active_containers);
                 if style.display != Display::None && !placeholder.is_empty() {
                     let (ps, _, _) = cascaded_style(&mut placeholder, &expansions, &frames, &style, &initial, env, root_font_size, pseudo_cq_size, None, animation::Animations::key(el, 3), true, Some((doc, el)));
                     map.placeholder.insert(el, Rc::new(ps));
@@ -16765,7 +17159,6 @@ fn restyle_subtrees_prepared(
                 if style.display != Display::None && !first_line.is_empty() {
                     first_line.retain(|c| is_first_line_property(&c.4.name));
                     if !first_line.is_empty() {
-                        layout_changed = true;
                         let (ps, _, _) = cascaded_style(&mut first_line, &expansions, &frames, &style, &initial, env, root_font_size, pseudo_cq_size, None, animation::Animations::key(el, 3), true, Some((doc, el)));
                         map.first_line.insert(el, Rc::new(ps));
                     }
@@ -16773,7 +17166,6 @@ fn restyle_subtrees_prepared(
                 if style.display != Display::None && !first_letter.is_empty() {
                     first_letter.retain(|c| is_first_letter_property(&c.4.name));
                     if !first_letter.is_empty() {
-                        layout_changed = true;
                         let fl_parent = map.first_line.get(&el).map(|r| r.as_ref()).unwrap_or(&style);
                         let (mut ps, _, _) = cascaded_style(&mut first_letter, &expansions, &frames, fl_parent, &initial, env, root_font_size, pseudo_cq_size, None, animation::Animations::key(el, 3), true, Some((doc, el)));
                         ps.display = if ps.float != Float::None { Display::Block } else { Display::Inline };
@@ -16795,11 +17187,9 @@ fn restyle_subtrees_prepared(
                         if kind == 2 {
                             if !pseudo_generates_box(PseudoSlot::Marker, &ps, content.as_deref()) {
                                 map.marker_none.insert(el);
-                                layout_changed = true;
                                 continue;
                             }
                             map.marker_style.insert(el, Rc::new(ps.clone()));
-                            layout_changed = true;
                         }
                         let mut quote_depth = std::iter::successors(doc.parent(el), |&p| doc.parent(p)).filter(|&p| doc.element(p).is_some_and(|e| e.is_html("q"))).count();
                         let mut used_quote = false;
@@ -16818,7 +17208,6 @@ fn restyle_subtrees_prepared(
                             ps.inline_static = ps.is_out_of_flow() && ps.display.is_inline_level();
                             ps.display = blockify(ps.display);
                         }
-                        layout_changed = true;
                         let pseudo = PseudoStyle { style: Rc::new(ps), content, image };
                         match kind {
                             0 => map.before.insert(el, pseudo),
@@ -16827,8 +17216,32 @@ fn restyle_subtrees_prepared(
                         };
                     }
                 }
-                if had_layout_pseudos {
-                    layout_changed = true;
+                if !layout_changed {
+                    let opt_pseudo_eq = |a: Option<&PseudoStyle>, b: Option<&PseudoStyle>| match (a, b) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => {
+                            x.content == y.content
+                                && x.image == y.image
+                                && (Rc::ptr_eq(&x.style, &y.style) || *x.style == *y.style)
+                        }
+                        _ => false,
+                    };
+                    let opt_rc_eq = |a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>| match (a, b) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+                        _ => false,
+                    };
+                    let new_marker_none = !map.marker_none.is_empty() && map.marker_none.contains(&el);
+                    if !opt_pseudo_eq(old_before.as_ref(), if map.before.is_empty() { None } else { map.before.get(&el) })
+                        || !opt_pseudo_eq(old_after.as_ref(), if map.after.is_empty() { None } else { map.after.get(&el) })
+                        || !opt_pseudo_eq(old_marker.as_ref(), if map.marker.is_empty() { None } else { map.marker.get(&el) })
+                        || !opt_rc_eq(old_marker_style.as_ref(), if map.marker_style.is_empty() { None } else { map.marker_style.get(&el) })
+                        || old_marker_none != new_marker_none
+                        || !opt_rc_eq(old_first_line.as_ref(), if map.first_line.is_empty() { None } else { map.first_line.get(&el) })
+                        || !opt_rc_eq(old_first_letter.as_ref(), if map.first_letter.is_empty() { None } else { map.first_letter.get(&el) })
+                    {
+                        layout_changed = true;
+                    }
                 }
                 if style.display != Display::None && el_data.is_html("details") {
                     let inner = pseudo_cq_size;
@@ -16977,7 +17390,7 @@ fn restyle_subtrees_prepared(
         }
         if root_pending && Some(root) == doc_el && !same_style(&old_root, &map.nodes[root]) {
             let safe = doc.shadow_root(root).is_none()
-                && matches!((&old_root, &map.nodes[root]), (Some(old), Some(new)) if old.inherited_for_children_eq_ignoring_custom(new));
+                && matches!((&old_root, &map.nodes[root]), (Some(old), Some(new)) if old.inherited_for_children_eq_ignoring_custom(new) || old.inherited_for_children_eq_ignoring_cursor(new));
             if !safe {
                 return None;
             }
@@ -16986,14 +17399,18 @@ fn restyle_subtrees_prepared(
     if let Some(t) = timeline {
         t.finish_matching(|node| visited.contains(&node) || node >= doc.nodes.len() || !doc.is_ancestor_or_self(Document::ROOT, node));
     }
-    map.container_sizes = containers.clone();
+    let final_containers = eff_containers.as_ref().unwrap_or(containers);
+    map.container_sizes = final_containers.clone();
     if populate_scroll_markers(p, env, doc, map) {
         layout_changed = true;
     }
     if !font_feature_values.is_empty() {
         populate_font_feature_alternates(map, font_feature_values);
     }
-    record_cq_snapshot(doc, rules.iter().any(|r| !r.containers.is_empty()), containers, &map.nodes);
+    record_cq_snapshot(doc, rules.iter().any(|r| !r.containers.is_empty()), final_containers, &map.nodes);
+    if let (Some(out), Some(eff)) = (predict_out.take(), eff_containers) {
+        *out = Some(eff);
+    }
     Some(layout_changed)
 }
 
@@ -17938,10 +18355,12 @@ fn compute(
             Some(Global::Inherit | Global::Unset) => {
                 s.cursor = parent.cursor;
                 s.cursor_full = parent.cursor_full.clone();
+                s.cursor_inherited = true;
             }
             Some(_) => {
                 s.cursor = "auto";
                 s.cursor_full = None;
+                s.cursor_inherited = false;
             }
             None => {
                 let parts: Vec<&[CV]> = raw.split(|cv| *cv == CV::Token(Token::Comma)).collect();
@@ -17988,6 +18407,7 @@ fn compute(
                         };
                         if let Some(k) = mapped {
                             s.cursor = k;
+                            s.cursor_inherited = false;
                             if parts.len() > 1 {
                                 s.cursor_full = syntax::computed_with_accent("cursor", raw, &ctx, s.color, s.color_rich, dark, s.accent).map(Arc::from);
                             } else {
@@ -25561,5 +25981,138 @@ mod tests {
         doc.set_attribute(pbox, "style", "--noninh: 50px;");
         assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[pbox | SHALLOW_ROOT]).is_some());
         assert_eq!(map[ni].as_ref().unwrap().width, Size::Len(Length::px(5.0)));
+    }
+
+    #[test]
+    fn cursor_only_shallow_restyle_propagates_and_respects_explicit_overrides() {
+        let mut doc = slop_html::parse(
+            "<style>
+                #player { cursor: auto; }
+                #player.autohide { cursor: none; }
+                .btn { cursor: pointer; }
+                .inh { cursor: inherit; }
+                .lbl::before { content: 'x'; }
+                .btn-pseudo::before { content: 'y'; cursor: help; }
+            </style>
+            <div id='player'>
+                <div id='wrap'><span id='lbl' class='lbl'>a</span><span id='inh' class='inh'>b</span></div>
+                <button id='btn' class='btn'><span id='btn-child'>c</span></button>
+                <div id='bp' class='btn-pseudo'>d</div>
+            </div>",
+        );
+        let css = doc.text_content(doc.find_element("style").unwrap());
+        let sheet = slop_css::parse_stylesheet(&css);
+        let prepared = PreparedSheets::new(Rc::new(vec![AuthorSheet::new(sheet, None, None)]), &ENV, doc.quirks_mode, doc.scripting);
+        let find_id = |d: &Document, id: &str| {
+            d.descendants(Document::ROOT)
+                .find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id))
+                .unwrap()
+        };
+        let player = find_id(&doc, "player");
+        let lbl = find_id(&doc, "lbl");
+        let inh = find_id(&doc, "inh");
+        let btn = find_id(&doc, "btn");
+        let btn_child = find_id(&doc, "btn-child");
+        let bp = find_id(&doc, "bp");
+
+        let empty = HashMap::new();
+        let mut map = prepared.style(&doc, &empty, None);
+        assert_eq!(map[player].as_ref().unwrap().cursor, "auto");
+        assert_eq!(map[lbl].as_ref().unwrap().cursor, "auto");
+        assert_eq!(map[btn].as_ref().unwrap().cursor, "pointer");
+        assert_eq!(map[btn_child].as_ref().unwrap().cursor, "pointer");
+
+        // Toggle `ytp-autohide`-style `cursor: none` on `#player` as a SHALLOW_ROOT.
+        doc.set_attribute(player, "class", "autohide");
+        let layout_changed = prepared.restyle_subtrees_checked(&doc, &mut map, &[player | SHALLOW_ROOT]);
+        assert_eq!(layout_changed, Some(false));
+        assert_eq!(map[player].as_ref().unwrap().cursor, "none");
+        assert_eq!(map[lbl].as_ref().unwrap().cursor, "none");
+        assert_eq!(map.before.get(&lbl).unwrap().style.cursor, "none");
+        assert_eq!(map[inh].as_ref().unwrap().cursor, "none");
+        // Explicit `cursor: pointer` on `.btn` blocks propagation to `.btn` and its children.
+        assert_eq!(map[btn].as_ref().unwrap().cursor, "pointer");
+        assert_eq!(map[btn_child].as_ref().unwrap().cursor, "pointer");
+        // Explicit `cursor: help` on `.btn-pseudo::before` is preserved while `.btn-pseudo` inherits `none`.
+        assert_eq!(map[bp].as_ref().unwrap().cursor, "none");
+        assert_eq!(map.before.get(&bp).unwrap().style.cursor, "help");
+
+        // Toggle back to `cursor: auto` and verify exact match against fresh full style.
+        doc.remove_attribute(player, "class");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[player | SHALLOW_ROOT]), Some(false));
+        let full = prepared.style(&doc, &empty, None);
+        for n in [player, lbl, inh, btn, btn_child, bp] {
+            assert_eq!(map[n].as_ref().unwrap().cursor, full[n].as_ref().unwrap().cursor);
+        }
+    }
+
+    #[test]
+    fn unchanged_pseudo_elements_do_not_force_layout_changed() {
+        let mut doc = slop_html::parse(
+            "<style>
+                .box { color: rgb(1, 2, 3); }
+                .box::before { content: 'hi'; color: rgb(10, 20, 30); }
+                .box.alt { color: rgb(4, 5, 6); }
+                .box.pcol::before { color: rgb(90, 91, 92); }
+            </style>
+            <div id='b' class='box'>hello</div>",
+        );
+        let css = doc.text_content(doc.find_element("style").unwrap());
+        let sheet = slop_css::parse_stylesheet(&css);
+        let prepared = PreparedSheets::new(Rc::new(vec![AuthorSheet::new(sheet, None, None)]), &ENV, doc.quirks_mode, doc.scripting);
+        let b = doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("b")).unwrap();
+        let empty = HashMap::new();
+        let mut map = prepared.style(&doc, &empty, None);
+
+        // Paint-only change on `.box` while `::before` is completely unchanged -> `layout_changed == false`.
+        doc.set_attribute(b, "class", "box alt");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[b]), Some(false));
+        assert_eq!(map[b].as_ref().unwrap().color, Color::rgb(4, 5, 6));
+
+        // Changing `::before`'s color must still mark `layout_changed == true` so paint picks it up.
+        doc.set_attribute(b, "class", "box alt pcol");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[b]), Some(true));
+        assert_eq!(map.before.get(&b).unwrap().style.color, Color::rgb(90, 91, 92));
+    }
+
+    #[test]
+    fn predicting_container_sizes_seeds_matching_sibling_containers() {
+        let mut doc = slop_html::parse(
+            "<style>
+                .list { width: 320px; }
+                .card { container-type: inline-size; }
+                .title { width: 100px; }
+                @container (min-width: 300px) {
+                    .title { width: 240px; }
+                }
+            </style>
+            <div id='list' class='list'>
+                <div id='c1' class='card content-id-1'><span id='t1' class='title'>one</span></div>
+            </div>",
+        );
+        let css = doc.text_content(doc.find_element("style").unwrap());
+        let sheet = slop_css::parse_stylesheet(&css);
+        let prepared = PreparedSheets::new(Rc::new(vec![AuthorSheet::new(sheet, None, None)]), &ENV, doc.quirks_mode, doc.scripting);
+        let list = doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("list")).unwrap();
+        let c1 = doc.descendants(Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("c1")).unwrap();
+
+        let mut containers = HashMap::new();
+        containers.insert(c1, (320.0, 0.0));
+        let mut map = prepared.style(&doc, &containers, None);
+
+        // Append a second sibling `.card` with a unique per-item class token (`content-id-2`).
+        let c2 = doc.create_element("div");
+        doc.set_attribute(c2, "class", "card content-id-2");
+        let t2 = doc.create_element("span");
+        doc.set_attribute(t2, "class", "title");
+        doc.append_child(c2, t2);
+        doc.append_child(list, c2);
+
+        // `restyle_subtrees_timed_predicting` predicts `c2`'s inline-size from `c1` (320px),
+        // evaluates `@container (min-width: 300px)` for `t2` on the very first pass, and records `c2`.
+        let changed = prepared.restyle_subtrees_timed_predicting(&doc, &mut map, &[c2], &mut containers, None);
+        assert_eq!(changed, Some(true));
+        assert_eq!(containers.get(&c2), Some(&(320.0, 0.0)));
+        assert_eq!(map[t2].as_ref().unwrap().width, Size::Len(Length::px(240.0)));
     }
 }

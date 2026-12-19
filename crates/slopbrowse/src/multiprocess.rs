@@ -1723,6 +1723,7 @@ enum RendererWake {
         hints: script::UiMutationHints,
         scroll_to: Option<f32>,
         element_scrolls: Vec<(NodeId, ScrollOffset)>,
+        container_sizes: ((f32, f32), Vec<(NodeId, (f32, f32))>),
     },
     ImagesReady { navigation_id: u64, images: Vec<(NodeId, Picture)> },
     /// `loading=lazy` images, fetched once they come near the viewport
@@ -1924,6 +1925,7 @@ struct RendererState {
     sheets_version: u64,
     kept_styles: Option<((u32, u32), slop_style::StyleMap)>,
     container_sizes: (u64, (u32, u32), HashMap<NodeId, (f32, f32)>),
+    pending_script_containers: ((f32, f32), Vec<(NodeId, (f32, f32))>),
     layout_dirty: LayoutDirty,
     needs_paint: bool,
     full_paint: bool,
@@ -2392,6 +2394,7 @@ impl RendererState {
             sheets_version: 0,
             kept_styles: None,
             container_sizes: (0, (0, 0), HashMap::new()),
+            pending_script_containers: ((0.0, 0.0), Vec::new()),
             layout_dirty: LayoutDirty::Clean,
             needs_paint: false,
             full_paint: true,
@@ -3349,6 +3352,15 @@ impl RendererState {
                 if self.container_sizes.0 != self.navigation_id || self.container_sizes.1 != key {
                     self.container_sizes = (self.navigation_id, key, HashMap::new());
                 }
+                let ((sc_vw, sc_vh), sc_entries) = std::mem::take(&mut self.pending_script_containers);
+                if !sc_entries.is_empty() && (sc_vw - vw).abs() < 0.5 && (sc_vh - vh).abs() < 0.5 {
+                    let dom_len = page.dom.nodes.len();
+                    for (n, sz) in sc_entries {
+                        if n < dom_len && page.dom.is_ancestor_or_self(slop_html::Document::ROOT, n) {
+                            self.container_sizes.2.entry(n).or_insert(sz);
+                        }
+                    }
+                }
                 let mut paint_only_patched = false;
                 let mut paint_damage_update = None;
                 let mut leaf_text_damage: Option<slop_layout::LeafTextPatchDamage> = None;
@@ -3405,7 +3417,7 @@ impl RendererState {
                                 animations.now = origin.elapsed().as_secs_f64() * 1000.0;
                                 animations
                             });
-                            p.restyle_subtrees_timed(&page.dom, styles, roots, &self.container_sizes.2, animations)
+                            p.restyle_subtrees_timed_predicting(&page.dom, styles, roots, &mut self.container_sizes.2, animations)
                         })
                     });
                     match restyled {
@@ -4324,6 +4336,7 @@ impl RendererState {
         self.clear_document_input();
         self.layout = None;
         self.container_sizes.2.clear();
+        self.pending_script_containers.1.clear();
         self.prepared_sheets = None;
         self.sheets_version += 1;
         // Skip re-parsing identical web fonts already registered by the
@@ -6071,6 +6084,7 @@ fn serve_renderer_scripts(
     let mut pending_canvases: HashMap<NodeId, Picture> = HashMap::new();
     let mut pending_scroll_to: Option<f32> = None;
     let mut pending_element_scrolls: Vec<(NodeId, ScrollOffset)> = Vec::new();
+    let mut last_container_ver: u64 = 0;
     let mut seen_images: HashSet<(NodeId, String)> = loaded.image_sources.iter().map(|(&n, u)| (n, u.to_string())).collect();
     let mut seen_backgrounds: HashSet<String> = loaded.page.backgrounds.keys().cloned().collect();
     let mut queued: VecDeque<RendererScriptEvent> = VecDeque::new();
@@ -6730,7 +6744,8 @@ fn serve_renderer_scripts(
             }
             let scroll_to = pending_scroll_to.take();
             let element_scrolls = std::mem::take(&mut pending_element_scrolls);
-            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls }).is_err() {
+            let container_sizes = host.container_sizes_snapshot_since(&mut last_container_ver);
+            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls, container_sizes }).is_err() {
                 return;
             }
             // Send lazy images AFTER `Updated` so `release_lazy_images()`
@@ -7428,9 +7443,12 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         }
                     }
                 }
-                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls } => {
+                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls, container_sizes } => {
                     if navigation_id != state.navigation_id {
                         continue;
+                    }
+                    if !container_sizes.1.is_empty() {
+                        state.pending_script_containers = container_sizes;
                     }
                     state.keep_unacknowledged_edits(&mut dom, applied_input);
                     let mut new_title = None;

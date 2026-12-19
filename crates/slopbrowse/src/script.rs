@@ -2415,6 +2415,14 @@ struct State {
     /// The content-box sizes of the query containers in the last forced
     /// layout: `@container` rules and `cq*` units are resolved against them.
     container_sizes: RefCell<std::collections::HashMap<NodeId, (f32, f32)>>,
+    /// True once at least one layout has measured query containers for the
+    /// current viewport (even if the document currently has zero size
+    /// containers, so `container_sizes` is legitimately empty).
+    containers_measured: Cell<bool>,
+    /// Monotonic version bumped whenever `ensure_layout` measures a new set of
+    /// `container_sizes`, so the script thread only ships snapshots to the
+    /// renderer when script-side layout actually measured new containers.
+    container_sizes_version: Cell<u64>,
     /// Whether the sheets (keyed by their address) or, at a DOM version, the
     /// `style` attributes use container queries.
     uses_cq_sheets: Cell<(usize, bool)>,
@@ -4779,6 +4787,7 @@ impl State {
         // and only falls back to a full restyle if a container itself changes.
         let cq = self.uses_container_queries(&dom);
         let mut containers = if cq { self.container_sizes.borrow().clone() } else { Default::default() };
+        let cq_unmeasured = cq && containers.is_empty() && !self.containers_measured.get();
         let mut anims_guard = self.headless_animations.borrow_mut();
         if let Some(anims) = anims_guard.as_mut() {
             if anims.now == 0.0 {
@@ -4788,12 +4797,12 @@ impl State {
         let (mut styles, layout_needed) = match (dirty, self.last_styles.borrow_mut().take()) {
             (StyleDirty::Clean, Some(mut cached)) => {
                 cached.extend_len(dom.nodes.len());
-                (cached, !can_skip_layout || (cq && containers.is_empty()))
+                (cached, !can_skip_layout || cq_unmeasured)
             }
             (StyleDirty::Subtrees(roots), Some(mut cached)) => {
                 let prepared = self.prepared_sheets(&dom, &env);
                 let old_sub = if can_skip_layout
-                    && !(cq && containers.is_empty())
+                    && !cq_unmeasured
                     && roots.len() <= 512
                 {
                     let mut m = std::collections::HashMap::new();
@@ -4828,17 +4837,21 @@ impl State {
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 slop_css::selector::with_match_context(target, is_xml, || {
                     match with_page_style_env(fonts, || {
-                        prepared.restyle_subtrees_timed(&dom, &mut cached, &roots, &containers, anims_guard.as_mut())
+                        if cq {
+                            prepared.restyle_subtrees_timed_predicting(&dom, &mut cached, &roots, &mut containers, anims_guard.as_mut())
+                        } else {
+                            prepared.restyle_subtrees_timed(&dom, &mut cached, &roots, &containers, anims_guard.as_mut())
+                        }
                     }) {
                         Some(changed) => {
                             if let Some(anims) = anims_guard.as_ref() {
                                 self.headless_anim_version.set(self.main_version.get());
                                 self.headless_anim_now.set(anims.now.to_bits());
                             }
-                            let mut need_layout = changed || !can_skip_layout || (cq && containers.is_empty());
+                            let mut need_layout = changed || !can_skip_layout || cq_unmeasured;
                             if changed
                                 && can_skip_layout
-                                && !(cq && containers.is_empty())
+                                && !cq_unmeasured
                                 && let Some(old_sub) = old_sub.as_ref()
                             {
                                 let patched = if use_remote_hit {
@@ -4890,7 +4903,7 @@ impl State {
                     self.headless_anim_version.set(self.main_version.get());
                     self.headless_anim_now.set(anims.now.to_bits());
                 }
-                let changed = !can_skip_layout || (cq && containers.is_empty()) || !prev.layout_eq(&fresh);
+                let changed = !can_skip_layout || cq_unmeasured || !prev.layout_eq(&fresh);
                 (fresh, changed)
             }
             _ => {
@@ -5050,12 +5063,19 @@ impl State {
                         true
                     }
                 };
+                if debug_restyle() {
+                    let first_tag = changed.first().and_then(|&n| dom.element(n)).map(|e| e.name.as_str()).unwrap_or("");
+                    let first_sz = changed.first().and_then(|n| containers.get(n)).copied();
+                    eprintln!("[restyle] script cq pass: changed={} first=<{first_tag}> sz={first_sz:?} need_relayout={need_relayout}", changed.len());
+                }
                 if !need_relayout {
                     break;
                 }
                 layout = slop_layout::layout_with(&dom, &styles, fonts, slop_layout::Viewport { width, height }, &resources);
             }
             *self.container_sizes.borrow_mut() = containers;
+            self.containers_measured.set(true);
+            self.container_sizes_version.set(self.container_sizes_version.get().wrapping_add(1));
         }
         let cur_scroll = self.scroll.get();
         *self.geometry.borrow_mut() = element_boxes(&layout, cur_scroll);
@@ -6539,7 +6559,7 @@ impl State {
                                     } else if !self.layout_struct_dirty.get()
                                         && self.hit_layout.borrow().is_some()
                                         && self.canvas_images.borrow().len() == self.layout_canvas_images.get()
-                                        && !(cq && containers.is_empty())
+                                        && !(cq && containers.is_empty() && !self.containers_measured.get())
                                     {
                                         let cur_scroll = self.scroll.get();
                                         if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
@@ -6696,7 +6716,7 @@ impl State {
             } else if !self.layout_struct_dirty.get()
                 && self.hit_layout.borrow().is_some()
                 && self.canvas_images.borrow().len() == self.layout_canvas_images.get()
-                && !(cq && self.container_sizes.borrow().is_empty())
+                && !(cq && self.container_sizes.borrow().is_empty() && !self.containers_measured.get())
             {
                 let cur_scroll = self.scroll.get();
                 if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
@@ -8299,6 +8319,8 @@ impl ScriptHost {
             last_text_zoom: Cell::new(text_zoom().to_bits()),
             style_dirty: RefCell::new(StyleDirty::Full),
             container_sizes: RefCell::default(),
+            containers_measured: Cell::new(false),
+            container_sizes_version: Cell::new(0),
             uses_cq_sheets: Cell::new((0, false)),
             uses_cq_attrs: Cell::new((u64::MAX, false)),
             miss_time: Cell::new(Duration::ZERO),
@@ -11214,6 +11236,7 @@ impl ScriptHost {
         self.state.geometry_version.set(version);
         self.state.geometry_count.set(prev_count + 1);
         if let Some(next_containers) = containers {
+            self.state.containers_measured.set(true);
             let mut old = self.state.container_sizes.borrow_mut();
             if *old != next_containers {
                 let mut changed_c: Vec<NodeId> = Vec::new();
@@ -11363,6 +11386,24 @@ impl ScriptHost {
         self.call_global("__traverseHistory", &[Value::Number(f64::from(delta))]);
     }
 
+    /// Measured query-container sizes from the script thread's latest layout
+    /// (with the CSS viewport `(w, h)` they were measured at), when newer than
+    /// `last_sent`, so the renderer can seed newly inserted containers before
+    /// its own first layout pass without re-sending unchanged or stale maps.
+    pub fn container_sizes_snapshot_since(&self, last_sent: &mut u64) -> ((f32, f32), Vec<(NodeId, (f32, f32))>) {
+        let ver = self.state.container_sizes_version.get();
+        if ver == *last_sent {
+            return ((0.0, 0.0), Vec::new());
+        }
+        *last_sent = ver;
+        let ctrs = self.state.container_sizes.borrow();
+        if ctrs.is_empty() {
+            ((0.0, 0.0), Vec::new())
+        } else {
+            (self.state.viewport.get(), ctrs.iter().map(|(&n, &sz)| (n, sz)).collect())
+        }
+    }
+
     /// The page's style sheets, for computed styles.
     /// When the new list matches the host's current sheets by `Arc` pointer
     /// (for example after `refresh_sheets()` already applied an `UNDELIVERED_KEY`
@@ -11444,6 +11485,8 @@ impl ScriptHost {
         slop_css::media::set_device_size(Some((width, height)));
         self.state.styles.borrow_mut().clear();
         self.state.last_styles.borrow_mut().take();
+        self.state.container_sizes.borrow_mut().clear();
+        self.state.containers_measured.set(false);
         *self.state.style_dirty.borrow_mut() = StyleDirty::Full;
         self.state.layout_struct_dirty.set(true);
     }

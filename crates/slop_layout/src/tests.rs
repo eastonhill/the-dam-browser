@@ -2579,6 +2579,36 @@ fn try_update_paint_with_damage_reports_noop_and_mutated_nodes() {
 }
 
 #[test]
+fn try_update_paint_with_damage_accepts_shallow_cursor_change_with_children() {
+    let html = "<style>
+        #player { width: 300px; height: 150px; cursor: auto; }
+        #player.autohide { cursor: none; }
+        .btn { width: 40px; height: 20px; cursor: pointer; }
+    </style><div id=player><div id=wrap><span id=lbl>hi</span></div><div id=btn class=btn></div></div>";
+    let mut doc = slop_html::parse(html);
+    let player = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("player")).unwrap();
+    let lbl = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("lbl")).unwrap();
+    let btn = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("btn")).unwrap();
+    let sheet = slop_css::parse_stylesheet(html.split("<style>").nth(1).unwrap().split("</style>").next().unwrap());
+    let env = slop_css::MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let prep = slop_style::PreparedSheets::new(std::rc::Rc::new(vec![slop_style::AuthorSheet::new(sheet, None, None)]), &env, false, true);
+    let mut styles = prep.style(&doc, &HashMap::new(), None);
+    let mut fonts = FontLibrary::new();
+    let mut layout = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let old: HashMap<_, _> = std::iter::once(player).map(|n| (n, styles.get(n).cloned().flatten())).collect();
+    doc.set_attribute(player, "class", "autohide");
+    let root_shallow = player | slop_style::SHALLOW_ROOT;
+    let layout_changed = prep.restyle_subtrees_checked(&doc, &mut styles, &[root_shallow]).unwrap();
+    assert!(!layout_changed);
+    assert_eq!(styles[lbl].as_ref().unwrap().cursor, "none");
+    assert_eq!(styles[btn].as_ref().unwrap().cursor, "pointer");
+    let dmg = layout.try_update_paint_with_damage(&doc, &[root_shallow], &old, &styles, layout_changed).unwrap();
+    assert!(!dmg.any_item_changed);
+    assert!(dmg.mutated_nodes.is_empty());
+}
+
+#[test]
 fn try_update_paint_only_patches_will_change_2d_translate_in_place() {
     let html = "<style>
         body { margin: 0; }

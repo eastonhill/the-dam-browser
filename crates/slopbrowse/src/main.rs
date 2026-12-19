@@ -433,6 +433,11 @@ impl Page {
                     let styler = owned_styler.get_or_insert_with(|| slop_style::Styler::new(&self.dom, &self.sheets, &env));
                     styles = slop_layout::with_font_units(fonts, || self.style(styler, &containers));
                 }
+                if std::env::var_os("SLOP_DEBUG_RESTYLE").is_some() {
+                    let first_tag = changed.first().and_then(|&n| self.dom.element(n)).map(|e| e.name.as_str()).unwrap_or("");
+                    let first_sz = changed.first().and_then(|n| containers.get(n)).copied();
+                    eprintln!("[restyle] renderer cq pass: changed={} first=<{first_tag}> sz={first_sz:?} need_relayout={need_relayout}", changed.len());
+                }
                 if !need_relayout {
                     break;
                 }
