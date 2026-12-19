@@ -526,6 +526,7 @@ const MAX_SCALED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROUNDED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LAYER_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_POLY_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct LayerCacheKey {
@@ -536,12 +537,37 @@ struct LayerCacheKey {
     scale_bits: u32,
 }
 
+#[derive(Clone)]
+struct CachedLayer {
+    pixels: Arc<Vec<u32>>,
+    /// Tight non-`VIDEO_HOLE` pixel bounds `(x0, y0, x1, y1)` within `w × h`.
+    tight: Option<(usize, usize, usize, usize)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PolyMaskKey {
+    w: usize,
+    h: usize,
+    even_odd: bool,
+    pts: Vec<[u32; 2]>,
+}
+
 #[derive(Default)]
 struct FilterScratch {
     a: Vec<u16>,
     b: Vec<u16>,
     small: Vec<u16>,
     sums: Vec<u32>,
+    xs: Vec<(usize, usize, u32)>,
+}
+
+#[derive(Default)]
+struct BackdropScratch {
+    small: Vec<u32>,
+    tmp: Vec<u32>,
+    sums: Vec<[u32; 3]>,
+    src_x: Vec<usize>,
+    src_y: Vec<usize>,
     xs: Vec<(usize, usize, u32)>,
 }
 
@@ -583,13 +609,19 @@ pub struct ScaledImages {
     scratch_layers: Vec<Vec<u32>>,
     /// Reusable scratch buffers for `apply_canvas_filter_chain` drop-shadow blur.
     filter_scratch: FilterScratch,
+    /// Reusable scratch buffers for `blur_backdrop` so frosted-glass frames allocate nothing.
+    backdrop_scratch: BackdropScratch,
     /// `LayoutResult::revision` for which `layer_cache` entries are valid.
     layer_cache_rev: u64,
-    /// Cached premultiplied RGBA bitmaps of static filtered/clipped/opacity
-    /// `paint_transformed` and `prepare_plane_3d` layers so scroll and opacity
-    /// animation frames skip re-rendering and re-blurring unchanged cards.
-    layer_cache: HashMap<LayerCacheKey, (u64, Arc<Vec<u32>>)>,
+    /// Cached premultiplied RGBA bitmaps (and tight non-empty bounds) of static
+    /// filtered/clipped/opacity `paint_transformed` and `prepare_plane_3d` layers
+    /// so scroll and opacity animation frames skip re-rendering unchanged cards.
+    layer_cache: HashMap<LayerCacheKey, (u64, CachedLayer)>,
     layer_cache_bytes: usize,
+    /// Cached `clip-path: polygon(...)` 8-bit coverage masks so repeated badges/cards
+    /// with identical polygons rasterize `slop_svg::path::Mask` once.
+    poly_cache: HashMap<PolyMaskKey, (u64, Arc<Vec<u8>>)>,
+    poly_cache_bytes: usize,
     /// Cached spatial chunk index and scroll-blit metadata for `page.items`.
     display_index_seen_rev: u64,
     display_index_rev: u64,
@@ -1623,6 +1655,8 @@ impl ScaledImages {
         self.layer_cache.clear();
         self.layer_cache_bytes = 0;
         self.layer_cache_rev = 0;
+        self.poly_cache.clear();
+        self.poly_cache_bytes = 0;
         self.display_index = None;
         self.display_index_seen_rev = 0;
         self.display_index_rev = 0;
@@ -1665,7 +1699,7 @@ impl ScaledImages {
 
     /// Total cached RGBA + coverage bytes held by this painter cache.
     pub fn total_bytes(&self) -> usize {
-        self.cache_bytes + self.rounded_bytes + self.masks_bytes + self.layer_cache_bytes
+        self.cache_bytes + self.rounded_bytes + self.masks_bytes + self.layer_cache_bytes + self.poly_cache_bytes
     }
 
     fn sync_layout_revision(&mut self, rev: u64) {
@@ -1681,9 +1715,72 @@ impl ScaledImages {
     fn evict_layer_cache(&mut self, incoming: usize) {
         while (self.layer_cache_bytes + incoming > MAX_LAYER_CACHE_BYTES || self.layer_cache.len() >= 512) && !self.layer_cache.is_empty() {
             let Some(oldest) = self.layer_cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) else { break };
-            if let Some((_, buf)) = self.layer_cache.remove(&oldest) {
-                self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(buf.len() * 4);
+            if let Some((_, entry)) = self.layer_cache.remove(&oldest) {
+                self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(entry.pixels.len() * 4);
             }
+        }
+    }
+
+    fn evict_poly_cache(&mut self, incoming: usize) {
+        while (self.poly_cache_bytes + incoming > MAX_POLY_CACHE_BYTES || self.poly_cache.len() >= 64) && !self.poly_cache.is_empty() {
+            let Some(oldest) = self.poly_cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else { break };
+            if let Some((_, buf)) = self.poly_cache.remove(&oldest) {
+                self.poly_cache_bytes = self.poly_cache_bytes.saturating_sub(buf.len());
+            }
+        }
+    }
+
+    fn clip_polygon_u8(&mut self, w: usize, h: usize, even_odd: bool, pts: &[[f32; 2]], ox: f32, oy: f32, scale: f32) -> Arc<Vec<u8>> {
+        let mut norm_pts: Vec<[u32; 2]> = Vec::with_capacity(pts.len());
+        for &[px, py] in pts {
+            if px.is_finite() && py.is_finite() {
+                let sx = (px + ox) * scale;
+                let sy = (py + oy) * scale;
+                let bx = if sx == 0.0 { 0 } else { sx.to_bits() };
+                let by = if sy == 0.0 { 0 } else { sy.to_bits() };
+                norm_pts.push([bx, by]);
+            }
+        }
+        let cacheable = w * h <= 512 * 512 && norm_pts.len() <= 32;
+        if cacheable {
+            let key = PolyMaskKey { w, h, even_odd, pts: norm_pts.clone() };
+            if self.poly_cache.contains_key(&key) {
+                let tick = self.next_tick();
+                if let Some((t_slot, mask)) = self.poly_cache.get_mut(&key) {
+                    *t_slot = tick;
+                    return Arc::clone(mask);
+                }
+            }
+            let mut mask = slop_svg::path::Mask::new(w, h);
+            let svg_pts: Vec<slop_svg::path::Point> = norm_pts
+                .iter()
+                .map(|&[bx, by]| slop_svg::path::pt(f32::from_bits(bx), f32::from_bits(by)))
+                .collect();
+            if svg_pts.len() >= 3 {
+                mask.polygon(&svg_pts);
+            }
+            let data = mask.finish(if even_odd { slop_svg::path::FillRule::EvenOdd } else { slop_svg::path::FillRule::NonZero }).data;
+            let bytes_u8: Vec<u8> = data.into_iter().map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+            let len = bytes_u8.len();
+            self.evict_poly_cache(len);
+            let tick = self.next_tick();
+            let arc = Arc::new(bytes_u8);
+            if let Some((_, old)) = self.poly_cache.insert(key, (tick, Arc::clone(&arc))) {
+                self.poly_cache_bytes = self.poly_cache_bytes.saturating_sub(old.len());
+            }
+            self.poly_cache_bytes += len;
+            arc
+        } else {
+            let mut mask = slop_svg::path::Mask::new(w, h);
+            let svg_pts: Vec<slop_svg::path::Point> = norm_pts
+                .iter()
+                .map(|&[bx, by]| slop_svg::path::pt(f32::from_bits(bx), f32::from_bits(by)))
+                .collect();
+            if svg_pts.len() >= 3 {
+                mask.polygon(&svg_pts);
+            }
+            let data = mask.finish(if even_odd { slop_svg::path::FillRule::EvenOdd } else { slop_svg::path::FillRule::NonZero }).data;
+            Arc::new(data.into_iter().map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect())
         }
     }
 
@@ -2338,7 +2435,7 @@ fn paint_list_indexed(
                                 .flat_map(|py| (x0..x1).map(move |px| (py, px)))
                                 .map(|(py, px)| canvas.pixels[py as usize * canvas.width + px as usize] & 0xff00_0000)
                                 .collect();
-                            blur_backdrop(canvas, area, x0, y0, x1, y1, sigma);
+                            blur_backdrop_with_scratch(canvas, area, x0, y0, x1, y1, sigma, None, &mut scaled.backdrop_scratch);
                             let mut it = tops.into_iter();
                             for py in y0..y1 {
                                 for px in x0..x1 {
@@ -2351,7 +2448,7 @@ fn paint_list_indexed(
                                 }
                             }
                         } else {
-                            blur_backdrop(canvas, area, x0, y0, x1, y1, sigma);
+                            blur_backdrop_with_scratch(canvas, area, x0, y0, x1, y1, sigma, None, &mut scaled.backdrop_scratch);
                         }
                     }
                 } else if let Some(ops) = ops_slice {
@@ -2361,14 +2458,44 @@ fn paint_list_indexed(
                     // `grayscale`, `sepia`, `hue-rotate`, `invert`), e.g. frosted
                     // glass headers (`backdrop-filter: blur(12px) saturate(1.4)`).
                     if !has_alpha_in_area && can_fast_u32_backdrop(ops) {
-                        for (idx, op) in ops.iter().enumerate() {
+                        let mut idx = 0;
+                        while idx < ops.len() {
+                            let op = &ops[idx];
                             let blur_follows = ops[idx + 1..].iter().any(|o| matches!(o, slop_style::FilterOp::Blur(b) if *b > 0.0));
                             let (rx0, ry0, rx1, ry1) = if blur_follows { area } else { (x0, y0, x1, y1) };
                             match op {
                                 slop_style::FilterOp::Blur(b) => {
                                     let sigma = b.clamp(0.0, 64.0) * scale;
+                                    // Fuse an immediately following fixed-point color matrix
+                                    // (such as `blur(12px) saturate(1.4)`) directly into the
+                                    // upsample/writeback pass so canvas pixels are written once.
+                                    let fused = if !blur_follows && idx + 1 < ops.len() {
+                                        ops[idx + 1].color_matrix().and_then(|(mat, _)| {
+                                            if mat == slop_style::FilterOp::IDENTITY_MATRIX {
+                                                None
+                                            } else {
+                                                FixedColorMatrix::from_mat(&mat)
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     if sigma > 0.01 {
-                                        blur_backdrop(canvas, area, rx0, ry0, rx1, ry1, sigma);
+                                        blur_backdrop_with_scratch(
+                                            canvas,
+                                            area,
+                                            rx0,
+                                            ry0,
+                                            rx1,
+                                            ry1,
+                                            sigma,
+                                            fused,
+                                            &mut scaled.backdrop_scratch,
+                                        );
+                                        if fused.is_some() {
+                                            idx += 2;
+                                            continue;
+                                        }
                                     }
                                 }
                                 _ => {
@@ -2379,6 +2506,7 @@ fn paint_list_indexed(
                                     }
                                 }
                             }
+                            idx += 1;
                         }
                     } else {
                         let bw = (x1 - x0) as usize;
@@ -4297,91 +4425,338 @@ fn blur_backdrop_alpha(canvas: &mut Canvas, area: (i32, i32, i32, i32), x0: i32,
     }
 }
 
+#[derive(Clone, Copy)]
+struct FixedColorMatrix {
+    m0: i32,
+    m1: i32,
+    m2: i32,
+    b0: i32,
+    m4: i32,
+    m5: i32,
+    m6: i32,
+    b1: i32,
+    m8: i32,
+    m9: i32,
+    m10: i32,
+    b2: i32,
+}
+
+impl FixedColorMatrix {
+    fn from_mat(mat: &[f32; 12]) -> Option<Self> {
+        if !mat.iter().all(|v| v.is_finite() && v.abs() <= 64.0) {
+            return None;
+        }
+        Some(Self {
+            m0: (mat[0] * 4096.0).round() as i32,
+            m1: (mat[1] * 4096.0).round() as i32,
+            m2: (mat[2] * 4096.0).round() as i32,
+            b0: (mat[3] * (255.0 * 4096.0)).round() as i32 + 2048,
+            m4: (mat[4] * 4096.0).round() as i32,
+            m5: (mat[5] * 4096.0).round() as i32,
+            m6: (mat[6] * 4096.0).round() as i32,
+            b1: (mat[7] * (255.0 * 4096.0)).round() as i32 + 2048,
+            m8: (mat[8] * 4096.0).round() as i32,
+            m9: (mat[9] * 4096.0).round() as i32,
+            m10: (mat[10] * 4096.0).round() as i32,
+            b2: (mat[11] * (255.0 * 4096.0)).round() as i32 + 2048,
+        })
+    }
+
+    #[inline(always)]
+    fn apply_rgb(&self, r: u32, g: u32, b: u32) -> u32 {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        let nr = ((self.m0 * r + self.m1 * g + self.m2 * b + self.b0) >> 12).clamp(0, 255) as u32;
+        let ng = ((self.m4 * r + self.m5 * g + self.m6 * b + self.b1) >> 12).clamp(0, 255) as u32;
+        let nb = ((self.m8 * r + self.m9 * g + self.m10 * b + self.b2) >> 12).clamp(0, 255) as u32;
+        (nr << 16) | (ng << 8) | nb
+    }
+}
+
+#[cfg(test)]
+fn blur_backdrop(canvas: &mut Canvas, area: (i32, i32, i32, i32), x0: i32, y0: i32, x1: i32, y1: i32, sigma: f32) {
+    let mut scratch = BackdropScratch::default();
+    blur_backdrop_with_scratch(canvas, area, x0, y0, x1, y1, sigma, None, &mut scratch);
+}
+
 /// Blur the backdrop `area` (x0, y0, x1, y1 on the canvas, its edges
 /// mirrored) with a Gaussian of deviation `sigma`, and write the part
-/// (x0, y0)..(x1, y1) of it back. Large blurs work on a smaller copy.
-fn blur_backdrop(canvas: &mut Canvas, area: (i32, i32, i32, i32), x0: i32, y0: i32, x1: i32, y1: i32, sigma: f32) {
+/// (x0, y0)..(x1, y1) of it back. Directly downsamples from `canvas.pixels`
+/// into reusable scratch buffers with zero per-frame heap allocations, and
+/// optionally fuses a trailing `FixedColorMatrix` directly into writeback.
+#[allow(clippy::too_many_arguments)]
+fn blur_backdrop_with_scratch(
+    canvas: &mut Canvas,
+    area: (i32, i32, i32, i32),
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    sigma: f32,
+    fused_mat: Option<FixedColorMatrix>,
+    scratch: &mut BackdropScratch,
+) {
     if sigma <= 0.0 || x0 >= x1 || y0 >= y1 {
         return;
     }
-    let margin = (sigma * 3.0).ceil() as i32;
-    let (src, mw, mh) = mirrored_area(canvas, area, margin);
-    if mw == 0 || mh == 0 {
+    let (ax0, ay0, ax1, ay1) = area;
+    let (aw, ah) = ((ax1 - ax0).max(0), (ay1 - ay0).max(0));
+    if aw == 0 || ah == 0 {
         return;
     }
-    let (mx0, my0) = (area.0 - margin, area.1 - margin);
-    let step: usize = if sigma >= 10.0 && mw >= 16 && mh >= 16 {
+    let margin = (sigma * 3.0).ceil() as i32;
+    let (full_mw, full_mh) = ((aw + 2 * margin) as usize, (ah + 2 * margin) as usize);
+    let step: usize = if sigma >= 10.0 && full_mw >= 16 && full_mh >= 16 {
         4
-    } else if sigma >= 4.0 && mw >= 8 && mh >= 8 {
+    } else if sigma >= 4.0 && full_mw >= 8 && full_mh >= 8 {
         2
     } else {
         1
     };
+    let step_i = step as i32;
+    let full_mx0 = ax0 - margin;
+    let full_my0 = ay0 - margin;
+    let full_mx1 = ax1 + margin;
+    let full_my1 = ay1 + margin;
+    // Clip blur work to the active clip `(x0..x1, y0..y1)` expanded by exact
+    // 3-pass box-blur support while keeping `(mx0, my0)` aligned to the full
+    // area's `step` grid so partial-clip and full-area paints agree bit-for-bit.
+    let roi_pad = margin + 2 * step_i;
+    let start_sx = ((x0 - roi_pad) - full_mx0).max(0) / step_i;
+    let start_sy = ((y0 - roi_pad) - full_my0).max(0) / step_i;
+    let mx0 = (full_mx0 + start_sx * step_i).min(full_mx1);
+    let my0 = (full_my0 + start_sy * step_i).min(full_my1);
+    let mx1 = (x1 + roi_pad).min(full_mx1).max((mx0 + step_i).min(full_mx1));
+    let my1 = (y1 + roi_pad).min(full_my1).max((my0 + step_i).min(full_my1));
+    let mw = (mx1 - mx0).max(0) as usize;
+    let mh = (my1 - my0).max(0) as usize;
+    if mw == 0 || mh == 0 {
+        return;
+    }
+    #[inline(always)]
+    fn reflect(i: i32, n: i32) -> i32 {
+        let period = 2 * n;
+        let k = i.rem_euclid(period);
+        if k < n { k } else { period - 1 - k }
+    }
+    let cw = canvas.width;
+    scratch.src_x.clear();
+    scratch.src_x.extend((0..mw as i32).map(|c| (ax0 + reflect(mx0 + c - ax0, aw)) as usize));
+    scratch.src_y.clear();
+    scratch.src_y.extend((0..mh as i32).map(|r| (ay0 + reflect(my0 + r - ay0, ah)) as usize * cw));
+
     if step == 1 {
-        let mut part = src;
-        blur_pixels(&mut part, mw, mh, sigma);
-        for py in y0..y1 {
-            let (from, to) = ((py - my0) as usize * mw + (x0 - mx0) as usize, py as usize * canvas.width + x0 as usize);
-            let n = (x1 - x0) as usize;
-            canvas.pixels[to..to + n].copy_from_slice(&part[from..from + n]);
+        scratch.small.clear();
+        scratch.small.resize(mw * mh, 0);
+        for row in 0..mh {
+            let sy = scratch.src_y[row];
+            let dst = &mut scratch.small[row * mw..(row + 1) * mw];
+            let srow = &canvas.pixels[sy..sy + cw];
+            for (d, &c) in dst.iter_mut().zip(scratch.src_x.iter()) {
+                *d = srow[c];
+            }
+        }
+        blur_pixels_with_scratch(&mut scratch.small, mw, mh, sigma, &mut scratch.tmp, &mut scratch.sums);
+        let n = (x1 - x0) as usize;
+        let x_off = (x0 - mx0) as usize;
+        if let Some(fm) = fused_mat {
+            for py in y0..y1 {
+                let from = (py - my0) as usize * mw + x_off;
+                let to = py as usize * cw + x0 as usize;
+                for (&p, out) in scratch.small[from..from + n].iter().zip(&mut canvas.pixels[to..to + n]) {
+                    *out = fm.apply_rgb((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+                }
+            }
+        } else {
+            for py in y0..y1 {
+                let from = (py - my0) as usize * mw + x_off;
+                let to = py as usize * cw + x0 as usize;
+                canvas.pixels[to..to + n].copy_from_slice(&scratch.small[from..from + n]);
+            }
         }
         return;
     }
-    // Box-downsample into `(sw, sh)`.
+
+    // Direct box-downsample from `canvas.pixels` into `(sw, sh)` without
+    // allocating or copying a full-resolution `mirrored_area` buffer.
     let (sw, sh) = (mw.div_ceil(step), mh.div_ceil(step));
-    let mut small = vec![0u32; sw * sh];
-    for sy in 0..sh {
-        let by0 = sy * step;
-        let by1 = (by0 + step).min(mh);
-        let bh = by1 - by0;
-        for sx in 0..sw {
-            let bx0 = sx * step;
-            let bx1 = (bx0 + step).min(mw);
-            let bw = bx1 - bx0;
-            let mut sum = [0u32; 3];
-            for y in by0..by1 {
-                let row = &src[y * mw + bx0..y * mw + bx1];
-                for &p in row {
-                    sum[0] += (p >> 16) & 0xff;
-                    sum[1] += (p >> 8) & 0xff;
-                    sum[2] += p & 0xff;
+    scratch.small.clear();
+    scratch.small.resize(sw * sh, 0);
+    let pixels = &canvas.pixels;
+    if step == 2 {
+        for sy in 0..sh {
+            let by0 = sy * 2;
+            let by1 = (by0 + 2).min(mh);
+            let doc_y0 = my0 + by0 as i32;
+            let row_interior = by1 == by0 + 2 && doc_y0 >= ay0 && doc_y0 + 2 <= ay1;
+            let drow = &mut scratch.small[sy * sw..(sy + 1) * sw];
+            if row_interior {
+                let r0 = &pixels[doc_y0 as usize * cw..(doc_y0 as usize + 1) * cw];
+                let r1 = &pixels[(doc_y0 as usize + 1) * cw..(doc_y0 as usize + 2) * cw];
+                for sx in 0..sw {
+                    let bx0 = sx * 2;
+                    let bx1 = (bx0 + 2).min(mw);
+                    let doc_x0 = mx0 + bx0 as i32;
+                    if bx1 == bx0 + 2 && doc_x0 >= ax0 && doc_x0 + 2 <= ax1 {
+                        let cx = doc_x0 as usize;
+                        let (p0, p1, p2, p3) = (r0[cx], r0[cx + 1], r1[cx], r1[cx + 1]);
+                        let sr = (((p0 >> 16) & 0xff) + ((p1 >> 16) & 0xff) + ((p2 >> 16) & 0xff) + ((p3 >> 16) & 0xff)) >> 2;
+                        let sg = (((p0 >> 8) & 0xff) + ((p1 >> 8) & 0xff) + ((p2 >> 8) & 0xff) + ((p3 >> 8) & 0xff)) >> 2;
+                        let sb = ((p0 & 0xff) + (p1 & 0xff) + (p2 & 0xff) + (p3 & 0xff)) >> 2;
+                        drow[sx] = (sr << 16) | (sg << 8) | sb;
+                    } else if bx1 == bx0 + 2 {
+                        let (c0, c1) = (scratch.src_x[bx0], scratch.src_x[bx0 + 1]);
+                        let (p0, p1, p2, p3) = (r0[c0], r0[c1], r1[c0], r1[c1]);
+                        let sr = (((p0 >> 16) & 0xff) + ((p1 >> 16) & 0xff) + ((p2 >> 16) & 0xff) + ((p3 >> 16) & 0xff)) >> 2;
+                        let sg = (((p0 >> 8) & 0xff) + ((p1 >> 8) & 0xff) + ((p2 >> 8) & 0xff) + ((p3 >> 8) & 0xff)) >> 2;
+                        let sb = ((p0 & 0xff) + (p1 & 0xff) + (p2 & 0xff) + (p3 & 0xff)) >> 2;
+                        drow[sx] = (sr << 16) | (sg << 8) | sb;
+                    } else {
+                        let c0 = scratch.src_x[bx0];
+                        let (p0, p2) = (r0[c0], r1[c0]);
+                        let sr = (((p0 >> 16) & 0xff) + ((p2 >> 16) & 0xff)) >> 1;
+                        let sg = (((p0 >> 8) & 0xff) + ((p2 >> 8) & 0xff)) >> 1;
+                        let sb = ((p0 & 0xff) + (p2 & 0xff)) >> 1;
+                        drow[sx] = (sr << 16) | (sg << 8) | sb;
+                    }
+                }
+            } else {
+                let bh = by1 - by0;
+                for sx in 0..sw {
+                    let bx0 = sx * 2;
+                    let bx1 = (bx0 + 2).min(mw);
+                    let mut sum = [0u32; 3];
+                    for y in by0..by1 {
+                        let row_off = scratch.src_y[y];
+                        for &c in &scratch.src_x[bx0..bx1] {
+                            let p = pixels[row_off + c];
+                            sum[0] += (p >> 16) & 0xff;
+                            sum[1] += (p >> 8) & 0xff;
+                            sum[2] += p & 0xff;
+                        }
+                    }
+                    let cnt = (bh * (bx1 - bx0)) as u32;
+                    drow[sx] = ((sum[0] / cnt) << 16) | ((sum[1] / cnt) << 8) | (sum[2] / cnt);
                 }
             }
-            let cnt = (bw * bh) as u32;
-            small[sy * sw + sx] = ((sum[0] / cnt) << 16) | ((sum[1] / cnt) << 8) | (sum[2] / cnt);
+        }
+    } else {
+        // step == 4
+        for sy in 0..sh {
+            let by0 = sy * 4;
+            let by1 = (by0 + 4).min(mh);
+            let doc_y0 = my0 + by0 as i32;
+            let row_interior = by1 == by0 + 4 && doc_y0 >= ay0 && doc_y0 + 4 <= ay1;
+            let drow = &mut scratch.small[sy * sw..(sy + 1) * sw];
+            if row_interior {
+                let r0 = &pixels[doc_y0 as usize * cw..(doc_y0 as usize + 1) * cw];
+                let r1 = &pixels[(doc_y0 as usize + 1) * cw..(doc_y0 as usize + 2) * cw];
+                let r2 = &pixels[(doc_y0 as usize + 2) * cw..(doc_y0 as usize + 3) * cw];
+                let r3 = &pixels[(doc_y0 as usize + 3) * cw..(doc_y0 as usize + 4) * cw];
+                for sx in 0..sw {
+                    let bx0 = sx * 4;
+                    let bx1 = (bx0 + 4).min(mw);
+                    let doc_x0 = mx0 + bx0 as i32;
+                    if bx1 == bx0 + 4 && doc_x0 >= ax0 && doc_x0 + 4 <= ax1 {
+                        let cx = doc_x0 as usize;
+                        let mut sr = 0u32;
+                        let mut sg = 0u32;
+                        let mut sb = 0u32;
+                        for row in [r0, r1, r2, r3] {
+                            let s = &row[cx..cx + 4];
+                            sr += ((s[0] >> 16) & 0xff) + ((s[1] >> 16) & 0xff) + ((s[2] >> 16) & 0xff) + ((s[3] >> 16) & 0xff);
+                            sg += ((s[0] >> 8) & 0xff) + ((s[1] >> 8) & 0xff) + ((s[2] >> 8) & 0xff) + ((s[3] >> 8) & 0xff);
+                            sb += (s[0] & 0xff) + (s[1] & 0xff) + (s[2] & 0xff) + (s[3] & 0xff);
+                        }
+                        drow[sx] = ((sr >> 4) << 16) | ((sg >> 4) << 8) | (sb >> 4);
+                    } else {
+                        let mut sum = [0u32; 3];
+                        for row in [r0, r1, r2, r3] {
+                            for &c in &scratch.src_x[bx0..bx1] {
+                                let p = row[c];
+                                sum[0] += (p >> 16) & 0xff;
+                                sum[1] += (p >> 8) & 0xff;
+                                sum[2] += p & 0xff;
+                            }
+                        }
+                        let cnt = (4 * (bx1 - bx0)) as u32;
+                        drow[sx] = ((sum[0] / cnt) << 16) | ((sum[1] / cnt) << 8) | (sum[2] / cnt);
+                    }
+                }
+            } else {
+                let bh = by1 - by0;
+                for sx in 0..sw {
+                    let bx0 = sx * 4;
+                    let bx1 = (bx0 + 4).min(mw);
+                    let mut sum = [0u32; 3];
+                    for y in by0..by1 {
+                        let row_off = scratch.src_y[y];
+                        for &c in &scratch.src_x[bx0..bx1] {
+                            let p = pixels[row_off + c];
+                            sum[0] += (p >> 16) & 0xff;
+                            sum[1] += (p >> 8) & 0xff;
+                            sum[2] += p & 0xff;
+                        }
+                    }
+                    let cnt = (bh * (bx1 - bx0)) as u32;
+                    drow[sx] = ((sum[0] / cnt) << 16) | ((sum[1] / cnt) << 8) | (sum[2] / cnt);
+                }
+            }
         }
     }
-    blur_pixels(&mut small, sw, sh, sigma / step as f32);
+
+    blur_pixels_with_scratch(&mut scratch.small, sw, sh, sigma / step as f32, &mut scratch.tmp, &mut scratch.sums);
+
     // Bilinearly upsample `(x0..x1, y0..y1)` back into `canvas.pixels`.
     let inv_step = 1.0 / step as f32;
     let max_u = (sw - 1) as f32;
     let max_v = (sh - 1) as f32;
-    let xs: Vec<(usize, usize, u32)> = (x0..x1)
-        .map(|px| {
-            let u = (((px - mx0) as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_u);
-            let u0 = u.floor() as usize;
-            let u1 = (u0 + 1).min(sw - 1);
-            let wu = ((u - u0 as f32) * 256.0 + 0.5) as u32;
-            (u0, u1, wu)
-        })
-        .collect();
-    for py in y0..y1 {
-        let v = (((py - my0) as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_v);
-        let v0 = v.floor() as usize;
-        let v1 = (v0 + 1).min(sh - 1);
-        let wv = ((v - v0 as f32) * 256.0 + 0.5) as u32;
-        let iv = 256 - wv;
-        let r0 = &small[v0 * sw..(v0 + 1) * sw];
-        let r1 = &small[v1 * sw..(v1 + 1) * sw];
-        let dst = &mut canvas.pixels[py as usize * canvas.width + x0 as usize..py as usize * canvas.width + x1 as usize];
-        for (&(u0, u1, wu), out) in xs.iter().zip(dst.iter_mut()) {
-            let iu = 256 - wu;
-            let (p00, p10, p01, p11) = (r0[u0], r0[u1], r1[u0], r1[u1]);
-            let (w00, w10, w01, w11) = (iu * iv, wu * iv, iu * wv, wu * wv);
-            let cr = (((p00 >> 16) & 0xff) * w00 + ((p10 >> 16) & 0xff) * w10 + ((p01 >> 16) & 0xff) * w01 + ((p11 >> 16) & 0xff) * w11 + 32768) >> 16;
-            let cg = (((p00 >> 8) & 0xff) * w00 + ((p10 >> 8) & 0xff) * w10 + ((p01 >> 8) & 0xff) * w01 + ((p11 >> 8) & 0xff) * w11 + 32768) >> 16;
-            let cb = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10 + (p01 & 0xff) * w01 + (p11 & 0xff) * w11 + 32768) >> 16;
-            *out = (cr << 16) | (cg << 8) | cb;
+    scratch.xs.clear();
+    scratch.xs.extend((x0..x1).map(|px| {
+        let u = (((px - mx0) as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_u);
+        let u0 = u.floor() as usize;
+        let u1 = (u0 + 1).min(sw - 1);
+        let wu = ((u - u0 as f32) * 256.0 + 0.5) as u32;
+        (u0, u1, wu)
+    }));
+    if let Some(fm) = fused_mat {
+        for py in y0..y1 {
+            let v = (((py - my0) as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_v);
+            let v0 = v.floor() as usize;
+            let v1 = (v0 + 1).min(sh - 1);
+            let wv = ((v - v0 as f32) * 256.0 + 0.5) as u32;
+            let iv = 256 - wv;
+            let r0 = &scratch.small[v0 * sw..(v0 + 1) * sw];
+            let r1 = &scratch.small[v1 * sw..(v1 + 1) * sw];
+            let dst = &mut canvas.pixels[py as usize * cw + x0 as usize..py as usize * cw + x1 as usize];
+            for (&(u0, u1, wu), out) in scratch.xs.iter().zip(dst.iter_mut()) {
+                let iu = 256 - wu;
+                let (p00, p10, p01, p11) = (r0[u0], r0[u1], r1[u0], r1[u1]);
+                let (w00, w10, w01, w11) = (iu * iv, wu * iv, iu * wv, wu * wv);
+                let cr = (((p00 >> 16) & 0xff) * w00 + ((p10 >> 16) & 0xff) * w10 + ((p01 >> 16) & 0xff) * w01 + ((p11 >> 16) & 0xff) * w11 + 32768) >> 16;
+                let cg = (((p00 >> 8) & 0xff) * w00 + ((p10 >> 8) & 0xff) * w10 + ((p01 >> 8) & 0xff) * w01 + ((p11 >> 8) & 0xff) * w11 + 32768) >> 16;
+                let cb = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10 + (p01 & 0xff) * w01 + (p11 & 0xff) * w11 + 32768) >> 16;
+                *out = fm.apply_rgb(cr, cg, cb);
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            let v = (((py - my0) as f32 + 0.5) * inv_step - 0.5).clamp(0.0, max_v);
+            let v0 = v.floor() as usize;
+            let v1 = (v0 + 1).min(sh - 1);
+            let wv = ((v - v0 as f32) * 256.0 + 0.5) as u32;
+            let iv = 256 - wv;
+            let r0 = &scratch.small[v0 * sw..(v0 + 1) * sw];
+            let r1 = &scratch.small[v1 * sw..(v1 + 1) * sw];
+            let dst = &mut canvas.pixels[py as usize * cw + x0 as usize..py as usize * cw + x1 as usize];
+            for (&(u0, u1, wu), out) in scratch.xs.iter().zip(dst.iter_mut()) {
+                let iu = 256 - wu;
+                let (p00, p10, p01, p11) = (r0[u0], r0[u1], r1[u0], r1[u1]);
+                let (w00, w10, w01, w11) = (iu * iv, wu * iv, iu * wv, wu * wv);
+                let cr = (((p00 >> 16) & 0xff) * w00 + ((p10 >> 16) & 0xff) * w10 + ((p01 >> 16) & 0xff) * w01 + ((p11 >> 16) & 0xff) * w11 + 32768) >> 16;
+                let cg = (((p00 >> 8) & 0xff) * w00 + ((p10 >> 8) & 0xff) * w10 + ((p01 >> 8) & 0xff) * w01 + ((p11 >> 8) & 0xff) * w11 + 32768) >> 16;
+                let cb = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10 + (p01 & 0xff) * w01 + (p11 & 0xff) * w11 + 32768) >> 16;
+                *out = (cr << 16) | (cg << 8) | cb;
+            }
         }
     }
 }
@@ -4390,6 +4765,12 @@ fn blur_backdrop(canvas: &mut Canvas, area: (i32, i32, i32, i32), x0: i32, y0: i
 /// box blurs each way (which come close to one, at a cost that does not
 /// grow with the blur). Both passes scan memory row-by-row for cache locality.
 fn blur_pixels(pixels: &mut [u32], w: usize, h: usize, sigma: f32) {
+    let mut tmp = Vec::new();
+    let mut sums = Vec::new();
+    blur_pixels_with_scratch(pixels, w, h, sigma, &mut tmp, &mut sums);
+}
+
+fn blur_pixels_with_scratch(pixels: &mut [u32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<u32>, sums: &mut Vec<[u32; 3]>) {
     if w == 0 || h == 0 || sigma <= 0.0 {
         return;
     }
@@ -4403,8 +4784,12 @@ fn blur_pixels(pixels: &mut [u32], w: usize, h: usize, sigma: f32) {
     }
     let inv_x = ((1u64 << 32) / (2 * rx + 1) as u64) + 1;
     let inv_y = ((1u64 << 32) / (2 * ry + 1) as u64) + 1;
-    let mut tmp = vec![0u32; w * h];
-    let mut sums = vec![[0u32; 3]; w];
+    tmp.clear();
+    tmp.resize(w * h, 0);
+    sums.clear();
+    sums.resize(w, [0; 3]);
+    let x_mid_start = rx.min(w);
+    let x_mid_end = w.saturating_sub(rx + 1).max(x_mid_start);
     for _ in 0..3 {
         // Horizontal pass: pixels -> tmp (or copy when rx == 0).
         if rx > 0 {
@@ -4419,7 +4804,28 @@ fn blur_pixels(pixels: &mut [u32], w: usize, h: usize, sigma: f32) {
                     sum[1] += (p >> 8) & 0xff;
                     sum[2] += p & 0xff;
                 }
-                for x in 0..w {
+                for x in 0..x_mid_start {
+                    let r = ((sum[0] as u64 * inv_x) >> 32) as u32;
+                    let g = ((sum[1] as u64 * inv_x) >> 32) as u32;
+                    let b = ((sum[2] as u64 * inv_x) >> 32) as u32;
+                    drow[x] = (r << 16) | (g << 8) | b;
+                    let add = srow[(x + rx + 1).min(w - 1)];
+                    sum[0] = sum[0] + ((add >> 16) & 0xff) - ((p0 >> 16) & 0xff);
+                    sum[1] = sum[1] + ((add >> 8) & 0xff) - ((p0 >> 8) & 0xff);
+                    sum[2] = sum[2] + (add & 0xff) - (p0 & 0xff);
+                }
+                for x in x_mid_start..x_mid_end {
+                    let r = ((sum[0] as u64 * inv_x) >> 32) as u32;
+                    let g = ((sum[1] as u64 * inv_x) >> 32) as u32;
+                    let b = ((sum[2] as u64 * inv_x) >> 32) as u32;
+                    drow[x] = (r << 16) | (g << 8) | b;
+                    let add = srow[x + rx + 1];
+                    let drop = srow[x - rx];
+                    sum[0] = sum[0] + ((add >> 16) & 0xff) - ((drop >> 16) & 0xff);
+                    sum[1] = sum[1] + ((add >> 8) & 0xff) - ((drop >> 8) & 0xff);
+                    sum[2] = sum[2] + (add & 0xff) - (drop & 0xff);
+                }
+                for x in x_mid_end..w {
                     let r = ((sum[0] as u64 * inv_x) >> 32) as u32;
                     let g = ((sum[1] as u64 * inv_x) >> 32) as u32;
                     let b = ((sum[2] as u64 * inv_x) >> 32) as u32;
@@ -4996,12 +5402,38 @@ impl PlanePixels {
     }
 }
 
+#[inline(always)]
+fn composite_pixel_u8(dst: &mut u32, sr: u32, sg: u32, sb: u32, sa: u32, mode: slop_style::BlendMode) {
+    if mode == slop_style::BlendMode::Normal {
+        let s_inv = 255 - sa;
+        if s_inv == 0 {
+            *dst = (sr << 16) | (sg << 8) | sb;
+        } else {
+            let d = *dst;
+            let d_inv = d >> 24;
+            let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
+            let rb_p = (d & 0x00ff_00ff) * s_inv + 0x0080_0080;
+            let rb_d = ((rb_p + ((rb_p >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+            let r = (sr + (rb_d >> 16)).min(255);
+            let g = (sg + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
+            let b = (sb + (rb_d & 0xff)).min(255);
+            *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
+        }
+    } else {
+        composite_pixel(dst, sr as f32, sg as f32, sb as f32, sa as f32 / 255.0, mode);
+    }
+}
+
 struct PreparedPlane3d {
     pixels: PlanePixels,
     w: usize,
     h: usize,
     sx0: f32,
     sy0: f32,
+    tight_min_u: f32,
+    tight_min_v: f32,
+    tight_max_u: f32,
+    tight_max_v: f32,
     h_inv: [f32; 9],
     m_doc: [f32; 16],
     x0: i32,
@@ -5010,12 +5442,13 @@ struct PreparedPlane3d {
     y1: i32,
     blend_mode: slop_style::BlendMode,
     axis_aligned: bool,
+    w_fwd_always_pos: bool,
     op_u8: u32,
     order: usize,
 }
 
 impl PreparedPlane3d {
-    #[inline]
+    #[inline(always)]
     fn sample_premul_u8(&self, u_raw: f32, v_raw: f32) -> Option<[u32; 4]> {
         let pixels = self.pixels.as_slice();
         let w_i = self.w as i32;
@@ -5067,20 +5500,45 @@ impl PreparedPlane3d {
             let w10 = fu * iv;
             let w01 = iu * fv;
             let w11 = fu * fv;
-            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
-            for (p, wgt) in [(p00, w00), (p10, w10), (p01, w01), (p11, w11)] {
-                if p != VIDEO_HOLE && wgt != 0 {
-                    r += ((p >> 16) & 0xff) * wgt;
-                    g += ((p >> 8) & 0xff) * wgt;
-                    b += (p & 0xff) * wgt;
-                    a += (255 - (p >> 24)) * wgt;
+            // Fast path when all 4 bilinear neighbors are fully opaque (top byte == 0):
+            // skips all VIDEO_HOLE checks and alpha interpolation (sa == 255).
+            if ((p00 | p10 | p01 | p11) >> 24) == 0 {
+                let r = (((p00 >> 16) & 0xff) * w00 + ((p10 >> 16) & 0xff) * w10 + ((p01 >> 16) & 0xff) * w01 + ((p11 >> 16) & 0xff) * w11 + 32768) >> 16;
+                let g = (((p00 >> 8) & 0xff) * w00 + ((p10 >> 8) & 0xff) * w10 + ((p01 >> 8) & 0xff) * w01 + ((p11 >> 8) & 0xff) * w11 + 32768) >> 16;
+                let b = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10 + (p01 & 0xff) * w01 + (p11 & 0xff) * w11 + 32768) >> 16;
+                [r, g, b, 255]
+            } else {
+                let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                if p00 != VIDEO_HOLE && w00 != 0 {
+                    r += ((p00 >> 16) & 0xff) * w00;
+                    g += ((p00 >> 8) & 0xff) * w00;
+                    b += (p00 & 0xff) * w00;
+                    a += (255 - (p00 >> 24)) * w00;
                 }
+                if p10 != VIDEO_HOLE && w10 != 0 {
+                    r += ((p10 >> 16) & 0xff) * w10;
+                    g += ((p10 >> 8) & 0xff) * w10;
+                    b += (p10 & 0xff) * w10;
+                    a += (255 - (p10 >> 24)) * w10;
+                }
+                if p01 != VIDEO_HOLE && w01 != 0 {
+                    r += ((p01 >> 16) & 0xff) * w01;
+                    g += ((p01 >> 8) & 0xff) * w01;
+                    b += (p01 & 0xff) * w01;
+                    a += (255 - (p01 >> 24)) * w01;
+                }
+                if p11 != VIDEO_HOLE && w11 != 0 {
+                    r += ((p11 >> 16) & 0xff) * w11;
+                    g += ((p11 >> 8) & 0xff) * w11;
+                    b += (p11 & 0xff) * w11;
+                    a += (255 - (p11 >> 24)) * w11;
+                }
+                let sa = (a + 32768) >> 16;
+                if sa == 0 {
+                    return None;
+                }
+                [((r + 32768) >> 16).min(sa), ((g + 32768) >> 16).min(sa), ((b + 32768) >> 16).min(sa), sa]
             }
-            let sa = (a + 32768) >> 16;
-            if sa == 0 {
-                return None;
-            }
-            [((r + 32768) >> 16).min(sa), ((g + 32768) >> 16).min(sa), ((b + 32768) >> 16).min(sa), sa]
         };
         if self.op_u8 < 255 {
             let sa = div255_u32(a * self.op_u8);
@@ -5098,84 +5556,122 @@ impl PreparedPlane3d {
         }
     }
 
-    /// Sample this plane at document coordinate `(dx_doc, dy_doc)`; returns
-    /// `(z_depth, premul_rgba_with_opacity)` where `premul_rgba[3]` is alpha in `0..=1`.
-    #[inline]
-    fn sample_at(&self, dx_doc: f32, dy_doc: f32, scale: f32) -> Option<(f32, [f32; 4])> {
-        let ux = self.h_inv[0] * dx_doc + self.h_inv[3] * dy_doc + self.h_inv[6];
-        let uy = self.h_inv[1] * dx_doc + self.h_inv[4] * dy_doc + self.h_inv[7];
-        let uw = self.h_inv[2] * dx_doc + self.h_inv[5] * dy_doc + self.h_inv[8];
+    #[inline(always)]
+    fn sample_incremental_u8(&self, ux: f32, uy: f32, uw: f32, scale: f32) -> Option<(f32, [u32; 4])> {
         if uw.abs() < 1e-7 {
             return None;
         }
         let inv_uw = 1.0 / uw;
         let (src_x, src_y) = (ux * inv_uw, uy * inv_uw);
+        let (u_raw, v_raw) = ((src_x - self.sx0) * scale, (src_y - self.sy0) * scale);
+        if u_raw < self.tight_min_u || v_raw < self.tight_min_v || u_raw > self.tight_max_u || v_raw > self.tight_max_v {
+            return None;
+        }
         let w_fwd = self.m_doc[3] * src_x + self.m_doc[7] * src_y + self.m_doc[15];
         if w_fwd <= 1e-4 {
             return None;
         }
-        let (u_raw, v_raw) = ((src_x - self.sx0) * scale, (src_y - self.sy0) * scale);
-        if u_raw < -0.5 || v_raw < -0.5 || u_raw > self.w as f32 + 0.5 || v_raw > self.h as f32 + 0.5 {
-            return None;
-        }
-        let [sr, sg, sb, sa] = self.sample_premul_u8(u_raw, v_raw)?;
+        let rgba = self.sample_premul_u8(u_raw, v_raw)?;
         let z_fwd = self.m_doc[2] * src_x + self.m_doc[6] * src_y + self.m_doc[14];
-        Some((z_fwd / w_fwd, [sr as f32, sg as f32, sb as f32, sa as f32 / 255.0]))
+        Some((z_fwd / w_fwd, rgba))
     }
 
-    fn composite_into(&self, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn composite_span(&self, canvas: &mut Canvas, py: i32, sx: i32, ex: i32, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
         let inv_scale = 1.0 / scale;
-        let dx0 = scroll_x + (self.x0 as f32 + 0.5) * inv_scale;
+        let dx0 = scroll_x + (sx as f32 + 0.5) * inv_scale;
+        let dy_doc = scroll_y + (py as f32 + 0.5 - top) * inv_scale;
         let dux = self.h_inv[0] * inv_scale;
         let duy = self.h_inv[1] * inv_scale;
         let duw = self.h_inv[2] * inv_scale;
-        let normal_blend = self.blend_mode == slop_style::BlendMode::Normal;
-        let max_u = self.w as f32 + 0.5;
-        let max_v = self.h as f32 + 0.5;
-        let cw_px = canvas.width;
-        for py in self.y0..self.y1 {
-            let dy_doc = scroll_y + (py as f32 + 0.5 - top) * inv_scale;
-            let mut ux = self.h_inv[0] * dx0 + self.h_inv[3] * dy_doc + self.h_inv[6];
-            let mut uy = self.h_inv[1] * dx0 + self.h_inv[4] * dy_doc + self.h_inv[7];
-            let mut uw = self.h_inv[2] * dx0 + self.h_inv[5] * dy_doc + self.h_inv[8];
-            let dst_row = &mut canvas.pixels[py as usize * cw_px + self.x0 as usize..py as usize * cw_px + self.x1 as usize];
-            for dst in dst_row.iter_mut() {
-                if uw.abs() >= 1e-7 {
-                    let inv_uw = 1.0 / uw;
-                    let src_x = ux * inv_uw;
-                    let src_y = uy * inv_uw;
-                    let u_raw = (src_x - self.sx0) * scale;
-                    let v_raw = (src_y - self.sy0) * scale;
-                    if u_raw >= -0.5 && v_raw >= -0.5 && u_raw <= max_u && v_raw <= max_v {
-                        let w_fwd = self.m_doc[3] * src_x + self.m_doc[7] * src_y + self.m_doc[15];
-                        if w_fwd > 1e-4 {
-                            if let Some([sr, sg, sb, sa]) = self.sample_premul_u8(u_raw, v_raw) {
-                                if normal_blend {
-                                    let s_inv = 255 - sa;
-                                    if s_inv == 0 {
-                                        *dst = (sr << 16) | (sg << 8) | sb;
-                                    } else {
-                                        let d = *dst;
-                                        let d_inv = d >> 24;
-                                        let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
-                                        let r = (sr + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
-                                        let g = (sg + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
-                                        let b = (sb + div255_u32((d & 0xff) * s_inv)).min(255);
-                                        *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
-                                    }
-                                } else {
-                                    composite_pixel(dst, sr as f32, sg as f32, sb as f32, sa as f32 / 255.0, self.blend_mode);
-                                }
-                            }
+        let mut ux = self.h_inv[0] * dx0 + self.h_inv[3] * dy_doc + self.h_inv[6];
+        let mut uy = self.h_inv[1] * dx0 + self.h_inv[4] * dy_doc + self.h_inv[7];
+        let mut uw = self.h_inv[2] * dx0 + self.h_inv[5] * dy_doc + self.h_inv[8];
+        let min_u = self.tight_min_u;
+        let min_v = self.tight_min_v;
+        let max_u = self.tight_max_u;
+        let max_v = self.tight_max_v;
+        let w_fwd_ok = self.w_fwd_always_pos;
+        let mode = self.blend_mode;
+        let dst_row = &mut canvas.pixels[py as usize * canvas.width + sx as usize..py as usize * canvas.width + ex as usize];
+        for dst in dst_row.iter_mut() {
+            if uw.abs() >= 1e-7 {
+                let inv_uw = 1.0 / uw;
+                let src_x = ux * inv_uw;
+                let src_y = uy * inv_uw;
+                let u_raw = (src_x - self.sx0) * scale;
+                let v_raw = (src_y - self.sy0) * scale;
+                if u_raw >= min_u && v_raw >= min_v && u_raw <= max_u && v_raw <= max_v {
+                    if w_fwd_ok || (self.m_doc[3] * src_x + self.m_doc[7] * src_y + self.m_doc[15]) > 1e-4 {
+                        if let Some([sr, sg, sb, sa]) = self.sample_premul_u8(u_raw, v_raw) {
+                            composite_pixel_u8(dst, sr, sg, sb, sa, mode);
                         }
                     }
                 }
-                ux += dux;
-                uy += duy;
-                uw += duw;
             }
+            ux += dux;
+            uy += duy;
+            uw += duw;
         }
     }
+
+    fn composite_into(&self, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
+        for py in self.y0..self.y1 {
+            self.composite_span(canvas, py, self.x0, self.x1, scroll_x, scroll_y, scale, top);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_plane_bounds_clipped(
+    m_doc: &[f32; 16],
+    rx0: f32,
+    ry0: f32,
+    rx1: f32,
+    ry1: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    scale: f32,
+    top: f32,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+) -> Option<(i32, i32, i32, i32, bool)> {
+    let corners = [[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]];
+    let mut w_all_pos = true;
+    let raw_poly = corners.map(|[x, y]| {
+        let v = mul4_vec(m_doc, [x, y, 0.0, 1.0]);
+        if v[3] <= 1e-4 {
+            w_all_pos = false;
+        }
+        [v[0], v[1], v[3]]
+    });
+    let clipped = clip_poly_near(&raw_poly, 1e-3);
+    if clipped.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for [vx, vy, vw] in &clipped {
+        let dx = (vx / vw - scroll_x) * scale;
+        let dy = top + (vy / vw - scroll_y) * scale;
+        min_x = min_x.min(dx);
+        max_x = max_x.max(dx);
+        min_y = min_y.min(dy);
+        max_y = max_y.max(dy);
+    }
+    let x0 = (min_x.floor() as i32).max(cx0);
+    let x1 = (max_x.ceil() as i32).min(cx1);
+    let y0 = (min_y.floor() as i32).max(cy0);
+    let y1 = (max_y.ceil() as i32).min(cy1);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some((x0, y0, x1, y1, w_all_pos))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5237,35 +5733,9 @@ fn prepare_plane_3d(
     }
     // Project the 4 corners of the padded source rect through m_doc, clipping at W >= 1e-3.
     let (sx0, sy0, sx1, sy1) = (bx_raw - pad, by_raw - pad, bx_raw + bw + pad, by_raw + bh + pad);
-    let raw_poly = [[sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1]].map(|[x, y]| {
-        let v = mul4_vec(&m_doc, [x, y, 0.0, 1.0]);
-        [v[0], v[1], v[3]]
-    });
-    let clipped = clip_poly_near(&raw_poly, 1e-3);
-    if clipped.is_empty() {
-        return None;
-    }
     let (cx0, cy0, cw, ch) = canvas.clip();
     let (cx0, cy0, cx1, cy1) = (clip.0.max(cx0), clip.1.max(cy0), (clip.0 + clip.2).min(cx0 + cw), (clip.1 + clip.3).min(cy0 + ch));
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for [vx, vy, vw] in &clipped {
-        let dx = (vx / vw - scroll_x) * scale;
-        let dy = top + (vy / vw - scroll_y) * scale;
-        min_x = min_x.min(dx);
-        max_x = max_x.max(dx);
-        min_y = min_y.min(dy);
-        max_y = max_y.max(dy);
-    }
-    let x0 = (min_x.floor() as i32).max(cx0);
-    let x1 = (max_x.ceil() as i32).min(cx1);
-    let y0 = (min_y.floor() as i32).max(cy0);
-    let y1 = (max_y.ceil() as i32).min(cy1);
-    if x0 >= x1 || y0 >= y1 {
-        return None;
-    }
+    let (x0, y0, x1, y1, _) = project_plane_bounds_clipped(&m_doc, sx0, sy0, sx1, sy1, scroll_x, scroll_y, scale, top, cx0, cy0, cx1, cy1)?;
 
     let has_blur = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|op| matches!(op, slop_style::FilterOp::Blur(b) if *b > 0.0)));
     let has_svg_filter = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })));
@@ -5275,6 +5745,50 @@ fn prepare_plane_3d(
         && m_doc[7].abs() < 1e-6
         && m_doc[1].abs() < 1e-6
         && m_doc[4].abs() < 1e-6;
+    let finalize_plane = |pixels: PlanePixels, tight: Option<(usize, usize, usize, usize)>, final_op: u32, pool: &mut Vec<Vec<u32>>| -> Option<PreparedPlane3d> {
+        let Some((tx0, ty0, tx1, ty1)) = tight else {
+            pixels.recycle(pool);
+            return None;
+        };
+        let pad_u = if axis_aligned { 0.0f32 } else { 1.0f32 };
+        let tight_min_u = (tx0 as f32 - pad_u).max(-0.5);
+        let tight_min_v = (ty0 as f32 - pad_u).max(-0.5);
+        let tight_max_u = (tx1 as f32 + pad_u).min(w as f32 + 0.5);
+        let tight_max_v = (ty1 as f32 + pad_u).min(h as f32 + 0.5);
+        let inv_scale = 1.0 / scale;
+        let rx0 = sx0 + tight_min_u * inv_scale;
+        let ry0 = sy0 + tight_min_v * inv_scale;
+        let rx1 = sx0 + tight_max_u * inv_scale;
+        let ry1 = sy0 + tight_max_v * inv_scale;
+        let Some((px0, py0, px1, py1, w_fwd_always_pos)) =
+            project_plane_bounds_clipped(&m_doc, rx0, ry0, rx1, ry1, scroll_x, scroll_y, scale, top, cx0, cy0, cx1, cy1)
+        else {
+            pixels.recycle(pool);
+            return None;
+        };
+        Some(PreparedPlane3d {
+            pixels,
+            w,
+            h,
+            sx0,
+            sy0,
+            tight_min_u,
+            tight_min_v,
+            tight_max_u,
+            tight_max_v,
+            h_inv,
+            m_doc,
+            x0: px0,
+            y0: py0,
+            x1: px1,
+            y1: py1,
+            blend_mode: t.blend_mode,
+            axis_aligned,
+            w_fwd_always_pos,
+            op_u8: final_op,
+            order,
+        })
+    };
     let cache_key = if allow_cache
         && scaled.in_layer == 0
         && scaled.layer_cache_rev != 0
@@ -5297,25 +5811,11 @@ fn prepare_plane_3d(
         && scaled.layer_cache.contains_key(&key)
     {
         let tick = scaled.next_tick();
-        if let Some((t_slot, pixels)) = scaled.layer_cache.get_mut(&key) {
+        if let Some((t_slot, entry)) = scaled.layer_cache.get_mut(&key) {
             *t_slot = tick;
-            return Some(PreparedPlane3d {
-                pixels: PlanePixels::Cached(Arc::clone(pixels)),
-                w,
-                h,
-                sx0,
-                sy0,
-                h_inv,
-                m_doc,
-                x0,
-                y0,
-                x1,
-                y1,
-                blend_mode: t.blend_mode,
-                axis_aligned,
-                op_u8,
-                order,
-            });
+            let pixels = PlanePixels::Cached(Arc::clone(&entry.pixels));
+            let tight = entry.tight;
+            return finalize_plane(pixels, tight, op_u8, &mut scaled.scratch_layers);
         }
     }
 
@@ -5367,18 +5867,9 @@ fn prepare_plane_3d(
         }
     }
     let clip_cov = t.clip_polygon.as_deref().map(|(even_odd, pts)| {
-        let mut mask = slop_svg::path::Mask::new(w, h);
-        let ox = t.bounds[0] - bx;
-        let oy = t.bounds[1] - by;
-        let pts: Vec<slop_svg::path::Point> = pts
-            .iter()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .map(|&[px, py]| slop_svg::path::pt((px + ox + pad) * scale, (py + oy + pad) * scale))
-            .collect();
-        if pts.len() >= 3 {
-            mask.polygon(&pts);
-        }
-        mask.finish(if *even_odd { slop_svg::path::FillRule::EvenOdd } else { slop_svg::path::FillRule::NonZero }).data
+        let ox = t.bounds[0] - bx + pad;
+        let oy = t.bounds[1] - by + pad;
+        scaled.clip_polygon_u8(w, h, *even_odd, pts, ox, oy, scale)
     });
     let mask_cov = t.mask.as_ref().map(|m| {
         let (msx, msy) = (bx_raw - pad, by_raw - pad);
@@ -5391,7 +5882,7 @@ fn prepare_plane_3d(
     });
     let bake_op = if cache_key.is_some() { 255 } else { op_u8 };
     if clip_cov.is_some() || mask_cov.is_some() || bake_op < 255 {
-        let clip_slice = clip_cov.as_deref();
+        let clip_slice = clip_cov.as_deref().map(|v| v.as_slice());
         let mask_slice = mask_cov.as_deref();
         for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
             let p = *p_ref;
@@ -5400,7 +5891,7 @@ fn prepare_plane_3d(
             }
             let mut cov = bake_op;
             if let Some(cs) = clip_slice {
-                let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                let c = cs[i] as u32;
                 if c == 0 {
                     *p_ref = VIDEO_HOLE;
                     continue;
@@ -5436,36 +5927,22 @@ fn prepare_plane_3d(
             }
         }
     }
+    let tight = tight_non_hole_bounds(&layer.pixels, w, h);
     let (pixels, final_op) = if let Some(key) = cache_key {
         let bytes = layer.pixels.len() * 4;
         scaled.evict_layer_cache(bytes);
         let tick = scaled.next_tick();
         let arc = Arc::new(layer.pixels);
-        if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, Arc::clone(&arc))) {
-            scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.len() * 4);
+        let entry = CachedLayer { pixels: Arc::clone(&arc), tight };
+        if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, entry)) {
+            scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.pixels.len() * 4);
         }
         scaled.layer_cache_bytes += bytes;
         (PlanePixels::Cached(arc), op_u8)
     } else {
         (PlanePixels::Owned(layer.pixels), 255)
     };
-    Some(PreparedPlane3d {
-        pixels,
-        w,
-        h,
-        sx0,
-        sy0,
-        h_inv,
-        m_doc,
-        x0,
-        y0,
-        x1,
-        y1,
-        blend_mode: t.blend_mode,
-        axis_aligned,
-        op_u8: final_op,
-        order,
-    })
+    finalize_plane(pixels, tight, final_op, &mut scaled.scratch_layers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5958,73 +6435,105 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             }
             return;
         }
-        // Per-pixel Z-sorted compositing across overlapping planes in this 3D
-        // rendering context: accurately splits intersecting 3D planes and
-        // preserves translucency / anti-aliased edges by sorting covering
+        // Scanline span-partitioned Z-sorted compositing across overlapping planes
+        // in this 3D rendering context: single-plane x-spans run the fast direct
+        // `composite_span` path (no Z-sort, no `frags`), while multi-plane overlap
+        // spans step incremental `(ux, uy, uw)` in integer `u32` and sort covering
         // fragments back-to-front (smaller Z first; tie-break by paint order).
-        let mut ux0 = i32::MAX;
         let mut uy0 = i32::MAX;
-        let mut ux1 = i32::MIN;
         let mut uy1 = i32::MIN;
         for (i, p) in prepared.iter().enumerate() {
             if overlaps[i] {
-                ux0 = ux0.min(p.x0);
                 uy0 = uy0.min(p.y0);
-                ux1 = ux1.max(p.x1);
                 uy1 = uy1.max(p.y1);
             }
         }
+        let inv_scale = 1.0 / scale;
         let mut active: Vec<usize> = Vec::with_capacity(prepared.len());
-        let mut frags: Vec<(f32, usize, [f32; 4], slop_style::BlendMode)> = Vec::with_capacity(prepared.len());
+        let mut xs: Vec<i32> = Vec::with_capacity(prepared.len() * 2);
+        let mut span_planes: Vec<usize> = Vec::with_capacity(prepared.len());
+        let mut walkers: Vec<(usize, f32, f32, f32, f32, f32, f32)> = Vec::with_capacity(prepared.len());
+        let mut frags: Vec<(f32, usize, [u32; 4], slop_style::BlendMode)> = Vec::with_capacity(prepared.len());
         for py in uy0..uy1 {
             active.clear();
-            let mut row_x0 = ux1;
-            let mut row_x1 = ux0;
+            xs.clear();
             for (idx, p) in prepared.iter().enumerate() {
                 if overlaps[idx] && py >= p.y0 && py < p.y1 {
                     active.push(idx);
-                    row_x0 = row_x0.min(p.x0);
-                    row_x1 = row_x1.max(p.x1);
+                    xs.push(p.x0);
+                    xs.push(p.x1);
                 }
             }
             if active.is_empty() {
                 continue;
             }
-            let dy_doc = scroll_y + (py as f32 + 0.5 - top) / scale;
+            xs.sort_unstable();
+            xs.dedup();
+            let dy_doc = scroll_y + (py as f32 + 0.5 - top) * inv_scale;
             let row_off = py as usize * canvas.width;
-            for px in row_x0..row_x1 {
-                let dx_doc = scroll_x + (px as f32 + 0.5) / scale;
-                frags.clear();
-                for &idx in &active {
-                    let p = &prepared[idx];
-                    if px >= p.x0 && px < p.x1 {
-                        if let Some((z, rgba)) = p.sample_at(dx_doc, dy_doc, scale) {
-                            frags.push((z, p.order, rgba, p.blend_mode));
-                        }
-                    }
-                }
-                if frags.is_empty() {
+            for seg in xs.windows(2) {
+                let (seg_x0, seg_x1) = (seg[0], seg[1]);
+                if seg_x0 >= seg_x1 {
                     continue;
                 }
-                if frags.len() == 2 {
-                    let (za, oa) = (frags[0].0, frags[0].1);
-                    let (zb, ob) = (frags[1].0, frags[1].1);
-                    let swap = if (za - zb).abs() > 1e-3 { za > zb } else { oa > ob };
-                    if swap {
-                        frags.swap(0, 1);
+                span_planes.clear();
+                for &idx in &active {
+                    let p = &prepared[idx];
+                    if p.x0 <= seg_x0 && p.x1 >= seg_x1 {
+                        span_planes.push(idx);
                     }
-                } else if frags.len() > 2 {
-                    frags.sort_by(|a, b| {
-                        if (a.0 - b.0).abs() > 1e-3 {
-                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                        } else {
-                            a.1.cmp(&b.1)
-                        }
-                    });
                 }
-                let dst = &mut canvas.pixels[row_off + px as usize];
-                for &(_, _, rgba, blend) in &frags {
-                    composite_pixel(dst, rgba[0], rgba[1], rgba[2], rgba[3], blend);
+                match span_planes.len() {
+                    0 => continue,
+                    1 => {
+                        prepared[span_planes[0]].composite_span(canvas, py, seg_x0, seg_x1, scroll_x, scroll_y, scale, top);
+                    }
+                    _ => {
+                        let dx0 = scroll_x + (seg_x0 as f32 + 0.5) * inv_scale;
+                        walkers.clear();
+                        for &idx in &span_planes {
+                            let p = &prepared[idx];
+                            let ux = p.h_inv[0] * dx0 + p.h_inv[3] * dy_doc + p.h_inv[6];
+                            let uy = p.h_inv[1] * dx0 + p.h_inv[4] * dy_doc + p.h_inv[7];
+                            let uw = p.h_inv[2] * dx0 + p.h_inv[5] * dy_doc + p.h_inv[8];
+                            walkers.push((idx, ux, uy, uw, p.h_inv[0] * inv_scale, p.h_inv[1] * inv_scale, p.h_inv[2] * inv_scale));
+                        }
+                        for px in seg_x0..seg_x1 {
+                            frags.clear();
+                            for wlk in walkers.iter_mut() {
+                                let p = &prepared[wlk.0];
+                                if let Some((z, rgba)) = p.sample_incremental_u8(wlk.1, wlk.2, wlk.3, scale) {
+                                    frags.push((z, p.order, rgba, p.blend_mode));
+                                }
+                                wlk.1 += wlk.4;
+                                wlk.2 += wlk.5;
+                                wlk.3 += wlk.6;
+                            }
+                            if frags.is_empty() {
+                                continue;
+                            }
+                            if frags.len() == 2 {
+                                let (za, oa) = (frags[0].0, frags[0].1);
+                                let (zb, ob) = (frags[1].0, frags[1].1);
+                                let swap = if (za - zb).abs() > 1e-3 { za > zb } else { oa > ob };
+                                if swap {
+                                    frags.swap(0, 1);
+                                }
+                            } else if frags.len() > 2 {
+                                frags.sort_by(|a, b| {
+                                    if (a.0 - b.0).abs() > 1e-3 {
+                                        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                                    } else {
+                                        a.1.cmp(&b.1)
+                                    }
+                                });
+                            }
+                            let dst = &mut canvas.pixels[row_off + px as usize];
+                            for &(_, _, rgba, blend) in &frags {
+                                composite_pixel_u8(dst, rgba[0], rgba[1], rgba[2], rgba[3], blend);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6148,20 +6657,23 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     if let Some(key) = cache_key {
         if scaled.layer_cache.contains_key(&key) {
             let tick = scaled.next_tick();
-            if let Some((t_slot, pixels)) = scaled.layer_cache.get_mut(&key) {
+            if let Some((t_slot, entry)) = scaled.layer_cache.get_mut(&key) {
                 *t_slot = tick;
+                let Some((tx0, ty0, tx1, ty1)) = entry.tight else {
+                    return;
+                };
                 let du = (0.5 - (sx0 + tx_dev)).floor() as i32;
                 let dv = (0.5 - (sy0 + ty_dev)).floor() as i32;
-                let bx0 = x0.max(-du);
-                let bx1 = x1.min(w as i32 - du);
-                let by0 = y0.max(-dv);
-                let by1 = y1.min(h as i32 - dv);
+                let bx0 = x0.max(tx0 as i32 - du);
+                let bx1 = x1.min(tx1 as i32 - du);
+                let by0 = y0.max(ty0 as i32 - dv);
+                let by1 = y1.min(ty1 as i32 - dv);
                 if bx0 < bx1 && by0 < by1 {
                     let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
                     if dynamic_opacity && op_u8 < 255 {
-                        blit_premul_identity_alpha(canvas, pixels, w, bx0, bx1, by0, by1, du, dv, op_u8);
+                        blit_premul_identity_alpha(canvas, &entry.pixels, w, bx0, bx1, by0, by1, du, dv, op_u8);
                     } else {
-                        blit_premul_identity(canvas, pixels, w, bx0, bx1, by0, by1, du, dv);
+                        blit_premul_identity(canvas, &entry.pixels, w, bx0, bx1, by0, by1, du, dv);
                     }
                 }
             }
@@ -6253,16 +6765,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     // the GPU path uploads), applied after filters and shadows (CSS Masking
     // 1, 3: filter, clipping, masking, opacity).
     let clip_cov = t.clip_polygon.as_deref().map(|(even_odd, pts)| {
-        let mut mask = slop_svg::path::Mask::new(w, h);
-        let pts: Vec<slop_svg::path::Point> = pts
-            .iter()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .map(|&[px, py]| slop_svg::path::pt((px + pad) * scale, (py + pad) * scale))
-            .collect();
-        if pts.len() >= 3 {
-            mask.polygon(&pts);
-        }
-        mask.finish(if *even_odd { slop_svg::path::FillRule::EvenOdd } else { slop_svg::path::FillRule::NonZero }).data
+        scaled.clip_polygon_u8(w, h, *even_odd, pts, pad, pad, scale)
     });
     // mask-image (and the other mask-* properties): the coverage of the
     // mask layers in scratch pixels, applied with the clip (CSS Masking 1,
@@ -6293,7 +6796,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             // keep pixels pre-opacity so animated opacity frames reuse the cache.
             let bake_op = if dynamic_opacity { 255 } else { op_u8 };
             if clip_cov.is_some() || bake_op < 255 {
-                let clip_slice = clip_cov.as_deref();
+                let clip_slice = clip_cov.as_deref().map(|v| v.as_slice());
                 for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
                     let p = *p_ref;
                     if p == VIDEO_HOLE {
@@ -6301,7 +6804,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                     }
                     let mut cov_u8 = bake_op;
                     if let Some(cs) = clip_slice {
-                        let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                        let c = cs[i] as u32;
                         if c == 0 {
                             *p_ref = VIDEO_HOLE;
                             continue;
@@ -6328,18 +6831,26 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                     }
                 }
             }
-            if bx0 < bx1 && by0 < by1 {
-                if dynamic_opacity && op_u8 < 255 {
-                    blit_premul_identity_alpha(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv, op_u8);
-                } else {
-                    blit_premul_identity(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv);
+            let tight = tight_non_hole_bounds(&layer.pixels, w, h);
+            if let Some((tx0, ty0, tx1, ty1)) = tight {
+                let tbx0 = bx0.max(tx0 as i32 - du);
+                let tbx1 = bx1.min(tx1 as i32 - du);
+                let tby0 = by0.max(ty0 as i32 - dv);
+                let tby1 = by1.min(ty1 as i32 - dv);
+                if tbx0 < tbx1 && tby0 < tby1 {
+                    if dynamic_opacity && op_u8 < 255 {
+                        blit_premul_identity_alpha(canvas, &layer.pixels, w, tbx0, tbx1, tby0, tby1, du, dv, op_u8);
+                    } else {
+                        blit_premul_identity(canvas, &layer.pixels, w, tbx0, tbx1, tby0, tby1, du, dv);
+                    }
                 }
             }
             let bytes = layer.pixels.len() * 4;
             scaled.evict_layer_cache(bytes);
             let tick = scaled.next_tick();
-            if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, Arc::new(layer.pixels))) {
-                scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.len() * 4);
+            let entry = CachedLayer { pixels: Arc::new(layer.pixels), tight };
+            if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, entry)) {
+                scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.pixels.len() * 4);
             }
             scaled.layer_cache_bytes += bytes;
             return;
@@ -6392,7 +6903,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                         }
                         let mut cov_u8 = op_u8;
                         if let Some(cr) = clip_row {
-                            let c = (cr[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                            let c = cr[i] as u32;
                             if c == 0 {
                                 continue;
                             }
@@ -6486,7 +6997,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             let mut cover = match &clip_cov {
                 Some(cov) => {
                     let (cu, cv) = (u.round() as i32, v.round() as i32);
-                    if cu < 0 || cv < 0 || cu >= w as i32 || cv >= h as i32 { 0.0 } else { cov[cv as usize * w + cu as usize].clamp(0.0, 1.0) }
+                    if cu < 0 || cv < 0 || cu >= w as i32 || cv >= h as i32 { 0.0 } else { cov[cv as usize * w + cu as usize] as f32 / 255.0 }
                 }
                 None => 1.0,
             };
@@ -6576,6 +7087,8 @@ fn blur_alpha_u16_box(buf: &mut [u16], tmp: &mut Vec<u16>, sums: &mut Vec<u32>, 
     tmp.resize(w * h, 0);
     sums.clear();
     sums.resize(w, 0);
+    let x_mid_start = r.min(w);
+    let x_mid_end = w.saturating_sub(r + 1).max(x_mid_start);
     for _ in 0..3 {
         for y in 0..h {
             let srow = &buf[y * w..(y + 1) * w];
@@ -6585,7 +7098,18 @@ fn blur_alpha_u16_box(buf: &mut [u16], tmp: &mut Vec<u16>, sums: &mut Vec<u32>, 
             for &v in &srow[..init_end] {
                 sum += v as u32;
             }
-            for x in 0..w {
+            for x in 0..x_mid_start {
+                drow[x] = (((sum as u64) * recip + (1 << 23)) >> 24) as u16;
+                let add_x = x + r + 1;
+                if add_x < w {
+                    sum += srow[add_x] as u32;
+                }
+            }
+            for x in x_mid_start..x_mid_end {
+                drow[x] = (((sum as u64) * recip + (1 << 23)) >> 24) as u16;
+                sum = sum + srow[x + r + 1] as u32 - srow[x - r] as u32;
+            }
+            for x in x_mid_end..w {
                 drow[x] = (((sum as u64) * recip + (1 << 23)) >> 24) as u16;
                 let add_x = x + r + 1;
                 if add_x < w {
@@ -6675,21 +7199,49 @@ fn blur_alpha_u16(scratch: &mut FilterScratch, w: usize, h: usize, sigma: f32) {
                 }
             }
         } else {
+            let full_sx = w / 4;
             for sy in 0..sh {
-                let py0 = sy * step;
-                let py1 = (py0 + step).min(h);
-                let bh = py1 - py0;
-                for sx in 0..sw {
-                    let px0 = sx * step;
-                    let px1 = (px0 + step).min(w);
-                    let mut sum = 0u32;
-                    for py in py0..py1 {
-                        for &v in &scratch.a[py * w + px0..py * w + px1] {
-                            sum += v as u32;
-                        }
+                let py0 = sy * 4;
+                let py1 = (py0 + 4).min(h);
+                let drow = &mut scratch.small[sy * sw..(sy + 1) * sw];
+                if py1 == py0 + 4 {
+                    let r0 = &scratch.a[py0 * w..(py0 + 1) * w];
+                    let r1 = &scratch.a[(py0 + 1) * w..(py0 + 2) * w];
+                    let r2 = &scratch.a[(py0 + 2) * w..(py0 + 3) * w];
+                    let r3 = &scratch.a[(py0 + 3) * w..(py0 + 4) * w];
+                    for sx in 0..full_sx {
+                        let px = sx * 4;
+                        let sum = r0[px] as u32 + r0[px + 1] as u32 + r0[px + 2] as u32 + r0[px + 3] as u32
+                            + r1[px] as u32 + r1[px + 1] as u32 + r1[px + 2] as u32 + r1[px + 3] as u32
+                            + r2[px] as u32 + r2[px + 1] as u32 + r2[px + 2] as u32 + r2[px + 3] as u32
+                            + r3[px] as u32 + r3[px + 1] as u32 + r3[px + 2] as u32 + r3[px + 3] as u32;
+                        drow[sx] = ((sum + 8) >> 4) as u16;
                     }
-                    let cnt = (bh * (px1 - px0)) as u32;
-                    scratch.small[sy * sw + sx] = ((sum + (cnt >> 1)) / cnt) as u16;
+                    if full_sx < sw {
+                        let px0 = full_sx * 4;
+                        let mut sum = 0u32;
+                        for row in [r0, r1, r2, r3] {
+                            for &v in &row[px0..w] {
+                                sum += v as u32;
+                            }
+                        }
+                        let cnt = (4 * (w - px0)) as u32;
+                        drow[full_sx] = ((sum + (cnt >> 1)) / cnt) as u16;
+                    }
+                } else {
+                    let bh = py1 - py0;
+                    for sx in 0..sw {
+                        let px0 = sx * 4;
+                        let px1 = (px0 + 4).min(w);
+                        let mut sum = 0u32;
+                        for py in py0..py1 {
+                            for &v in &scratch.a[py * w + px0..py * w + px1] {
+                                sum += v as u32;
+                            }
+                        }
+                        let cnt = (bh * (px1 - px0)) as u32;
+                        drow[sx] = ((sum + (cnt >> 1)) / cnt) as u16;
+                    }
                 }
             }
         }
@@ -6811,16 +7363,42 @@ fn apply_canvas_filter_chain_with_scratch(
             let dy = (y * scale).round() as i32;
             let scol_a = color.a as u32;
             let (sr_u, sg_u, sb_u) = (color.r as u32, color.g as u32, color.b as u32);
-            // Precompute exact destination pixels for `VIDEO_HOLE` (empty background).
+            // Precompute exact destination pixels for `VIDEO_HOLE`, plus alpha-scale
+            // and premultiplied shadow RGB LUTs so semi-transparent pixels (e.g.
+            // overlapping `box-shadow` halos) avoid per-channel `div255_u32` calls.
             let mut hole_lut = [VIDEO_HOLE; 256];
+            let mut alpha_scale_lut = [0u8; 256];
+            let mut premul_rgb_lut = [0u32; 256];
+            for eff_u8 in 1..256u32 {
+                let out_r = div255_u32(sr_u * eff_u8).min(eff_u8);
+                let out_g = div255_u32(sg_u * eff_u8).min(eff_u8);
+                let out_b = div255_u32(sb_u * eff_u8).min(eff_u8);
+                premul_rgb_lut[eff_u8 as usize] = (out_r << 16) | (out_g << 8) | out_b;
+            }
             for a_u8 in 1..256u32 {
                 let eff_u8 = div255_u32(a_u8 * scol_a);
+                alpha_scale_lut[a_u8 as usize] = eff_u8 as u8;
                 if eff_u8 > 0 {
-                    let out_r = div255_u32(sr_u * eff_u8).min(eff_u8);
-                    let out_g = div255_u32(sg_u * eff_u8).min(eff_u8);
-                    let out_b = div255_u32(sb_u * eff_u8).min(eff_u8);
-                    hole_lut[a_u8 as usize] = ((255 - eff_u8) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                    hole_lut[a_u8 as usize] = ((255 - eff_u8) << 24) | premul_rgb_lut[eff_u8 as usize];
                 }
+            }
+            #[inline(always)]
+            fn blend_dst_over_semitransparent(p: u32, da_inv: u32, a_u8: usize, alpha_scale_lut: &[u8; 256], premul_rgb_lut: &[u32; 256]) -> u32 {
+                let sa_col = alpha_scale_lut[a_u8] as u32;
+                let eff_u8 = div255_u32(sa_col * da_inv);
+                if eff_u8 == 0 {
+                    return p;
+                }
+                let fg_a = 255 - da_inv;
+                let out_a = (fg_a + eff_u8).min(255);
+                let sh_rgb = premul_rgb_lut[eff_u8 as usize];
+                if (p & 0x00ff_ffff) == 0 {
+                    return ((255 - out_a) << 24) | sh_rgb;
+                }
+                let out_r = (((p >> 16) & 0xff) + ((sh_rgb >> 16) & 0xff)).min(out_a);
+                let out_g = (((p >> 8) & 0xff) + ((sh_rgb >> 8) & 0xff)).min(out_a);
+                let out_b = ((p & 0xff) + (sh_rgb & 0xff)).min(out_a);
+                ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b
             }
             let dst_y0 = (ry0 as i32 + dy).clamp(0, h as i32) as usize;
             let dst_y1 = (ry1 as i32 + dy).clamp(0, h as i32) as usize;
@@ -6880,21 +7458,12 @@ fn apply_canvas_filter_chain_with_scratch(
                         if da_inv == 0 {
                             continue;
                         }
-                        let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
+                        let a_u8 = ((v_src as u32 + 64) >> 7).min(255) as usize;
                         if p == VIDEO_HOLE {
-                            drow[i + k] = hole_lut[a_u8 as usize];
-                            continue;
+                            drow[i + k] = hole_lut[a_u8];
+                        } else {
+                            drow[i + k] = blend_dst_over_semitransparent(p, da_inv, a_u8, &alpha_scale_lut, &premul_rgb_lut);
                         }
-                        let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
-                        if eff_u8 == 0 {
-                            continue;
-                        }
-                        let fg_a = 255 - da_inv;
-                        let out_a = (fg_a + eff_u8).min(255);
-                        let out_r = (((p >> 16) & 0xff) + div255_u32(sr_u * eff_u8)).min(out_a);
-                        let out_g = (((p >> 8) & 0xff) + div255_u32(sg_u * eff_u8)).min(out_a);
-                        let out_b = ((p & 0xff) + div255_u32(sb_u * eff_u8)).min(out_a);
-                        drow[i + k] = ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b;
                     }
                     i += 4;
                 }
@@ -6904,19 +7473,11 @@ fn apply_canvas_filter_chain_with_scratch(
                         let p = drow[i];
                         let da_inv = p >> 24;
                         if da_inv != 0 {
-                            let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
+                            let a_u8 = ((v_src as u32 + 64) >> 7).min(255) as usize;
                             if p == VIDEO_HOLE {
-                                drow[i] = hole_lut[a_u8 as usize];
+                                drow[i] = hole_lut[a_u8];
                             } else {
-                                let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
-                                if eff_u8 != 0 {
-                                    let fg_a = 255 - da_inv;
-                                    let out_a = (fg_a + eff_u8).min(255);
-                                    let out_r = (((p >> 16) & 0xff) + div255_u32(sr_u * eff_u8)).min(out_a);
-                                    let out_g = (((p >> 8) & 0xff) + div255_u32(sg_u * eff_u8)).min(out_a);
-                                    let out_b = ((p & 0xff) + div255_u32(sb_u * eff_u8)).min(out_a);
-                                    drow[i] = ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b;
-                                }
+                                drow[i] = blend_dst_over_semitransparent(p, da_inv, a_u8, &alpha_scale_lut, &premul_rgb_lut);
                             }
                         }
                     }
@@ -9388,5 +9949,60 @@ mod video_hole_tests {
             let db = ((a & 0xff) as i32 - (b & 0xff) as i32).abs();
             assert!(dr <= 2 && dg <= 2 && db <= 2, "3D cached layer pixel {idx} diverged: hit={a:#010x} ref={b:#010x}");
         }
+    }
+
+    #[test]
+    fn backdrop_blur_roi_and_fused_color_matrix_match_full_area_bit_exact() {
+        let (w, h) = (320usize, 120usize);
+        let mut base = Canvas::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 7 + y * 3) & 0xff) as u32;
+                let g = ((x * 5 ^ y * 11) & 0xff) as u32;
+                let b = ((x * 13 + y * 17) & 0xff) as u32;
+                base.pixels[y * w + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        let area = (10, 12, 300, 100);
+        let sub = (95, 28, 225, 84);
+        let (sat_mat, _) = slop_style::FilterOp::Saturate(1.4).color_matrix().unwrap();
+        let fused = FixedColorMatrix::from_mat(&sat_mat).unwrap();
+        let mut scratch = BackdropScratch::default();
+
+        for sigma in [2.0f32, 6.0, 12.0] {
+            // Reference: full-area blur then separate apply_color_matrix_u32.
+            let mut ref_c = Canvas::from_pixels(w, h, base.pixels.clone());
+            blur_backdrop_with_scratch(&mut ref_c, area, area.0, area.1, area.2, area.3, sigma, None, &mut scratch);
+            apply_color_matrix_u32(&mut ref_c, area.0, area.1, area.2, area.3, &sat_mat);
+
+            // Fused full-area blur + color matrix must be bit-exact.
+            let mut fused_full = Canvas::from_pixels(w, h, base.pixels.clone());
+            blur_backdrop_with_scratch(&mut fused_full, area, area.0, area.1, area.2, area.3, sigma, Some(fused), &mut scratch);
+            assert_eq!(fused_full.pixels, ref_c.pixels, "fused full-area mismatch at sigma={sigma}");
+
+            // ROI-clipped sub-rect blur + fused color matrix must match full-area bit-exact on `sub`.
+            let mut roi_c = Canvas::from_pixels(w, h, base.pixels.clone());
+            blur_backdrop_with_scratch(&mut roi_c, area, sub.0, sub.1, sub.2, sub.3, sigma, Some(fused), &mut scratch);
+            for py in sub.1..sub.3 {
+                for px in sub.0..sub.2 {
+                    let i = py as usize * w + px as usize;
+                    assert_eq!(
+                        roi_c.pixels[i], ref_c.pixels[i],
+                        "ROI mismatch at sigma={sigma} ({px},{py}): roi={:#010x} ref={:#010x}",
+                        roi_c.pixels[i], ref_c.pixels[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_clip_cache_reuses_identical_badges() {
+        let mut scaled = ScaledImages::default();
+        let pts = [[18.0, 0.0], [36.0, 18.0], [18.0, 36.0], [0.0, 18.0]];
+        let m1 = scaled.clip_polygon_u8(40, 40, false, &pts, 2.0, 2.0, 1.0);
+        let m2 = scaled.clip_polygon_u8(40, 40, false, &pts, 2.0, 2.0, 1.0);
+        assert!(Arc::ptr_eq(&m1, &m2), "identical polygon masks should share cached Arc");
+        assert_eq!(scaled.poly_cache.len(), 1);
     }
 }
