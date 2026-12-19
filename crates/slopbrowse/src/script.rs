@@ -3620,27 +3620,57 @@ impl State {
             }
             return;
         }
+        if matches!(*self.ui_style_dirty.borrow(), StyleDirty::Full)
+            && (self.last_styles.borrow().is_none() || matches!(*self.style_dirty.borrow(), StyleDirty::Full))
+        {
+            self.touch_style_full();
+            return;
+        }
         let doc_el = dom.document_element();
-        let affects_desc = p.attr_change_affects_descendants_on(e, quirks, name, old_val, new_val);
         if Some(id) == doc_el {
             let mut has_roots = Vec::new();
-            if !affects_desc
-                && !matches!(name, "dir" | "lang" | "inert")
+            if !matches!(name, "dir" | "lang" | "inert")
                 && p.collect_has_for_attr(dom, id, name, old_val, new_val, &mut has_roots)
                 && has_roots.is_empty()
             {
-                self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
-                return;
+                match p.collect_attr_descendant_roots(dom, id, e, quirks, name, old_val, new_val) {
+                    slop_style::DescendantInvalidation::None => {
+                        self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
+                        return;
+                    }
+                    slop_style::DescendantInvalidation::Targeted(mut targeted) => {
+                        targeted.push(id | slop_style::SHALLOW_ROOT);
+                        self.touch_subtrees_with_dom(Some(dom), &targeted);
+                        return;
+                    }
+                    slop_style::DescendantInvalidation::WholeSubtree => {}
+                }
             }
             self.touch_style_full();
             return;
         }
-        let self_root = if affects_desc {
-            id
+        let already_deep = (matches!(*self.ui_style_dirty.borrow(), StyleDirty::Full)
+            || matches!(&*self.ui_style_dirty.borrow(), StyleDirty::Subtrees(r) if r.contains(&id)))
+            && (self.last_styles.borrow().is_none()
+                || matches!(*self.style_dirty.borrow(), StyleDirty::Full)
+                || matches!(&*self.style_dirty.borrow(), StyleDirty::Subtrees(r) if r.contains(&id)));
+        let mut roots = Vec::new();
+        if already_deep {
+            roots.push(id);
         } else {
-            id | slop_style::SHALLOW_ROOT
-        };
-        let mut roots = vec![self_root];
+            match p.collect_attr_descendant_roots(dom, id, e, quirks, name, old_val, new_val) {
+                slop_style::DescendantInvalidation::None => {
+                    roots.push(id | slop_style::SHALLOW_ROOT);
+                }
+                slop_style::DescendantInvalidation::WholeSubtree => {
+                    roots.push(id);
+                }
+                slop_style::DescendantInvalidation::Targeted(targeted) => {
+                    roots.push(id | slop_style::SHALLOW_ROOT);
+                    roots.extend(targeted);
+                }
+            }
+        }
         if p.has_nth_of() {
             if let Some(parent) = dom.parent(id) {
                 if parent == Document::ROOT || Some(parent) == doc_el || dom.element(parent).is_some_and(|e| e.is_html("body")) {
@@ -4182,17 +4212,32 @@ impl State {
             }
             return;
         }
+        if matches!(frame.style_dirty, StyleDirty::Full) {
+            return;
+        }
         let frame_doc_el = dom.children(root).iter().copied().find(|&c| dom.element(c).is_some());
         if Some(id) == frame_doc_el {
             frame.style_dirty = StyleDirty::Full;
             return;
         }
-        let self_root = if p.attr_change_affects_descendants_on(e, quirks, name, old_val, new_val) {
-            id
+        let already_deep = matches!(&frame.style_dirty, StyleDirty::Subtrees(r) if r.contains(&id));
+        let mut roots = Vec::new();
+        if already_deep {
+            roots.push(id);
         } else {
-            id | slop_style::SHALLOW_ROOT
-        };
-        let mut roots = vec![self_root];
+            match p.collect_attr_descendant_roots(dom, id, e, quirks, name, old_val, new_val) {
+                slop_style::DescendantInvalidation::None => {
+                    roots.push(id | slop_style::SHALLOW_ROOT);
+                }
+                slop_style::DescendantInvalidation::WholeSubtree => {
+                    roots.push(id);
+                }
+                slop_style::DescendantInvalidation::Targeted(targeted) => {
+                    roots.push(id | slop_style::SHALLOW_ROOT);
+                    roots.extend(targeted);
+                }
+            }
+        }
         if p.has_nth_of() {
             if let Some(parent) = dom.parent(id) {
                 if parent == root || Some(parent) == frame_doc_el || dom.element(parent).is_some_and(|pe| pe.is_html("body")) {
@@ -32734,6 +32779,59 @@ mod tests {
             res.as_deref(),
             Some("c|2|null|attr:class:null,attr:data-k:null,attr:aria-label:null,old:data-k:1,old:aria-label:hi")
         );
+    }
+
+    #[test]
+    fn touch_attr_targeted_invalidation_keeps_shallow_roots_and_exact_styles() {
+        let css = r#"
+            .player.autohide .controls { opacity: 0.25; }
+            .player[data-wide="1"] #stage { width: 900px; }
+            .controls { opacity: 1; }
+            #stage { width: 400px; }
+            .unrelated { width: 100px; }
+            html.locked { overflow: hidden; }
+        "#;
+        let html = r#"<!doctype html><html><head></head><body>
+            <div id="player" class="player">
+                <div id="stage"></div>
+                <div class="controls" id="ctrl"></div>
+                <div class="unrelated" id="u1"></div>
+                <div class="unrelated" id="u2"></div>
+            </div>
+        </body></html>"#;
+        let mut h = host(html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        h.loaded();
+        // Establish initial full style map.
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('ctrl')).opacity").as_deref(), Some("1"));
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('stage')).width").as_deref(), Some("400px"));
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // 1. Toggling `.autohide` on `#player` marks only `#player` and `#ctrl` as SHALLOW_ROOT.
+        let _ = h.eval_string("document.getElementById('player').classList.add('autohide')");
+        match &*h.state.style_dirty.borrow() {
+            StyleDirty::Subtrees(roots) => {
+                assert_eq!(roots.len(), 2, "expected player + ctrl shallow roots, got {roots:?}");
+                assert!(roots.iter().all(|&r| r & slop_style::SHALLOW_ROOT != 0), "expected shallow roots, got {roots:?}");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('ctrl')).opacity").as_deref(), Some("0.25"));
+
+        // 2. Setting `[data-wide="1"]` targets `#stage` without making `#player` deep.
+        let _ = h.eval_string("document.getElementById('player').setAttribute('data-wide', '1')");
+        match &*h.state.style_dirty.borrow() {
+            StyleDirty::Subtrees(roots) => {
+                assert!(roots.iter().all(|&r| r & slop_style::SHALLOW_ROOT != 0), "expected shallow roots, got {roots:?}");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('stage')).width").as_deref(), Some("900px"));
+
+        // 3. Toggling non-inherited `overflow: hidden` on `<html>` stays incremental (no full fallback).
+        let _ = h.eval_string("document.documentElement.classList.add('locked')");
+        assert_eq!(h.eval_string("getComputedStyle(document.documentElement).overflow").as_deref(), Some("hidden"));
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
     }
 }
 

@@ -6490,6 +6490,10 @@ pub struct StyleMap {
     root_line_height: f32,
     /// Whether any element applied CSS counter operations (disables incremental subtree restyle).
     has_counters: bool,
+    /// Whether any `display: list-item` element uses a `list-style-type` that
+    /// depends on the `list-item` integer counter ordinal (e.g. `decimal`,
+    /// `lower-roman`, custom `@counter-style`, not `none`/`disc`/`circle`/`square`).
+    has_ordinal_list_items: bool,
 }
 
 impl StyleMap {
@@ -6561,6 +6565,7 @@ impl StyleMap {
             container_sizes: self.container_sizes.clone(),
             root_line_height: self.root_line_height,
             has_counters: self.has_counters,
+            has_ordinal_list_items: self.has_ordinal_list_items,
         }
     }
 
@@ -8573,6 +8578,13 @@ fn resolve_counters_and_pseudos(
                 }
                 if *is_list_item {
                     map.list_item_values.insert(*node, counters.value("list-item"));
+                    if !map.has_ordinal_list_items
+                        && map.nodes.get(*node).and_then(Option::as_ref).is_some_and(|s| {
+                            list_style_uses_ordinal(&s.list_style, &map.counter_styles, &map.shadow_counter_styles)
+                        })
+                    {
+                        map.has_ordinal_list_items = true;
+                    }
                 }
             }
             CounterEvent::Pseudo { owner, slot, box_parent, style_root, style, content, ops, shadow_scope } => {
@@ -9472,7 +9484,7 @@ impl PreparedSheets {
         if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
             return true;
         }
-        meta.anc_attrs.contains(&name.to_ascii_lowercase())
+        meta.anc_attrs.contains(name.to_ascii_lowercase().as_str())
     }
 
     /// Element-aware counterpart of [`Self::attr_change_affects_descendants`]:
@@ -9484,11 +9496,15 @@ impl PreparedSheets {
         let meta = &self.prepared.meta;
         let is_html = e.namespace == slop_html::Namespace::Html;
         let anc_attr_matches = |lower: &str, filter_class_id: bool| -> bool {
-            let Some(entries) = meta.anc_attr_entries.get(lower) else {
+            if !meta.anc_attrs.contains(lower) {
+                return false;
+            }
+            let inv = self.prepared.anc_inv();
+            let Some(entries) = inv.anc_attr_entries.get(lower) else {
                 return false;
             };
             let unknown_vals = old.is_none() && new.is_none();
-            entries.iter().any(|&(c, enclosing, a)| {
+            entries.iter().any(|&(c, enclosing, a, _)| {
                 if !unknown_vals && a.matches_value(old, is_html) == a.matches_value(new, is_html) {
                     return false;
                 }
@@ -9536,6 +9552,180 @@ impl PreparedSheets {
             std::borrow::Cow::Borrowed(name)
         };
         anc_attr_matches(lower.as_ref(), true)
+    }
+
+    /// Targeted descendant invalidation for an attribute mutation on `id` (`e`):
+    /// uses lazily-built per-rule subject invalidation sets (similar to Blink/Gecko)
+    /// so a class/id/attribute toggle on a large container (e.g. `#movie_player`,
+    /// `<ytd-watch-flexy>`, `<ytd-app>`) only marks the descendants matching
+    /// affected rule subjects as [`SHALLOW_ROOT`], instead of restyling the
+    /// entire subtree. Falls back to [`DescendantInvalidation::WholeSubtree`]
+    /// whenever a matching rule has an unconstrained/universal/shadow subject
+    /// or matches too many descendants.
+    pub fn collect_attr_descendant_roots(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        e: &slop_html::ElementData,
+        quirks: bool,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> DescendantInvalidation {
+        if doc.children(id).is_empty() && doc.shadow_root(id).is_none() {
+            return DescendantInvalidation::None;
+        }
+        if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
+            return DescendantInvalidation::WholeSubtree;
+        }
+        if quirks {
+            return if self.attr_change_affects_descendants_on(e, true, name, old, new) {
+                DescendantInvalidation::WholeSubtree
+            } else {
+                DescendantInvalidation::None
+            };
+        }
+        let meta = &self.prepared.meta;
+        let is_html = e.namespace == slop_html::Namespace::Html;
+
+        // Fast pre-check before touching the lazily built `AncInvIndex`.
+        if name == "class" {
+            if meta.has_anc_class_prefix {
+                return DescendantInvalidation::WholeSubtree;
+            }
+            let (old_s, new_s) = (old.unwrap_or(""), new.unwrap_or(""));
+            let has_anc_cls = |a: &str, b: &str| a.split_ascii_whitespace().any(|c| !b.split_ascii_whitespace().any(|d| d == c) && meta.anc_classes.contains(c));
+            if !meta.anc_attrs.contains("class") && !has_anc_cls(old_s, new_s) && !has_anc_cls(new_s, old_s) {
+                return DescendantInvalidation::None;
+            }
+        } else if name == "id" {
+            if old == new {
+                return DescendantInvalidation::None;
+            }
+            if !meta.anc_attrs.contains("id")
+                && !old.is_some_and(|v| meta.anc_ids.contains(v))
+                && !new.is_some_and(|v| meta.anc_ids.contains(v))
+            {
+                return DescendantInvalidation::None;
+            }
+        } else {
+            let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(name.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(name)
+            };
+            if !meta.anc_attrs.contains(lower.as_ref()) {
+                return DescendantInvalidation::None;
+            }
+        }
+
+        let inv = self.prepared.anc_inv();
+        let mut filter = SubjectFilter::default();
+
+        fn add_anc_attr<'a>(
+            inv: &'a AncInvIndex<'a>,
+            e: &slop_html::ElementData,
+            is_html: bool,
+            old: Option<&str>,
+            new: Option<&str>,
+            filter: &mut SubjectFilter<'a>,
+            lower: &str,
+            mode: u8,
+        ) -> bool {
+            let Some(entries) = inv.anc_attr_entries.get(lower) else {
+                return true;
+            };
+            let unknown_vals = old.is_none() && new.is_none();
+            for &(c, enclosing, a, subj_idx) in entries {
+                if !unknown_vals && a.matches_value(old, is_html) == a.matches_value(new, is_html) {
+                    continue;
+                }
+                let ok = |comp: &slop_css::selector::Compound| -> bool {
+                    match mode {
+                        0 => compound_tag_and_id_match(comp, e),
+                        1 => compound_tag_and_class_match(comp, e),
+                        _ => compound_may_match_element(comp, e),
+                    }
+                };
+                if ok(c) && enclosing.is_none_or(ok) && !filter.add_subject_idx(subj_idx, &inv.subject_keys) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        if name == "class" {
+            if !add_anc_attr(inv, e, is_html, old, new, &mut filter, "class", 0) {
+                return DescendantInvalidation::WholeSubtree;
+            }
+            let (old_s, new_s) = (old.unwrap_or(""), new.unwrap_or(""));
+            for (a, b) in [(old_s, new_s), (new_s, old_s)] {
+                for cls in a.split_ascii_whitespace() {
+                    if b.split_ascii_whitespace().any(|d| d == cls) {
+                        continue;
+                    }
+                    if let Some(entries) = inv.anc_class_entries.get(cls) {
+                        for &(c, enclosing, subj_idx) in entries {
+                            if compound_tag_and_id_match(c, e)
+                                && enclosing.is_none_or(|enc| compound_tag_and_id_match(enc, e))
+                                && !filter.add_subject_idx(subj_idx, &inv.subject_keys)
+                            {
+                                return DescendantInvalidation::WholeSubtree;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if name == "id" {
+            if !add_anc_attr(inv, e, is_html, old, new, &mut filter, "id", 1) {
+                return DescendantInvalidation::WholeSubtree;
+            }
+            for v in [old, new].into_iter().flatten() {
+                if let Some(entries) = inv.anc_id_entries.get(v) {
+                    for &(c, enclosing, subj_idx) in entries {
+                        if compound_tag_and_class_match(c, e)
+                            && enclosing.is_none_or(|enc| compound_tag_and_class_match(enc, e))
+                            && !filter.add_subject_idx(subj_idx, &inv.subject_keys)
+                        {
+                            return DescendantInvalidation::WholeSubtree;
+                        }
+                    }
+                }
+            }
+        } else {
+            let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(name.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(name)
+            };
+            if !add_anc_attr(inv, e, is_html, old, new, &mut filter, lower.as_ref(), 2) {
+                return DescendantInvalidation::WholeSubtree;
+            }
+        }
+
+        if filter.is_empty() {
+            return DescendantInvalidation::None;
+        }
+        // Scan light-tree descendants of `id` and collect only elements that
+        // can match at least one affected rule subject. Shadow-crossing rules
+        // (`::part`, `::slotted`, `:host`, shadow sheets) already forced
+        // `WholeSubtree` via `WHOLE_SUBTREE`.
+        const MAX_TARGETED: usize = 256;
+        let mut targeted = Vec::new();
+        for d in doc.descendants(id) {
+            let Some(de) = doc.element(d) else { continue };
+            if filter.matches(de) {
+                if targeted.len() >= MAX_TARGETED {
+                    return DescendantInvalidation::WholeSubtree;
+                }
+                targeted.push(d | SHALLOW_ROOT);
+            }
+        }
+        if targeted.is_empty() {
+            DescendantInvalidation::None
+        } else {
+            DescendantInvalidation::Targeted(targeted)
+        }
     }
 
     /// Whether moving element `e`'s siblings around (inserting or removing
@@ -9737,6 +9927,306 @@ impl PreparedSheets {
             run()
         }
     }
+}
+
+/// Result of targeted CSS invalidation-set lookup for an attribute mutation
+/// on an ancestor element.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DescendantInvalidation {
+    /// No descendant selector depends on this mutation; restyle only `id | SHALLOW_ROOT`.
+    None,
+    /// At least one matching rule has an unconstrained/universal/shadow subject
+    /// or matches too many descendants; restyle the whole subtree `id`.
+    WholeSubtree,
+    /// Restyle `id | SHALLOW_ROOT` plus these targeted descendants (each already
+    /// tagged with [`SHALLOW_ROOT`]).
+    Targeted(Vec<NodeId>),
+}
+
+/// Sentinel index in [`AncInvIndex::subject_keys`] forcing whole-subtree invalidation.
+const WHOLE_SUBTREE: u32 = u32::MAX;
+
+/// Necessary subject-element condition extracted from a CSS rule's subject compound,
+/// borrowing directly from the flattened stylesheet rules (zero String allocations).
+#[derive(Clone, Debug)]
+enum SubjectKey<'a> {
+    WholeSubtree,
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    Attr(&'a str),
+    Any(Vec<SubjectKey<'a>>),
+}
+
+/// Lazily constructed per-ancestor-key invalidation index (built on first
+/// ancestor-affecting attribute/class/id mutation so temporary `PreparedSheets`
+/// during page load pay zero cost).
+#[derive(Default)]
+struct AncInvIndex<'a> {
+    subject_keys: Vec<SubjectKey<'a>>,
+    anc_class_entries: values::FastMap<&'a str, Vec<(&'a slop_css::selector::Compound, Option<&'a slop_css::selector::Compound>, u32)>>,
+    anc_id_entries: values::FastMap<&'a str, Vec<(&'a slop_css::selector::Compound, Option<&'a slop_css::selector::Compound>, u32)>>,
+    anc_attr_entries: values::FastMap<&'a str, Vec<(&'a slop_css::selector::Compound, Option<&'a slop_css::selector::Compound>, &'a slop_css::selector::AttrSelector, u32)>>,
+}
+
+impl<'a> AncInvIndex<'a> {
+    fn build(rules: &[FlatRule<'a>]) -> Self {
+        let mut inv = Self::default();
+        // Count subject class/tag frequencies using borrowed `&'a str` keys
+        // (zero String allocations) so Polymer scoping classes like
+        // `.style-scope` or `.ytd-watch-flexy` never beat a selective class
+        // or custom-element tag (e.g. `ytd-watch-metadata`).
+        let mut class_freq: values::FastMap<&'a str, u32> = values::FastMap::default();
+        let mut tag_freq: values::FastMap<&'a str, u32> = values::FastMap::default();
+        for r in rules {
+            let subj = r.selector.subject();
+            for cls in &subj.classes {
+                *class_freq.entry(cls.as_str()).or_insert(0) += 1;
+            }
+            if let Some(tag) = subj.tag.as_deref() {
+                *tag_freq.entry(tag).or_insert(0) += 1;
+            }
+        }
+        for r in rules {
+            if r.selector.subject().pseudo_name.as_deref().is_some_and(|p| p.starts_with("-webkit-scrollbar")) {
+                continue;
+            }
+            let subj_idx = if r.scope.is_some()
+                || !r.selector.scopes.is_empty()
+                || (r.selector.compounds.len() <= 1 && r.selector.subject().pseudo_classes.is_empty())
+            {
+                WHOLE_SUBTREE
+            } else {
+                let key = extract_subject_key(r.selector.subject(), &class_freq, &tag_freq, 0);
+                if matches!(key, SubjectKey::WholeSubtree) {
+                    WHOLE_SUBTREE
+                } else {
+                    let idx = inv.subject_keys.len() as u32;
+                    inv.subject_keys.push(key);
+                    idx
+                }
+            };
+            Self::scan_selector(r.selector, &mut inv, None, true, subj_idx);
+        }
+        inv
+    }
+
+    fn scan_selector(
+        sel: &'a Selector,
+        inv: &mut Self,
+        outer: Option<&'a slop_css::selector::Compound>,
+        top: bool,
+        subj_idx: u32,
+    ) {
+        use slop_css::selector::{Combinator, PseudoClass};
+        for layer in &sel.scopes {
+            if let Some(root) = &layer.root {
+                for s in root {
+                    Self::scan_selector(s, inv, None, false, WHOLE_SUBTREE);
+                }
+            }
+            if let Some(limit) = &layer.limit {
+                for s in limit {
+                    Self::scan_selector(s, inv, None, false, WHOLE_SUBTREE);
+                }
+            }
+        }
+        let last_idx = sel.compounds.len().saturating_sub(1);
+        let last_anc_comb = if top {
+            sel.combinators.iter().rposition(|comb| matches!(comb, Combinator::Descendant | Combinator::Child))
+        } else {
+            None
+        };
+        for (idx, c) in sel.compounds.iter().enumerate() {
+            let enclosing = if idx == last_idx { outer } else { None };
+            let is_anc = !top || last_anc_comb.is_some_and(|p| idx <= p);
+            if is_anc {
+                for id in &c.ids {
+                    inv.anc_id_entries.entry(id.as_str()).or_default().push((c, enclosing, subj_idx));
+                }
+                for class in &c.classes {
+                    inv.anc_class_entries.entry(class.as_str()).or_default().push((c, enclosing, subj_idx));
+                }
+                for a in &c.attrs {
+                    inv.anc_attr_entries.entry(a.name.as_str()).or_default().push((c, enclosing, a, subj_idx));
+                }
+            }
+            for p in &c.pseudo_classes {
+                match p {
+                    PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                        let is_subject = top && idx == last_idx;
+                        for s in list {
+                            Self::scan_selector(s, inv, Some(c), is_subject, subj_idx);
+                        }
+                    }
+                    PseudoClass::Host(list) => {
+                        let is_subject = top && idx == last_idx;
+                        for s in list {
+                            Self::scan_selector(s, inv, Some(c), is_subject, WHOLE_SUBTREE);
+                        }
+                    }
+                    PseudoClass::HostContext(list) | PseudoClass::ScopeRoot(list) | PseudoClass::NthOf(_, _, _, list) => {
+                        for s in list {
+                            Self::scan_selector(s, inv, Some(c), false, WHOLE_SUBTREE);
+                        }
+                    }
+                    PseudoClass::ScopeLimit(a, b) => {
+                        for s in a.iter().chain(b.iter()) {
+                            Self::scan_selector(s, inv, None, false, WHOLE_SUBTREE);
+                        }
+                    }
+                    // `:has(...)` invalidation is handled separately via `HasEntry`.
+                    PseudoClass::Has(_) => {}
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubjectFilter<'a> {
+    ids: Vec<&'a str>,
+    classes: Vec<&'a str>,
+    tags: Vec<&'a str>,
+    attrs: Vec<&'a str>,
+}
+
+impl<'a> SubjectFilter<'a> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
+    }
+
+    fn push_unique(vec: &mut Vec<&'a str>, v: &'a str) {
+        if !vec.contains(&v) {
+            vec.push(v);
+        }
+    }
+
+    fn add_key(&mut self, key: &'a SubjectKey<'a>) -> bool {
+        match key {
+            SubjectKey::WholeSubtree => false,
+            SubjectKey::Id(s) => {
+                Self::push_unique(&mut self.ids, s);
+                true
+            }
+            SubjectKey::Class(s) => {
+                Self::push_unique(&mut self.classes, s);
+                true
+            }
+            SubjectKey::Tag(s) => {
+                Self::push_unique(&mut self.tags, s);
+                true
+            }
+            SubjectKey::Attr(s) => {
+                Self::push_unique(&mut self.attrs, s);
+                true
+            }
+            SubjectKey::Any(list) => list.iter().all(|k| self.add_key(k)),
+        }
+    }
+
+    #[inline]
+    fn add_subject_idx(&mut self, idx: u32, keys: &'a [SubjectKey<'a>]) -> bool {
+        if idx == WHOLE_SUBTREE {
+            return false;
+        }
+        keys.get(idx as usize).is_some_and(|k| self.add_key(k))
+    }
+
+    #[inline]
+    fn matches(&self, e: &slop_html::ElementData) -> bool {
+        if !self.ids.is_empty() && e.attr("id").is_some_and(|v| self.ids.contains(&v)) {
+            return true;
+        }
+        if !self.tags.is_empty() {
+            if e.namespace == slop_html::Namespace::Html {
+                if self.tags.contains(&e.name.as_str()) {
+                    return true;
+                }
+            } else if self.tags.iter().any(|t| e.name.eq_ignore_ascii_case(t)) {
+                return true;
+            }
+        }
+        if !self.classes.is_empty()
+            && e.attr("class").is_some_and(|cls| cls.split_ascii_whitespace().any(|c| self.classes.contains(&c)))
+        {
+            return true;
+        }
+        if !self.attrs.is_empty()
+            && e.attrs.iter().any(|a| self.attrs.iter().any(|fa| a.name.eq_ignore_ascii_case(fa)))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn extract_subject_key<'a>(
+    c: &'a slop_css::selector::Compound,
+    class_freq: &values::FastMap<&'a str, u32>,
+    tag_freq: &values::FastMap<&'a str, u32>,
+    depth: u8,
+) -> SubjectKey<'a> {
+    use slop_css::selector::PseudoClass;
+    if !c.part_names.is_empty() || c.slotted_compound.is_some() {
+        return SubjectKey::WholeSubtree;
+    }
+    if c.pseudo_classes.iter().any(|p| matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_) | PseudoClass::HasSlotted(_))) {
+        return SubjectKey::WholeSubtree;
+    }
+    if let Some(id) = c.ids.first() {
+        return SubjectKey::Id(id.as_str());
+    }
+    let best_class = c
+        .classes
+        .iter()
+        .min_by_key(|cls| class_freq.get(cls.as_str()).copied().unwrap_or(u32::MAX))
+        .map(String::as_str);
+    match (best_class, c.tag.as_deref()) {
+        (Some(cls), Some(tag)) => {
+            let cf = class_freq.get(cls).copied().unwrap_or(u32::MAX);
+            let tf = tag_freq.get(tag).copied().unwrap_or(u32::MAX);
+            if (tag.contains('-') && tf <= cf) || tf < cf {
+                return SubjectKey::Tag(tag);
+            }
+            return SubjectKey::Class(cls);
+        }
+        (Some(cls), None) => return SubjectKey::Class(cls),
+        (None, Some(tag)) => {
+            if !tag.contains('-') && !c.attrs.is_empty() {
+                return SubjectKey::Attr(c.attrs[0].name.as_str());
+            }
+            return SubjectKey::Tag(tag);
+        }
+        (None, None) => {}
+    }
+    if let Some(a) = c.attrs.first() {
+        return SubjectKey::Attr(a.name.as_str());
+    }
+    if depth < 2 {
+        for p in &c.pseudo_classes {
+            if let PseudoClass::Is(list) | PseudoClass::Where(list) = p
+                && !list.is_empty()
+            {
+                let mut keys = Vec::with_capacity(list.len());
+                let mut ok = true;
+                for s in list {
+                    let k = extract_subject_key(s.subject(), class_freq, tag_freq, depth + 1);
+                    if matches!(k, SubjectKey::WholeSubtree) {
+                        ok = false;
+                        break;
+                    }
+                    keys.push(k);
+                }
+                if ok && !keys.is_empty() {
+                    return SubjectKey::Any(keys);
+                }
+            }
+        }
+    }
+    SubjectKey::WholeSubtree
 }
 
 /// Marks a root given to [`PreparedSheets::restyle_subtrees_checked`] as
@@ -11344,16 +11834,17 @@ struct SelectorMeta<'a> {
     used_ids: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
     /// Classes appearing in a non-subject compound with a descendant/child
     /// combinator to its right (or inside a nested selector context).
-    anc_classes: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
+    anc_classes: std::collections::HashSet<&'a str, std::hash::BuildHasherDefault<values::FastHasher>>,
     /// IDs appearing in a non-subject compound with a descendant/child
     /// combinator to its right (or inside a nested selector context).
-    anc_ids: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
+    anc_ids: std::collections::HashSet<&'a str, std::hash::BuildHasherDefault<values::FastHasher>>,
     /// Lowercase attribute names appearing in a non-subject compound with a
     /// descendant/child combinator to its right (or inside a nested selector context).
-    anc_attrs: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
-    /// Per-attribute ancestor compound entries `(compound, enclosing, attr_selector)`
-    /// for element- and value-aware descendant invalidation.
-    anc_attr_entries: values::FastMap<String, Vec<(&'a slop_css::selector::Compound, Option<&'a slop_css::selector::Compound>, &'a slop_css::selector::AttrSelector)>>,
+    anc_attrs: std::collections::HashSet<&'a str, std::hash::BuildHasherDefault<values::FastHasher>>,
+    /// Any non-subject compound uses a class-prefix selector (`.foo-*`).
+    has_anc_class_prefix: bool,
+    /// Any declaration uses `counter(...)` or `counters(...)`.
+    uses_counter_fn: bool,
     /// Any selector contains `+` or `~`.
     has_sibling_combinators: bool,
     /// Classes appearing in a compound on the left of `+` or `~`.
@@ -11612,18 +12103,24 @@ fn collect_sib_lhs_compound<'a>(c: &'a slop_css::selector::Compound, meta: &mut 
     }
 }
 
-fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer: Option<&'a slop_css::selector::Compound>, top: bool) {
+fn scan_selector_meta<'a>(
+    sel: &'a Selector,
+    meta: &mut SelectorMeta<'a>,
+    outer: Option<&'a slop_css::selector::Compound>,
+    top: bool,
+    in_has: bool,
+) {
     use slop_css::selector::{Combinator, PseudoClass};
     for layer in &sel.scopes {
         meta.has_scope = true;
         if let Some(root) = &layer.root {
             for s in root {
-                scan_selector_meta(s, meta, None, false);
+                scan_selector_meta(s, meta, None, false, in_has);
             }
         }
         if let Some(limit) = &layer.limit {
             for s in limit {
-                scan_selector_meta(s, meta, None, false);
+                scan_selector_meta(s, meta, None, false, in_has);
             }
         }
     }
@@ -11657,34 +12154,27 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
     };
     for (idx, c) in sel.compounds.iter().enumerate() {
         let enclosing = if idx == last_idx { outer } else { None };
-        let is_anc = !top || last_anc_comb.is_some_and(|p| idx <= p);
+        let is_anc = !in_has && (!top || last_anc_comb.is_some_and(|p| idx <= p));
+        if is_anc && !c.class_prefixes.is_empty() {
+            meta.has_anc_class_prefix = true;
+        }
         for id in &c.ids {
             insert_str_set(&mut meta.used_ids, id);
             if is_anc {
-                insert_str_set(&mut meta.anc_ids, id);
+                meta.anc_ids.insert(id.as_str());
             }
         }
         for class in &c.classes {
             insert_str_set(&mut meta.used_classes, class);
             if is_anc {
-                insert_str_set(&mut meta.anc_classes, class);
+                meta.anc_classes.insert(class.as_str());
             }
         }
         for a in &c.attrs {
-            let lower = if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(a.name.to_ascii_lowercase())
-            } else {
-                std::borrow::Cow::Borrowed(a.name.as_str())
-            };
             if is_anc {
-                insert_str_set(&mut meta.anc_attrs, lower.as_ref());
-                if let Some(list) = meta.anc_attr_entries.get_mut(lower.as_ref()) {
-                    list.push((c, enclosing, a));
-                } else {
-                    meta.anc_attr_entries.insert(lower.as_ref().to_string(), vec![(c, enclosing, a)]);
-                }
+                meta.anc_attrs.insert(a.name.as_str());
             }
-            insert_str_set(&mut meta.used_attrs, lower.as_ref());
+            insert_str_set(&mut meta.used_attrs, a.name.as_str());
         }
         for p in &c.pseudo_classes {
             match p {
@@ -11694,24 +12184,24 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
                 | PseudoClass::Host(list) => {
                     let is_subject = top && idx == last_idx;
                     for s in list {
-                        scan_selector_meta(s, meta, Some(c), is_subject);
+                        scan_selector_meta(s, meta, Some(c), is_subject, in_has);
                     }
                 }
                 PseudoClass::HostContext(list) => {
                     for s in list {
-                        scan_selector_meta(s, meta, Some(c), false);
+                        scan_selector_meta(s, meta, Some(c), false, in_has);
                     }
                 }
                 PseudoClass::ScopeRoot(list) => {
                     meta.has_scope = true;
                     for s in list {
-                        scan_selector_meta(s, meta, Some(c), false);
+                        scan_selector_meta(s, meta, Some(c), false, in_has);
                     }
                 }
                 PseudoClass::ScopeLimit(a, b) => {
                     meta.has_scope = true;
                     for s in a.iter().chain(b.iter()) {
-                        scan_selector_meta(s, meta, None, false);
+                        scan_selector_meta(s, meta, None, false, in_has);
                     }
                 }
                 PseudoClass::Scope => {
@@ -11739,12 +12229,12 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
                         meta.has_positional_from_end = true;
                     }
                     for s in list {
-                        scan_selector_meta(s, meta, Some(c), false);
+                        scan_selector_meta(s, meta, Some(c), false, in_has);
                     }
                 }
                 PseudoClass::Has(rel) => {
                     for (_, s) in rel {
-                        scan_selector_meta(s, meta, None, false);
+                        scan_selector_meta(s, meta, None, false, true);
                     }
                     let mut entry = HasEntry::build(c, enclosing, rel);
                     entry.subject = top && idx == last_idx;
@@ -11774,7 +12264,7 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
     }
 }
 
-fn compound_may_match_element(c: &slop_css::selector::Compound, e: &slop_html::ElementData) -> bool {
+fn compound_tag_and_id_match(c: &slop_css::selector::Compound, e: &slop_html::ElementData) -> bool {
     if let Some(tag) = &c.tag {
         if !e.name.eq_ignore_ascii_case(tag) {
             return false;
@@ -11783,6 +12273,15 @@ fn compound_may_match_element(c: &slop_css::selector::Compound, e: &slop_html::E
     if !c.ids.is_empty() && !c.ids.iter().all(|id| e.attr("id") == Some(id.as_str())) {
         return false;
     }
+    true
+}
+
+fn compound_tag_and_class_match(c: &slop_css::selector::Compound, e: &slop_html::ElementData) -> bool {
+    if let Some(tag) = &c.tag {
+        if !e.name.eq_ignore_ascii_case(tag) {
+            return false;
+        }
+    }
     if !c.classes.is_empty() {
         let class = e.attr("class").unwrap_or("");
         if !c.classes.iter().all(|want| class.split_ascii_whitespace().any(|have| have == want)) {
@@ -11790,6 +12289,10 @@ fn compound_may_match_element(c: &slop_css::selector::Compound, e: &slop_html::E
         }
     }
     true
+}
+
+fn compound_may_match_element(c: &slop_css::selector::Compound, e: &slop_html::ElementData) -> bool {
+    compound_tag_and_id_match(c, e) && compound_tag_and_class_match(c, e)
 }
 
 fn attr_selector_matches_value(a: &slop_css::selector::AttrSelector, v: &str) -> bool {
@@ -11884,6 +12387,15 @@ struct Prepared<'a> {
     /// Attribute names referenced by inline `style="... attr(...) ..."` declarations
     /// seen while styling with this sheet set (for `uses_attr` invalidation).
     inline_attrs: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Lazily-built per-ancestor invalidation-set index.
+    anc_inv: std::cell::OnceCell<AncInvIndex<'a>>,
+}
+
+impl<'a> Prepared<'a> {
+    #[inline]
+    fn anc_inv(&self) -> &AncInvIndex<'a> {
+        self.anc_inv.get_or_init(|| AncInvIndex::build(&self.rules))
+    }
 }
 
 /// The registrations styling uses: the sheets' `@property` rules, then
@@ -12031,6 +12543,8 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
                         attr::for_each_attr(std::slice::from_ref(v), &mut |aname| {
                             insert_str_set(&mut meta.used_attrs, &aname.to_ascii_lowercase());
                         });
+                    } else if !meta.uses_counter_fn && (name.eq_ignore_ascii_case("counter") || name.eq_ignore_ascii_case("counters")) {
+                        meta.uses_counter_fn = true;
                     }
                     if !inner.is_empty() {
                         scan_cv_for_meta(inner, meta);
@@ -12057,7 +12571,7 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
         if !r.selector.scopes.is_empty() {
             meta.has_scope = true;
         }
-        scan_selector_meta(r.selector, &mut meta, None, true);
+        scan_selector_meta(r.selector, &mut meta, None, true, false);
         collect_structural(r.selector, false, &mut meta.structural);
         for d in r.declarations {
             scan_cv_for_meta(&d.value, &mut meta);
@@ -12088,6 +12602,7 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
         font_feature_values: ffv,
         has_starting_style,
         inline_attrs: std::cell::RefCell::new(std::collections::HashSet::new()),
+        anc_inv: std::cell::OnceCell::new(),
     }
 }
 
@@ -12131,6 +12646,35 @@ fn style_has_counter_ops(s: &ComputedStyle) -> bool {
     s.extra_computed_value("counter-reset").is_some_and(|t| t != "none")
         || s.extra_computed_value("counter-increment").is_some_and(|t| t != "none")
         || s.extra_computed_value("counter-set").is_some_and(|t| t != "none")
+}
+
+#[inline]
+fn style_has_non_list_item_counter_ops(s: &ComputedStyle) -> bool {
+    let reset_other = s.extra_computed_value("counter-reset").is_some_and(|t| {
+        t != "none" && t != "list-item" && t != "list-item 0"
+    });
+    reset_other
+        || s.extra_computed_value("counter-increment").is_some_and(|t| t != "none")
+        || s.extra_computed_value("counter-set").is_some_and(|t| t != "none")
+}
+
+#[inline]
+fn list_style_uses_ordinal(
+    ls: &ListStyle,
+    counter_styles: &counter_style::CounterStyleRegistry,
+    shadow_counter_styles: &HashMap<NodeId, Arc<counter_style::CounterStyleRegistry>>,
+) -> bool {
+    match ls {
+        ListStyle::None | ListStyle::Str(_) => false,
+        ListStyle::Named(name) => {
+            !(matches!(
+                &**name,
+                "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed"
+            ) && !counter_styles.has_custom(name)
+                && shadow_counter_styles.values().all(|r| !r.has_custom(name)))
+        }
+        ListStyle::Symbols(_) => true,
+    }
 }
 
 #[inline]
@@ -13080,7 +13624,7 @@ where
 }
 
 fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &HashMap<NodeId, (f32, f32)>, only: Option<&std::collections::HashSet<NodeId>>, mut timeline: Option<&mut animation::Animations>, skip_hidden: bool) -> StyleMap {
-    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style, inline_attrs } = p;
+    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style, inline_attrs, anc_inv: _ } = p;
     let track_starting = *has_starting_style && timeline.is_some();
     let mut after_change_nodes: Vec<Option<Rc<ComputedStyle>>> = if track_starting { vec![None; doc.nodes.len()] } else { Vec::new() };
     let mut effective_containers: Option<HashMap<NodeId, (f32, f32)>> = None;
@@ -14360,7 +14904,7 @@ fn restyle_subtrees_prepared(
     containers: &HashMap<NodeId, (f32, f32)>,
     mut timeline: Option<&mut Animations>,
 ) -> Option<bool> {
-    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs } = p;
+    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs, anc_inv: _ } = p;
     map.counter_styles = counter_styles.clone();
     map.shadow_counter_styles = shadow_counter_styles.clone();
     let tz = values::text_zoom();
@@ -14378,9 +14922,13 @@ fn restyle_subtrees_prepared(
     // which may only be a shallow root).
     let mut root_set: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<values::FastHasher>> = Default::default();
     let mut shallow_set: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<values::FastHasher>> = Default::default();
+    let dbg_restyle = std::env::var_os("SLOP_DEBUG_RESTYLE").is_some();
     for &r in roots {
         let (id, shallow) = (r & !SHALLOW_ROOT, r & SHALLOW_ROOT != 0);
         if id == Document::ROOT || (Some(id) == doc_el && !shallow) {
+            if dbg_restyle {
+                eprintln!("[restyle] fallback reason: root/doc_el deep root={id}");
+            }
             return None;
         }
         if id < doc.nodes.len() {
@@ -14459,7 +15007,6 @@ fn restyle_subtrees_prepared(
     // Cache strict-ancestor inspection for consecutive roots sharing a parent.
     let mut cached_root_parent: Option<(NodeId, bool, Option<NodeId>, bool, (f32, f32))> = None;
 
-    let dbg_restyle = std::env::var_os("SLOP_DEBUG_RESTYLE").is_some();
     while let Some(root) = work_queue.pop_front() {
         if visited.contains(&root) {
             continue;
@@ -14561,19 +15108,39 @@ fn restyle_subtrees_prepared(
                 if same_style(&old_root, &map.nodes[root]) {
                     break;
                 }
-                if Some(root) == doc_el {
-                    return None;
-                }
-                if doc.shadow_root(root).is_none()
-                    && !doc.element(root).is_some_and(|e| e.is_html("slot"))
+                let shadow_sr = doc.shadow_root(root);
+                if !doc.element(root).is_some_and(|e| e.is_html("slot"))
                     && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
                     && old.inherited_for_children_eq(new)
                     && doc.children(root).iter().all(|&c| {
                         doc.element(c).is_none()
                             || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
                     })
+                    && shadow_sr.is_none_or(|sr| {
+                        doc.children(sr).iter().all(|&c| {
+                            doc.element(c).is_none()
+                                || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                        })
+                    })
                 {
+                    if let Some(sr) = shadow_sr {
+                        map.nodes[sr] = map.nodes[root].clone();
+                    }
                     break;
+                }
+                if Some(root) == doc_el {
+                    if dbg_restyle {
+                        let inh_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.inherited_for_children_eq(n));
+                        let cp_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.custom == n.custom);
+                        let ex_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.extra_computed == n.extra_computed);
+                        let fs_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.font_size == n.font_size);
+                        let ch_ok = doc.children(root).iter().all(|&c| {
+                            doc.element(c).is_none()
+                                || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                        });
+                        eprintln!("[restyle] fallback reason: doc_el shallow inh_eq={inh_eq} cp_eq={cp_eq} ex_eq={ex_eq} fs_eq={fs_eq} ch_ok={ch_ok}");
+                    }
+                    return None;
                 }
             }
             if !visited.insert(el) {
@@ -14794,6 +15361,9 @@ fn restyle_subtrees_prepared(
                             slop_css::selector::matches_with_scope_proximity(r.selector, doc, el, r.owner_parent).is_some()
                         };
                         if matches_ss {
+                            if dbg_restyle {
+                                eprintln!("[restyle] fallback reason: @starting-style el={el}");
+                            }
                             return None;
                         }
                     }
@@ -14976,10 +15546,26 @@ fn restyle_subtrees_prepared(
             if let Some((shared, shared_sb)) = post_hit {
                 let old_li = map.nodes[el].as_ref().is_some_and(|o| o.display.is_list_item());
                 let new_li = shared.display.is_list_item();
-                let li_needs_counters = (old_li != new_li)
-                    || (new_li && (shared.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)));
-                let counter_removed = map.nodes[el].as_ref().is_some_and(|o| style_has_counter_ops(o));
+                let list_item_tracked = meta.uses_counter_fn || map.has_ordinal_list_items;
+                let li_needs_counters = if list_item_tracked {
+                    (old_li != new_li)
+                        || (new_li && (shared.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)))
+                } else {
+                    (new_li && list_style_uses_ordinal(&shared.list_style, counter_styles, shadow_counter_styles))
+                        || (old_li && map.nodes[el].as_ref().is_some_and(|o| list_style_uses_ordinal(&o.list_style, counter_styles, shadow_counter_styles)))
+                };
+                let counter_removed = map.nodes[el].as_ref().is_some_and(|o| {
+                    if list_item_tracked {
+                        style_has_counter_ops(o)
+                    } else {
+                        style_has_non_list_item_counter_ops(o)
+                    }
+                });
                 if li_needs_counters || counter_removed {
+                    if dbg_restyle {
+                        let tag = doc.element(el).map(|e| e.name.as_str()).unwrap_or("");
+                        eprintln!("[restyle] fallback reason: shared counter el={el} <{tag}> li={li_needs_counters} rem={counter_removed} tracked={list_item_tracked} uses_cfn={} ord={}", meta.uses_counter_fn, map.has_ordinal_list_items);
+                    }
                     map.has_counters = true;
                     return None;
                 }
@@ -15082,15 +15668,37 @@ fn restyle_subtrees_prepared(
                 }
                 let old_li = map.nodes[el].as_ref().is_some_and(|o| o.display.is_list_item());
                 let new_li = style.display.is_list_item();
-                let li_needs_counters = (old_li != new_li)
-                    || (new_li && (!marker.is_empty() || style.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)));
-                let has_reversed_op = ops.iter().any(|(_, _, v, rev)| *rev || v.is_none());
-                let counter_changed = if !ops.is_empty() {
-                    has_reversed_op || !map.nodes[el].as_ref().is_some_and(|old| same_counter_state(old, &style))
+                let list_item_tracked = meta.uses_counter_fn || map.has_ordinal_list_items;
+                let li_needs_counters = if list_item_tracked {
+                    (old_li != new_li)
+                        || (new_li && (!marker.is_empty() || style.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)))
                 } else {
-                    map.nodes[el].as_ref().is_some_and(|o| style_has_counter_ops(o))
+                    (new_li && list_style_uses_ordinal(&style.list_style, counter_styles, shadow_counter_styles))
+                        || (old_li && map.nodes[el].as_ref().is_some_and(|o| list_style_uses_ordinal(&o.list_style, counter_styles, shadow_counter_styles)))
+                };
+                let has_reversed_op = ops.iter().any(|(_, _, v, rev)| *rev || v.is_none());
+                let only_plain_list_item_reset = !ops.is_empty()
+                    && ops.iter().all(|(k, name, v, rev)| *k == CounterKind::Reset && name == "list-item" && !*rev && v.is_some());
+                let counter_changed = if !ops.is_empty() {
+                    if !list_item_tracked && only_plain_list_item_reset {
+                        map.nodes[el].as_ref().is_some_and(|o| style_has_non_list_item_counter_ops(o))
+                    } else {
+                        has_reversed_op || !map.nodes[el].as_ref().is_some_and(|old| same_counter_state(old, &style))
+                    }
+                } else {
+                    map.nodes[el].as_ref().is_some_and(|o| {
+                        if list_item_tracked {
+                            style_has_counter_ops(o)
+                        } else {
+                            style_has_non_list_item_counter_ops(o)
+                        }
+                    })
                 };
                 if counter_changed || li_needs_counters {
+                    if dbg_restyle {
+                        let tag = doc.element(el).map(|e| e.name.as_str()).unwrap_or("");
+                        eprintln!("[restyle] fallback reason: counter el={el} <{tag}> chg={counter_changed} li={li_needs_counters} tracked={list_item_tracked} uses_cfn={} ord={} ops={ops:?}", meta.uses_counter_fn, map.has_ordinal_list_items);
+                    }
                     map.has_counters = true;
                     return None;
                 }
@@ -15388,7 +15996,11 @@ fn restyle_subtrees_prepared(
             }
         }
         if root_pending && Some(root) == doc_el && !same_style(&old_root, &map.nodes[root]) {
-            return None;
+            let safe = doc.shadow_root(root).is_none()
+                && matches!((&old_root, &map.nodes[root]), (Some(old), Some(new)) if old.inherited_for_children_eq(new));
+            if !safe {
+                return None;
+            }
         }
     }
     if let Some(t) = timeline {
@@ -21784,6 +22396,7 @@ mod tests {
             .p.on { color: rgb(2, 2, 2); }
             .p.on .c { background-color: rgb(3, 3, 3); }
             .q { width: 5px; }
+            .r { font-size: 20px; }
         </style></head><body><div id=p class=p><span id=c class=c>x</span></div></body></html>";
         let mut doc = slop_html::parse(html);
         let sheets = Rc::new(vec![AuthorSheet::new(slop_css::parse_stylesheet(doc.descendants(Document::ROOT).find_map(|n| doc.element(n).filter(|e| e.name == "style").map(|_| doc.text_content(n))).unwrap().as_str()), None, None)]);
@@ -21801,8 +22414,14 @@ mod tests {
         let before = map[c].clone();
         assert!(prepared.restyle_subtrees(&doc, &mut map, &[html_el | SHALLOW_ROOT]));
         assert!(Rc::ptr_eq(before.as_ref().unwrap(), map[c].as_ref().unwrap()));
-        // The root element, changed: the whole document must be styled.
+        // The root element with a non-inherited change (width: 5px): stays
+        // incremental and does not restyle descendants.
         doc.set_attribute(html_el, "class", "q");
+        assert!(prepared.restyle_subtrees(&doc, &mut map, &[html_el | SHALLOW_ROOT]));
+        assert!(Rc::ptr_eq(before.as_ref().unwrap(), map[c].as_ref().unwrap()));
+        // The root element with an inherited / rem-affecting change (font-size):
+        // falls back so the whole document is restyled.
+        doc.set_attribute(html_el, "class", "r");
         assert!(!prepared.restyle_subtrees(&doc, &mut map, &[html_el | SHALLOW_ROOT]));
     }
 
@@ -23655,5 +24274,122 @@ mod tests {
         // `[data-mode="dark"]`: unchanged non-matching values stay shallow; flipping to "dark" triggers deep.
         assert!(!prepared.attr_change_affects_descendants_on(el("other"), false, "data-mode", Some("light"), Some("auto")));
         assert!(prepared.attr_change_affects_descendants_on(el("other"), false, "data-mode", Some("light"), Some("dark")));
+    }
+
+    #[test]
+    fn restyle_subtrees_handles_ul_and_bullet_li_without_full_fallback() {
+        let html = r#"<!doctype html><html><head><style>
+            .hidden { display: none; }
+            .ordered { list-style-type: decimal; }
+        </style></head><body>
+            <div id="dlg" class="hidden">
+                <ul id="list"><li id="item1">a</li><li id="item2">b</li></ul>
+            </div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (dlg, item1) = (find(&doc, "dlg"), find(&doc, "item1"));
+        let mut map = prepared.style(&doc, &empty, None);
+        assert!(map[item1].is_none());
+
+        // Revealing a `<ul>` with default `disc` bullets must stay incremental (no full fallback).
+        doc.set_attribute(dlg, "class", "");
+        assert!(prepared.restyle_subtrees_timed(&doc, &mut map, &[dlg | SHALLOW_ROOT], &empty, None).is_some());
+        assert!(map[item1].as_ref().is_some_and(|s| s.display.is_list_item()));
+
+        // Switching an `<li>` to `decimal` (ordinal marker) must fall back so `list-item` counters are resolved.
+        doc.set_attribute(item1, "class", "ordered");
+        assert!(prepared.restyle_subtrees_timed(&doc, &mut map, &[item1 | SHALLOW_ROOT], &empty, None).is_none());
+    }
+
+    #[test]
+    fn collect_attr_descendant_roots_narrows_class_id_attr_and_falls_back_safely() {
+        let html = r#"<!doctype html><html><head><style>
+            .player.autohide .controls.style-scope { opacity: 0; }
+            .player[data-mode="wide"] #stage { width: 100%; }
+            .player.univ * { color: red; }
+            .player.multi :is(.a, .b) { display: block; }
+            .style-scope { box-sizing: border-box; }
+        </style></head><body>
+            <div id="player" class="player">
+                <div id="stage" class="style-scope"></div>
+                <div id="controls" class="controls style-scope"></div>
+                <div id="filler1" class="style-scope"></div>
+                <div id="filler2" class="style-scope"></div>
+                <span id="sa" class="a"></span>
+                <span id="sb" class="b"></span>
+            </div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (player, stage, controls, sa, sb) = (
+            find(&doc, "player"),
+            find(&doc, "stage"),
+            find(&doc, "controls"),
+            find(&doc, "sa"),
+            find(&doc, "sb"),
+        );
+
+        // `.autohide` targets `.controls` (rarer than `.style-scope`), never `#filler1`/`#filler2`.
+        doc.set_attribute(player, "class", "player autohide");
+        let inv = prepared.collect_attr_descendant_roots(&doc, player, doc.element(player).unwrap(), false, "class", Some("player"), Some("player autohide"));
+        assert_eq!(inv, DescendantInvalidation::Targeted(vec![controls | SHALLOW_ROOT]));
+
+        // `[data-mode="wide"]` targets `#stage` only.
+        doc.set_attribute(player, "data-mode", "wide");
+        let inv = prepared.collect_attr_descendant_roots(&doc, player, doc.element(player).unwrap(), false, "data-mode", None, Some("wide"));
+        assert_eq!(inv, DescendantInvalidation::Targeted(vec![stage | SHALLOW_ROOT]));
+
+        // `.multi :is(.a, .b)` targets both `#sa` and `#sb`.
+        doc.set_attribute(player, "class", "player multi");
+        let inv = prepared.collect_attr_descendant_roots(&doc, player, doc.element(player).unwrap(), false, "class", Some("player"), Some("player multi"));
+        assert_eq!(inv, DescendantInvalidation::Targeted(vec![sa | SHALLOW_ROOT, sb | SHALLOW_ROOT]));
+
+        // `.univ *` has a universal subject: must fall back to `WholeSubtree`.
+        doc.set_attribute(player, "class", "player univ");
+        let inv = prepared.collect_attr_descendant_roots(&doc, player, doc.element(player).unwrap(), false, "class", Some("player"), Some("player univ"));
+        assert_eq!(inv, DescendantInvalidation::WholeSubtree);
+    }
+
+    #[test]
+    fn shallow_shadow_host_skips_descendants_on_non_inherited_change() {
+        let mut doc = slop_html::parse(
+            "<!doctype html><html><head><style>
+                #host { position: fixed; top: 10px; color: rgb(1, 2, 3); }
+                #host.moved { top: 40px; }
+                #host.recolored { color: rgb(9, 8, 7); }
+            </style></head><body><div id='host'><span id='light'>hi</span></div></body></html>",
+        );
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (host, light) = (find(&doc, "host"), find(&doc, "light"));
+        let sr = doc.attach_shadow(host);
+        let slot = doc.create_element("slot");
+        doc.append_child(sr, slot);
+
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let mut map = prepared.style(&doc, &empty, None);
+        let light_before = map[light].clone().unwrap();
+        let slot_before = map[slot].clone().unwrap();
+
+        // Non-inherited `top` change on shadow host: light and shadow descendants keep exact `Rc`.
+        doc.set_attribute(host, "class", "moved");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[host | SHALLOW_ROOT]), Some(true));
+        assert!(Rc::ptr_eq(&light_before, map[light].as_ref().unwrap()));
+        assert!(Rc::ptr_eq(&slot_before, map[slot].as_ref().unwrap()));
+
+        // Inherited `color` change on shadow host: propagates into shadow slot and light child.
+        doc.set_attribute(host, "class", "recolored");
+        assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[host | SHALLOW_ROOT]).is_some());
+        assert_eq!(map[light].as_ref().unwrap().color, Color::rgb(9, 8, 7));
     }
 }

@@ -301,6 +301,16 @@ impl CounterStyleRegistry {
         self.custom.is_empty() && self.parent.as_ref().is_none_or(|p| p.is_empty())
     }
 
+    /// True if a custom `@counter-style` rule with this name is defined in this
+    /// registry or an enclosing scope.
+    pub fn has_custom(&self, name: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let canon = canonical_name(name);
+        self.custom.contains_key(&canon) || self.parent.as_deref().is_some_and(|p| p.has_custom(name))
+    }
+
     fn lookup_raw_with_scope<'a>(&'a self, canonical: &str) -> Option<(CounterStyle, &'a CounterStyleRegistry)> {
         if let Some(cs) = self.custom.get(canonical) {
             return Some((cs.clone(), self));
