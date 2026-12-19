@@ -656,7 +656,7 @@ impl Page {
         // Inline SVG is styled by the page's sheets: those for the screen.
         let env = MediaEnv { width: 1100.0, height: 756.0, device_pixel_ratio: 1.0 };
         let sheets = self.sheets.iter().filter(|s| s.media.as_deref().is_none_or(|m| slop_css::media::evaluate_text(m, &env))).map(|s| s.sheet.as_ref()).collect();
-        view::PageImages { preview: None, nodes: Some(&self.images), urls: Some(&self.backgrounds), dom: Some(&self.dom), sheets, svg_rules: view::SvgRulesCache::Borrowed(&self.svg_rules), styles: None, element_scroll: None }
+        view::PageImages { preview: None, nodes: Some(&self.images), urls: Some(&self.backgrounds), dom: Some(&self.dom), dom_version: self.dom_version, sheets, svg_rules: view::SvgRulesCache::Borrowed(&self.svg_rules), styles: None, element_scroll: None }
     }
 
     fn link_target(&self, node: slop_html::NodeId) -> Option<Result<Url, String>> {

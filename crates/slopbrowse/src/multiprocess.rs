@@ -1721,6 +1721,8 @@ enum RendererWake {
         sheets: Option<Vec<AuthorSheet>>,
         style_dirty: script::StyleDirty,
         hints: script::UiMutationHints,
+        scroll_to: Option<f32>,
+        element_scrolls: Vec<(NodeId, ScrollOffset)>,
     },
     ImagesReady { navigation_id: u64, images: Vec<(NodeId, Picture)> },
     /// `loading=lazy` images, fetched once they come near the viewport
@@ -1937,6 +1939,7 @@ struct RendererState {
     /// Inner scroll containers scrolled via fast path since the last paint.
     scrolled_elements: Vec<NodeId>,
     scroll_y: f32,
+    pending_scroll_to: Option<f32>,
     last_scroll_input: Option<Instant>,
     last_heavy_layout: Option<Instant>,
     last_layout_ms: f64,
@@ -2302,6 +2305,7 @@ impl RendererState {
             painted_size: (0, 0),
             scrolled_elements: Vec::new(),
             scroll_y: 0.0,
+            pending_scroll_to: None,
             last_scroll_input: None,
             last_heavy_layout: None,
             last_layout_ms: 0.0,
@@ -3116,6 +3120,10 @@ impl RendererState {
                                 }
                             }
                         }
+                        if let Some(y) = self.pending_scroll_to.take() {
+                            self.scroll_y = y.clamp(0.0, self.max_scroll());
+                            self.needs_paint = true;
+                        }
                         if self.live
                             && let Some(events) = &self.page_events
                         {
@@ -3489,7 +3497,10 @@ impl RendererState {
                             Some(&mut self.container_sizes.2),
                         )
                     });
-                    if let Some(delta) = scroll_anchor.and_then(|a| layout.scroll_anchor_delta(a)) {
+                    if let Some(y) = self.pending_scroll_to.take() {
+                        let max_s = (layout.height - vh).max(0.0);
+                        self.scroll_y = y.clamp(0.0, max_s);
+                    } else if let Some(delta) = scroll_anchor.and_then(|a| layout.scroll_anchor_delta(a)) {
                         let max_s = (layout.height - vh).max(0.0);
                         self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_s);
                         if self.live {
@@ -3604,6 +3615,10 @@ impl RendererState {
                 break;
             }
         }
+        }
+        if let Some(y) = self.pending_scroll_to.take() {
+            self.scroll_y = y.clamp(0.0, self.max_scroll());
+            self.needs_paint = true;
         }
         self.release_lazy_images();
         self.perf_diag.last_paint_ms = 0.0;
@@ -4201,6 +4216,7 @@ impl RendererState {
         self.find_query.clear();
         self.find_index = 0;
         self.scroll_y = 0.0;
+        self.pending_scroll_to = None;
         self.lazy_images.clear();
         self.lazy_checked_at = None;
         self.scaled = view::ScaledImages::default();
@@ -5879,6 +5895,8 @@ fn serve_renderer_scripts(
     let mut last_snapshot: Option<Instant> = None;
     let mut last_user_input_at: Option<Instant> = None;
     let mut pending_canvases: HashMap<NodeId, Picture> = HashMap::new();
+    let mut pending_scroll_to: Option<f32> = None;
+    let mut pending_element_scrolls: Vec<(NodeId, ScrollOffset)> = Vec::new();
     let mut seen_images: HashSet<(NodeId, String)> = loaded.image_sources.iter().map(|(&n, u)| (n, u.to_string())).collect();
     let mut seen_backgrounds: HashSet<String> = loaded.page.backgrounds.keys().cloned().collect();
     let mut queued: VecDeque<RendererScriptEvent> = VecDeque::new();
@@ -6305,9 +6323,7 @@ fn serve_renderer_scripts(
             last_audible = audible;
             let _ = wake.send(RendererWake::AudioState { navigation_id, audible });
         }
-        if let Some(y) = host.take_scroll_request() {
-            let _ = wake.send(RendererWake::ScrollTo { navigation_id, y });
-        }
+        let mut scroll_req = host.take_scroll_request();
         for change in host.take_history_changes() {
             let _ = wake.send(RendererWake::PageHistory { navigation_id, change });
         }
@@ -6323,12 +6339,10 @@ fn serve_renderer_scripts(
         if let Some(url) = host.take_top_navigation() {
             let _ = wake.send(RendererWake::Navigate { navigation_id, url, post: None });
         }
-        for (node, to) in host.take_element_scrolls() {
-            let _ = wake.send(RendererWake::ElementScroll { navigation_id, node, to });
-        }
+        let elem_scrolls = host.take_element_scrolls();
         let passed = host.take_frame_unscrolled();
         if passed != 0.0 {
-            let _ = wake.send(RendererWake::ScrollTo { navigation_id, y: (scrolled_to + passed).max(0.0) });
+            scroll_req = Some((scrolled_to + passed).max(0.0));
         }
         let mut frames = video_pictures(&host);
         if !host.has_due_timers() {
@@ -6349,6 +6363,29 @@ fn serve_renderer_scripts(
             let frames: Vec<(NodeId, Picture)> = canvases.into_iter().collect();
             if wake.send(RendererWake::Frames { navigation_id, frames }).is_err() {
                 return;
+            }
+        }
+        // Coalesce script scroll updates (`window.scrollTo` / `el.scrollTop = ...`)
+        // with pending DOM snapshots so a single frame that both scrolls and
+        // mutates the DOM (e.g. virtualized lists or live feeds) never wakes the
+        // renderer for an extra intermediate layout + paint before `Updated`.
+        if pending_snapshot {
+            if let Some(y) = scroll_req {
+                pending_scroll_to = Some(y);
+            }
+            for (node, to) in elem_scrolls {
+                if let Some(existing) = pending_element_scrolls.iter_mut().find(|(n, _)| *n == node) {
+                    existing.1 = to;
+                } else {
+                    pending_element_scrolls.push((node, to));
+                }
+            }
+        } else {
+            if let Some(y) = scroll_req.or_else(|| pending_scroll_to.take()) {
+                let _ = wake.send(RendererWake::ScrollTo { navigation_id, y });
+            }
+            for (node, to) in pending_element_scrolls.drain(..).chain(elem_scrolls) {
+                let _ = wake.send(RendererWake::ElementScroll { navigation_id, node, to });
             }
         }
         let from_user = matches!(ev_kind, 1 | 2);
@@ -6517,7 +6554,9 @@ fn serve_renderer_scripts(
             if perf {
                 p_sheets_ms += snap_sheets_ms;
             }
-            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty, hints }).is_err() {
+            let scroll_to = pending_scroll_to.take();
+            let element_scrolls = std::mem::take(&mut pending_element_scrolls);
+            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls }).is_err() {
                 return;
             }
             // Send lazy images AFTER `Updated` so `release_lazy_images()`
@@ -7210,7 +7249,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         }
                     }
                 }
-                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty, hints } => {
+                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty, hints, scroll_to, element_scrolls } => {
                     if navigation_id != state.navigation_id {
                         continue;
                     }
@@ -7219,6 +7258,29 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                     let has_sheets = sheets.is_some();
                     let mut old_sheets_for_diff = None;
                     state.pending_hints.merge(hints);
+                    if let Some(y) = scroll_to {
+                        state.pending_scroll_to = Some(y);
+                        state.needs_paint = true;
+                    }
+                    for (node, to) in element_scrolls {
+                        if node < dom.nodes.len() {
+                            let fast_scroll = node != slop_html::Document::ROOT
+                                && state.layout.as_ref().is_some_and(|layout| {
+                                    layout.scrollers.contains_key(&node)
+                                        && !layout.inner_stickies.keys().any(|&(sc, _)| sc == node)
+                                });
+                            state.element_scroll.insert(node, to);
+                            if fast_scroll {
+                                state.element_scroll_needs_relayout = true;
+                                if !state.scrolled_elements.contains(&node) {
+                                    state.scrolled_elements.push(node);
+                                }
+                                state.needs_paint = true;
+                            } else {
+                                state.pending_hints.layout_needed = true;
+                            }
+                        }
+                    }
                     if let Some(page) = &mut state.page {
                         page.dom = dom;
                         page.dom.hovered_node = state.hovered_node;
@@ -7514,6 +7576,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                 }
                 RendererWake::ScrollTo { navigation_id, y } => {
                     if navigation_id == state.navigation_id {
+                        state.pending_scroll_to = None;
                         state.scroll_y = y.clamp(0.0, state.max_scroll());
                         state.needs_paint = true;
                     }

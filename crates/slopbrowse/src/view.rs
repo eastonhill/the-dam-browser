@@ -339,6 +339,9 @@ pub struct PageImages<'a> {
     pub urls: Option<&'a HashMap<String, Picture>>,
     /// The document, for inline `<svg>`, and the page's style sheets.
     pub dom: Option<&'a slop_html::Document>,
+    /// Monotonic DOM version for caching inline `<svg>` content fingerprints
+    /// across pure scroll/repaint frames (`0` disables fingerprint caching).
+    pub dom_version: u64,
     pub sheets: Vec<&'a slop_css::Stylesheet>,
     /// The SVG rules of `sheets`, gathered at the first inline `<svg>` drawn.
     pub svg_rules: SvgRulesCache<'a>,
@@ -608,6 +611,9 @@ pub struct ScaledImages {
     /// Coverage masks: rounded boxes, borders and shadows, by their device geometry.
     masks: HashMap<MaskKey, (u64, Mask)>,
     masks_bytes: usize,
+    /// Per-(dom_ptr, dom_version) cache of `inline_svg_key(node)` fingerprints so
+    /// pure scroll frames avoid walking & hashing every visible inline `<svg>`.
+    inline_svg_fp: (usize, u64, HashMap<NodeId, u64>),
     /// Monotonic access tick for LRU eviction.
     tick: u64,
     /// Where each node's picture (a video's frame, an image) showed in the
@@ -1905,6 +1911,9 @@ impl ScaledImages {
         self.rounded_bytes = 0;
         self.masks.clear();
         self.masks_bytes = 0;
+        self.inline_svg_fp.0 = 0;
+        self.inline_svg_fp.1 = 0;
+        self.inline_svg_fp.2.clear();
         self.layer_cache.clear();
         self.layer_cache_bytes = 0;
         self.layer_cache_rev = 0;
@@ -2140,6 +2149,7 @@ impl ScaledImages {
     pub fn forget_node(&mut self, node: NodeId) {
         self.forget_node_pixels(node);
         self.placed.remove(&node);
+        self.inline_svg_fp.2.clear();
     }
 
     fn mask(&mut self, key: MaskKey) -> &Mask {
@@ -2289,7 +2299,17 @@ impl ScaledImages {
         let external = move |document: &str| {
             nodes?.iter().find_map(|(&n, p)| (crate::external_use(dom, n) == Some(document)).then_some(p.vector.as_deref()).flatten())
         };
-        let fp = inline_svg_key(images, dom, node);
+        let fp = if images.dom_version != 0 {
+            let dom_ptr = dom as *const slop_html::Document as usize;
+            if self.inline_svg_fp.0 != dom_ptr || self.inline_svg_fp.1 != images.dom_version {
+                self.inline_svg_fp.0 = dom_ptr;
+                self.inline_svg_fp.1 = images.dom_version;
+                self.inline_svg_fp.2.clear();
+            }
+            *self.inline_svg_fp.2.entry(node).or_insert_with(|| inline_svg_key(images, dom, node))
+        } else {
+            inline_svg_key(images, dom, node)
+        };
         let key = (Source::Inline(node, color, fp), w, h);
         if self.cache.contains_key(&key) {
             let tick = self.next_tick();

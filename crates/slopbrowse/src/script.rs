@@ -1740,18 +1740,37 @@ fn resource_element_mask(e: &slop_html::ElementData) -> u8 {
     m
 }
 
-fn subtree_media_and_resources(dom: &Document, id: NodeId) -> (bool, u8) {
+#[inline]
+fn is_doc_named_tag(e: &slop_html::ElementData) -> bool {
+    e.namespace == Namespace::Html && matches!(e.name.as_str(), "embed" | "form" | "iframe" | "img" | "object")
+}
+
+fn subtree_has_doc_named_tag(dom: &Document, id: NodeId) -> bool {
+    if dom.element(id).is_some_and(is_doc_named_tag) {
+        return true;
+    }
+    if dom.nodes[id].children.is_empty() {
+        return false;
+    }
+    dom.descendants(id).any(|n| dom.element(n).is_some_and(is_doc_named_tag))
+}
+
+fn subtree_media_and_resources(dom: &Document, id: NodeId) -> (bool, u8, bool) {
     let mut media = false;
     let mut res = 0u8;
+    let mut doc_named = false;
     if let Some(e) = dom.element(id) {
         if is_media_element(e) {
             media = true;
             res |= UI_RES_IMAGES;
         }
+        if is_doc_named_tag(e) {
+            doc_named = true;
+        }
         res |= resource_element_mask(e);
     }
     if dom.nodes[id].children.is_empty() && dom.shadow_root(id).is_none() {
-        return (media, res);
+        return (media, res, doc_named);
     }
     for n in dom.composed_descendants(id) {
         if let Some(e) = dom.element(n) {
@@ -1759,15 +1778,18 @@ fn subtree_media_and_resources(dom: &Document, id: NodeId) -> (bool, u8) {
                 media = true;
                 res |= UI_RES_IMAGES;
             }
+            if !doc_named && is_doc_named_tag(e) {
+                doc_named = true;
+            }
             if res != UI_RES_ALL {
                 res |= resource_element_mask(e);
             }
-            if media && res == UI_RES_ALL {
+            if media && doc_named && res == UI_RES_ALL {
                 break;
             }
         }
     }
-    (media, res)
+    (media, res, doc_named)
 }
 
 /// Attributes that can affect layout geometry directly (not solely through
@@ -2060,6 +2082,13 @@ struct State {
     tree_version: Cell<u64>,
     /// Counts structural changes and `id` attribute edits, for `lookup_id`.
     id_version: Cell<u64>,
+    /// Counts mutations that can change HTML §3.1.4 `Document` named items
+    /// (`<embed>`, `<form>`, `<iframe>`, `<img>`, `<object>` with `id`/`name`)
+    /// in the main document (`Document::ROOT`).
+    main_named_items_version: Cell<u64>,
+    /// Counts mutations that can change HTML §3.1.4 `Document` named items
+    /// in secondary/detached documents.
+    detached_named_items_version: Cell<u64>,
     /// The first element with each id in the main document, as of an `id_version`.
     ids: RefCell<(u64, std::collections::HashMap<String, (NodeId, bool)>)>,
     /// Lazy tag/class/pre-order index for repeated `querySelector*` calls.
@@ -3018,8 +3047,30 @@ impl State {
         self.main_version.set(self.main_version.get() + 1);
     }
 
+    #[inline]
+    fn bump_main_named_items(&self) {
+        self.main_named_items_version.set(self.main_named_items_version.get() + 1);
+    }
+
+    #[inline]
+    fn bump_detached_named_items(&self) {
+        self.detached_named_items_version.set(self.detached_named_items_version.get() + 1);
+    }
+
+    #[inline]
+    fn bump_all_named_items(&self) {
+        self.bump_main_named_items();
+        self.bump_detached_named_items();
+    }
+
     #[track_caller]
     fn touch(&self) {
+        self.bump_all_named_items();
+        self.touch_without_named();
+    }
+
+    #[track_caller]
+    fn touch_without_named(&self) {
         if !matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
             self.full_reason.set(std::panic::Location::caller());
         }
@@ -3241,6 +3292,9 @@ impl State {
             self.touch();
             return;
         };
+        if is_doc_named_tag(e) && (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")) {
+            self.bump_main_named_items();
+        }
         if e.name == "style" || e.is_html("link") {
             self.touch_sheets();
             if !self.can_restyle_subtrees() {
@@ -3269,7 +3323,7 @@ impl State {
             })
         });
         let Some(p) = prepared else {
-            self.touch();
+            self.touch_without_named();
             return;
         };
         // Inline `style="..."` only affects `id`'s own style (plus inherited
@@ -3474,27 +3528,32 @@ impl State {
             // node itself is placed like any other.
             self.touch_sheets();
         }
-        let (has_media, has_resources) = if let Some(c) = child {
+        let (has_media, has_resources, has_doc_named) = if let Some(c) = child {
             if is_text {
-                (false, 0u8)
+                (false, 0u8, false)
             } else {
                 subtree_media_and_resources(dom, c)
             }
         } else if !fragment.is_empty() {
             let mut m = false;
             let mut r = 0u8;
+            let mut dn = false;
             for &c in fragment {
-                let (cm, cr) = subtree_media_and_resources(dom, c);
+                let (cm, cr, cdn) = subtree_media_and_resources(dom, c);
                 m |= cm;
                 r |= cr;
-                if m && r == UI_RES_ALL {
+                dn |= cdn;
+                if m && dn && r == UI_RES_ALL {
                     break;
                 }
             }
-            (m, r)
+            (m, r, dn)
         } else {
-            (false, 0u8)
+            (false, 0u8, false)
         };
+        if has_doc_named {
+            self.bump_all_named_items();
+        }
         if has_media {
             self.media_scan.set(true);
         }
@@ -3507,7 +3566,7 @@ impl State {
             })
         });
         let Some(p) = prepared else {
-            self.touch();
+            self.touch_without_named();
             return;
         };
         // Inserting/removing a non-sheet node inside an already-hidden subtree
@@ -3805,6 +3864,9 @@ impl State {
     /// frame's `style_dirty` instead of forcing a full 20k-node restyle.
     fn touch_detached_attr(&self, dom: &Document, id: NodeId, name: &str, old_val: Option<&str>, new_val: Option<&str>) {
         self.version.set(self.version.get() + 1);
+        if dom.element(id).is_some_and(is_doc_named_tag) && (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")) {
+            self.bump_detached_named_items();
+        }
         if self.inline_frames.borrow().is_empty() {
             self.detached_version.set(self.detached_version.get() + 1);
             return;
@@ -3956,6 +4018,13 @@ impl State {
         empty_changed: bool,
     ) {
         self.version.set(self.version.get() + 1);
+        if !is_comment && !is_text {
+            let has_named = moved_child.is_some_and(|c| subtree_has_doc_named_tag(dom, c))
+                || frag_children.iter().any(|&c| subtree_has_doc_named_tag(dom, c));
+            if has_named {
+                self.bump_detached_named_items();
+            }
+        }
         if self.inline_frames.borrow().is_empty() {
             self.detached_version.set(self.detached_version.get() + 1);
             return;
@@ -5747,6 +5816,7 @@ impl State {
                 nodes: Some(&node_pictures),
                 urls: None,
                 dom: Some(doc),
+                dom_version: 0,
                 sheets: sheet_refs.iter().map(|s| s.as_ref()).collect(),
                 svg_rules: crate::view::SvgRulesCache::default(),
                 styles: Some(&style_map),
@@ -6754,6 +6824,8 @@ impl ScriptHost {
             detached_version: Cell::new(0),
             tree_version: Cell::new(0),
             id_version: Cell::new(0),
+            main_named_items_version: Cell::new(0),
+            detached_named_items_version: Cell::new(0),
             ids: RefCell::new((u64::MAX, std::collections::HashMap::new())),
             query_index: RefCell::new(QueryIndex::new()),
             selector_cache: RefCell::default(),
@@ -10235,6 +10307,11 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
             }
             NodeData::Document | NodeData::Doctype { .. } => {}
             _ => {
+                if !dom.nodes[id].children.is_empty()
+                    && dom.children(id).iter().any(|&c| subtree_has_doc_named_tag(&dom, c))
+                {
+                    st.bump_detached_named_items();
+                }
                 dom.set_text_content(id, &value);
                 st.bump_tree_only();
                 st.touch_detached();
@@ -10269,11 +10346,13 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
             if !same_text && !text_only && !children.is_empty() {
                 let mut had_media = false;
                 let mut had_res = 0u8;
+                let mut had_doc_named = false;
                 for &c in children {
-                    let (cm, cr) = subtree_media_and_resources(&dom, c);
+                    let (cm, cr, cdn) = subtree_media_and_resources(&dom, c);
                     had_media |= cm;
                     had_res |= cr;
-                    if had_media && had_res == UI_RES_ALL {
+                    had_doc_named |= cdn;
+                    if had_media && had_doc_named && had_res == UI_RES_ALL {
                         break;
                     }
                 }
@@ -10282,6 +10361,9 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
                 }
                 if had_res != 0 {
                     st.ui_resources_dirty.set(st.ui_resources_dirty.get() | had_res);
+                }
+                if had_doc_named {
+                    st.bump_main_named_items();
                 }
             }
             let mut changed = if !same_text && !text_only && !affects_styles {
@@ -10329,6 +10411,9 @@ fn insert_before_raw(
     let is_fragment = matches!(dom.nodes[child].data, NodeData::DocumentFragment);
     let parent_in_frame_pre = !parent_connected && st.is_in_inline_frame(&dom, parent);
     let frag_children: Vec<NodeId> = if (parent_connected || parent_in_frame_pre) && is_fragment { dom.children(child).to_vec() } else { Vec::new() };
+    let detached_frag_has_named = !connected
+        && is_fragment
+        && dom.children(child).iter().any(|&c| subtree_has_doc_named_tag(&dom, c));
     let old_parent = if child_connected { dom.parent(child) } else { None };
     let is_comment = matches!(dom.nodes[child].data, NodeData::Comment(_));
     let is_text = matches!(dom.nodes[child].data, NodeData::Text(_));
@@ -10367,6 +10452,9 @@ fn insert_before_raw(
         }
     } else {
         st.bump_tree_only();
+        if detached_frag_has_named {
+            st.bump_detached_named_items();
+        }
         let empty_changed = (was_empty != !has_content(&dom, parent))
             || old_parent.is_some_and(|op| old_was_empty != !has_content(&dom, op));
         let moved_child = (!is_fragment).then_some(child);
@@ -12623,21 +12711,26 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut dom = st.dom.borrow_mut();
         let connected = State::in_main_doc(&dom, id);
         let had_sheet = connected && has_style_or_link(&dom, id);
-        let (mut has_media, mut has_resources) = if connected && !dom.nodes[id].children.is_empty() {
+        let (mut has_media, mut has_resources, mut had_doc_named) = if connected && !dom.nodes[id].children.is_empty() {
             let mut m = false;
             let mut r = 0u8;
+            let mut dn = false;
             for &c in dom.children(id) {
-                let (cm, cr) = subtree_media_and_resources(&dom, c);
+                let (cm, cr, cdn) = subtree_media_and_resources(&dom, c);
                 m |= cm;
                 r |= cr;
-                if m && r == UI_RES_ALL {
+                dn |= cdn;
+                if m && dn && r == UI_RES_ALL {
                     break;
                 }
             }
-            (m, r)
+            (m, r, dn)
         } else {
-            (false, 0u8)
+            (false, 0u8, false)
         };
+        let detached_had_doc_named = !connected
+            && !dom.nodes[id].children.is_empty()
+            && dom.children(id).iter().any(|&c| subtree_has_doc_named_tag(&dom, c));
         let has_content = |d: &Document, p: NodeId| {
             d.children(p).iter().any(|&c| match &d.nodes[c].data {
                 NodeData::Element(_) => true,
@@ -12673,6 +12766,9 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                         if !has_media && is_media_element(e) {
                             has_media = true;
                             has_resources |= UI_RES_IMAGES;
+                        }
+                        if !had_doc_named && is_doc_named_tag(e) {
+                            had_doc_named = true;
                         }
                         if has_resources != UI_RES_ALL {
                             has_resources |= resource_element_mask(e);
@@ -12730,6 +12826,9 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             if has_resources != 0 {
                 st.ui_resources_dirty.set(st.ui_resources_dirty.get() | has_resources);
             }
+            if had_doc_named {
+                st.bump_main_named_items();
+            }
             changed_nodes.extend_from_slice(dom.children(id));
             if changed_nodes.is_empty() {
                 st.bump_tree_only();
@@ -12739,6 +12838,9 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, has_sheet, empty_changed);
             }
         } else {
+            if detached_had_doc_named || html.contains('<') {
+                st.bump_detached_named_items();
+            }
             st.bump_tree_only();
             st.touch_detached();
         }
@@ -12835,6 +12937,9 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             let is_text = single.is_some_and(|c| matches!(dom.nodes[c].data, NodeData::Text(_)));
             st.touch_tree_change_of(&dom, parent, None, single, &inserted, is_comment, is_text, has_sheet, true);
         } else {
+            if inserted.iter().any(|&c| subtree_has_doc_named_tag(&dom, c)) {
+                st.bump_detached_named_items();
+            }
             st.bump_tree_only();
             st.touch_detached();
         }
@@ -13375,6 +13480,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         if has_named_details {
             st.has_named_details.set(true);
         }
+        st.bump_detached_named_items();
         st.touch_detached();
         Ok(Value::Bool(quirks))
     });
@@ -13464,6 +13570,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         import_xml_children(&parsed, &mut dom, &mut foreign, Document::ROOT, holder, &mut all_ids, &mut cdata_ids, &mut names_flat);
         drop(foreign);
         drop(dom);
+        st.bump_detached_named_items();
         st.touch_detached();
         let a_ids = rt.new_array(all_ids);
         let a_cdata = rt.new_array(cdata_ids);
@@ -13562,6 +13669,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         import_frag_children(&parsed, &mut dom, &mut foreign, Document::ROOT, holder, &mut all_ids, &mut cdata_ids, &mut names_flat);
         drop(foreign);
         drop(dom);
+        st.bump_detached_named_items();
         st.touch_detached();
         let a_ids = rt.new_array(all_ids);
         let a_cdata = rt.new_array(cdata_ids);
@@ -30361,6 +30469,91 @@ mod tests {
         "#;
         let (_, title) = run_media("<title>t</title>", script, Duration::from_secs(10));
         assert_eq!(title, "deep:42:600");
+    }
+
+    #[test]
+    fn document_named_hooks_versioning_and_dataset_fast_path() {
+        let mut h = host("<div id='host'></div>");
+        let v_main_0 = h.state.main_named_items_version.get();
+        let v_det_0 = h.state.detached_named_items_version.get();
+
+        // Ordinary div/class/dataset/textContent/appendChild churn must NOT
+        // invalidate DocumentNamedHooks caches.
+        let ok = h.eval_string(r#"
+            (function() {
+                const host = document.getElementById('host');
+                const frag = document.createDocumentFragment();
+                for (let i = 0; i < 20; i++) {
+                    const d = document.createElement('div');
+                    d.className = 'cell';
+                    d.dataset.rowId = String(i);
+                    d.dataset.colIdx = '3';
+                    d.dataset['unicodeÅ'] = 'v' + i;
+                    d.textContent = '123.45';
+                    frag.appendChild(d);
+                }
+                host.appendChild(frag);
+                const first = host.firstChild;
+                let badErr = '';
+                try { first.dataset['bad-a'] = 'x'; } catch (e) { badErr = e.name; }
+                const dsOk = first.dataset.rowId === '0'
+                    && first.getAttribute('data-row-id') === '0'
+                    && first.dataset['unicodeÅ'] === 'v0'
+                    && ('colIdx' in first.dataset)
+                    && badErr === 'SyntaxError';
+                delete first.dataset.colIdx;
+                return String(dsOk && !('colIdx' in first.dataset) && typeof document.createElement === 'function');
+            })()
+        "#);
+        assert_eq!(ok.as_deref(), Some("true"));
+        assert_eq!(h.state.main_named_items_version.get(), v_main_0, "div/dataset/text churn must not bump main_named_items_version");
+        assert_eq!(h.state.detached_named_items_version.get(), v_det_0, "detached div/dataset/text churn must not bump detached_named_items_version");
+
+        // Adding, renaming, overriding built-ins, and removing HTML §3.1.4
+        // named elements (main doc + secondary HTMLDocument) must stay exact.
+        let named_ok = h.eval_string(r#"
+            (function() {
+                const host = document.getElementById('host');
+                const f = document.createElement('form');
+                f.setAttribute('name', 'myForm');
+                host.appendChild(f);
+                if (document.myForm !== f) return 'fail:form-add';
+
+                // LegacyOverrideBuiltIns: <form name=createElement> shadows prototype
+                f.setAttribute('name', 'createElement');
+                if (document.createElement !== f) return 'fail:override';
+                f.removeAttribute('name');
+                if (typeof document.createElement !== 'function') return 'fail:restore';
+
+                // Img with both id and name, then removed via textContent=''
+                const img = document.createElement('img');
+                img.id = 'heroImg';
+                img.setAttribute('name', 'heroName');
+                host.appendChild(img);
+                if (document.heroImg !== img || document.heroName !== img) return 'fail:img';
+                host.textContent = '';
+                if (document.heroImg !== undefined || document.heroName !== undefined) return 'fail:clear';
+
+                // innerHTML add + clear
+                host.innerHTML = '<object id="obj1"></object>';
+                if (!document.obj1 || document.obj1.tagName !== 'OBJECT') return 'fail:innerhtml-add';
+                host.innerHTML = '';
+                if (document.obj1 !== undefined) return 'fail:innerhtml-clear';
+
+                // Secondary detached HTMLDocument
+                const d2 = document.implementation.createHTMLDocument('sub');
+                const f2 = d2.createElement('form');
+                f2.setAttribute('name', 'subForm');
+                d2.body.appendChild(f2);
+                if (d2.subForm !== f2) return 'fail:d2-add';
+                f2.setAttribute('name', 'subForm2');
+                if (d2.subForm !== undefined || d2.subForm2 !== f2) return 'fail:d2-rename';
+                d2.body.removeChild(f2);
+                if (d2.subForm2 !== undefined) return 'fail:d2-remove';
+                return 'ok';
+            })()
+        "#);
+        assert_eq!(named_ok.as_deref(), Some("ok"));
     }
 }
 

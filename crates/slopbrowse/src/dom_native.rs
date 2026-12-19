@@ -1270,6 +1270,75 @@ fn is_valid_attr_local_name(s: &str) -> bool {
     !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'))
 }
 
+fn with_dataset_attr<R>(key: &PropertyKey, f: impl FnOnce(Option<&str>) -> R) -> R {
+    let PropertyKey::String(js) = key else { return f(None) };
+    let units = js.as_slice();
+    if units.len() <= 45 {
+        let mut buf = [0u8; 96];
+        buf[..5].copy_from_slice(b"data-");
+        let mut pos = 5usize;
+        let mut prev = 0u8;
+        let mut ascii = true;
+        for &u in units {
+            if u >= 128 {
+                ascii = false;
+                break;
+            }
+            let b = u as u8;
+            if prev == b'-' && b.is_ascii_lowercase() {
+                return f(None);
+            }
+            if b.is_ascii_uppercase() {
+                buf[pos] = b'-';
+                buf[pos + 1] = b.to_ascii_lowercase();
+                pos += 2;
+            } else {
+                buf[pos] = b;
+                pos += 1;
+            }
+            prev = b;
+        }
+        if ascii {
+            // SAFETY: all written bytes are ASCII.
+            let attr = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
+            return f(Some(attr));
+        }
+    }
+    let s = js.to_rust_string();
+    if has_hyphen_lower(&s) {
+        return f(None);
+    }
+    let attr = data_attr_name(&s);
+    f(Some(&attr))
+}
+
+#[inline]
+fn with_js_val_str<R>(rt: &mut Runtime, value: &Value, f: impl FnOnce(&mut Runtime, &str) -> Result<R, Value>) -> Result<R, Value> {
+    if let Value::String(js) = value {
+        let units = js.as_slice();
+        if units.len() <= 128 {
+            let mut buf = [0u8; 128];
+            let mut ascii = true;
+            for (i, &u) in units.iter().enumerate() {
+                if u >= 128 {
+                    ascii = false;
+                    break;
+                }
+                buf[i] = u as u8;
+            }
+            if ascii {
+                // SAFETY: all written bytes are ASCII.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..units.len()]) };
+                return f(rt, s);
+            }
+        }
+        let s = js.to_rust_string();
+        return f(rt, &s);
+    }
+    let s = rt.to_js_string(value)?.to_rust_string();
+    f(rt, &s)
+}
+
 struct DatasetHooks {
     state: Rc<State>,
     flags: Rc<DomFastFlags>,
@@ -1279,77 +1348,75 @@ struct DatasetHooks {
 
 impl HostHooks for DatasetHooks {
     fn get(&self, _rt: &mut Runtime, _this: &Value, key: &PropertyKey) -> Result<Option<Value>, Value> {
-        let Some(s) = key.as_string() else { return Ok(None) };
-        if has_hyphen_lower(&s) {
-            return Ok(None);
-        }
-        let attr = data_attr_name(&s);
-        let dom = self.state.dom.borrow();
-        let Some(el) = dom.element(self.id) else { return Ok(None) };
-        Ok(el.attr_null_ns(&attr).map(Value::str))
+        Ok(with_dataset_attr(key, |attr| {
+            let attr = attr?;
+            let dom = self.state.dom.borrow();
+            let el = dom.element(self.id)?;
+            el.attr_null_ns(attr).map(Value::str)
+        }))
     }
 
     fn set(&self, rt: &mut Runtime, _this: &Value, key: &PropertyKey, value: &Value) -> Result<bool, Value> {
-        let Some(s) = key.as_string() else { return Ok(false) };
-        if has_hyphen_lower(&s) {
-            return Err(rt.throw_dom_exception("SyntaxError", "Invalid dataset property name."));
+        if !matches!(key, PropertyKey::String(_)) {
+            return Ok(false);
         }
-        let attr = data_attr_name(&s);
-        if !is_valid_attr_local_name(&attr) {
-            return Err(rt.throw_dom_exception("InvalidCharacterError", &format!("'{attr}' is not a valid attribute name.")));
-        }
-        let val = match value {
-            Value::String(js) => js.to_rust_string(),
-            other => rt.to_js_string(other)?.to_rust_string(),
-        };
-        if !self.flags.dom_slow_no_docs.get() {
-            super::set_attr_raw(&self.state, self.id, &attr, &val);
-            return Ok(true);
-        }
-        let wrappers = rt.rooted(self.wrappers);
-        if let Some(el) = rt.fast_array_get(&wrappers, self.id) {
-            if let Ok(f) = rt.get_prop_raw(&el, "setAttribute") {
-                rt.call_value(&f, &el, &[Value::str(&attr), Value::str(&val)])?;
-                return Ok(true);
+        with_dataset_attr(key, |attr| {
+            let Some(attr) = attr else {
+                return Err(rt.throw_dom_exception("SyntaxError", "Invalid dataset property name."));
+            };
+            if !is_valid_attr_local_name(attr) {
+                return Err(rt.throw_dom_exception("InvalidCharacterError", &format!("'{attr}' is not a valid attribute name.")));
             }
-        }
-        super::set_attr_raw(&self.state, self.id, &attr, &val);
-        Ok(true)
+            with_js_val_str(rt, value, |rt, val| {
+                if !self.flags.dom_slow_no_docs.get() {
+                    super::set_attr_raw(&self.state, self.id, attr, val);
+                    return Ok(true);
+                }
+                let wrappers = rt.rooted(self.wrappers);
+                if let Some(el) = rt.fast_array_get(&wrappers, self.id) {
+                    if let Ok(f) = rt.get_prop_raw(&el, "setAttribute") {
+                        rt.call_value(&f, &el, &[Value::str(attr), Value::str(val)])?;
+                        return Ok(true);
+                    }
+                }
+                super::set_attr_raw(&self.state, self.id, attr, val);
+                Ok(true)
+            })
+        })
     }
 
     fn has(&self, _rt: &mut Runtime, _this: &Value, key: &PropertyKey) -> bool {
-        let Some(s) = key.as_string() else { return false };
-        if has_hyphen_lower(&s) {
-            return false;
-        }
-        let attr = data_attr_name(&s);
-        let dom = self.state.dom.borrow();
-        dom.element(self.id).is_some_and(|el| el.attr_null_ns(&attr).is_some())
+        with_dataset_attr(key, |attr| {
+            let Some(attr) = attr else { return false };
+            let dom = self.state.dom.borrow();
+            dom.element(self.id).is_some_and(|el| el.attr_null_ns(attr).is_some())
+        })
     }
 
     fn delete(&self, rt: &mut Runtime, _this: &Value, key: &PropertyKey) -> Option<bool> {
-        let Some(s) = key.as_string() else { return Some(true) };
-        if has_hyphen_lower(&s) {
+        if !matches!(key, PropertyKey::String(_)) {
             return Some(true);
         }
-        let attr = data_attr_name(&s);
-        let exists = self.state.dom.borrow().element(self.id).is_some_and(|el| el.attr_null_ns(&attr).is_some());
-        if !exists {
-            return Some(true);
-        }
-        if !self.flags.dom_slow_no_docs.get() {
-            super::remove_attr_raw(&self.state, self.id, &attr);
-            return Some(true);
-        }
-        let wrappers = rt.rooted(self.wrappers);
-        if let Some(el) = rt.fast_array_get(&wrappers, self.id) {
-            if let Ok(f) = rt.get_prop_raw(&el, "removeAttribute") {
-                let _ = rt.call_value(&f, &el, &[Value::str(&attr)]);
+        with_dataset_attr(key, |attr| {
+            let Some(attr) = attr else { return Some(true) };
+            let exists = self.state.dom.borrow().element(self.id).is_some_and(|el| el.attr_null_ns(attr).is_some());
+            if !exists {
                 return Some(true);
             }
-        }
-        super::remove_attr_raw(&self.state, self.id, &attr);
-        Some(true)
+            if !self.flags.dom_slow_no_docs.get() {
+                super::remove_attr_raw(&self.state, self.id, attr);
+                return Some(true);
+            }
+            let wrappers = rt.rooted(self.wrappers);
+            if let Some(el) = rt.fast_array_get(&wrappers, self.id) {
+                if let Ok(f) = rt.get_prop_raw(&el, "removeAttribute") {
+                    let _ = rt.call_value(&f, &el, &[Value::str(attr)]);
+                    return Some(true);
+                }
+            }
+            super::remove_attr_raw(&self.state, self.id, attr);
+            Some(true)
+        })
     }
 
     fn own_keys(&self, _rt: &mut Runtime, _this: &Value) -> Vec<PropertyKey> {
@@ -1363,6 +1430,18 @@ impl HostHooks for DatasetHooks {
     }
 }
 
+struct DocumentNamedCache {
+    version: u64,
+    map: HashMap<JsStr, Vec<NodeId>>,
+    order: Vec<JsStr>,
+}
+
+impl DocumentNamedCache {
+    fn new() -> Self {
+        Self { version: u64::MAX, map: HashMap::new(), order: Vec::new() }
+    }
+}
+
 /// HTML §3.1.4 `Document` named property getter (`nameditem`): resolves
 /// `<embed>`, `<form>`, `<iframe>`, `<img>`, and `<object>` elements by `id`/`name`.
 struct DocumentNamedHooks {
@@ -1370,27 +1449,35 @@ struct DocumentNamedHooks {
     doc_id: NodeId,
     wrap_ctx: Rc<WrapCtx>,
     named_collection_fn: RootId,
-    cache: RefCell<(u64, u64, Vec<(String, Vec<NodeId>)>)>,
+    cache: RefCell<DocumentNamedCache>,
 }
 
 impl DocumentNamedHooks {
-    fn refresh(&self) {
-        let v_main = self.state.version.get();
-        let v_det = self.state.detached_version.get();
-        {
-            let c = self.cache.borrow();
-            if c.0 == v_main && c.1 == v_det {
-                return;
-            }
+    #[inline]
+    fn current_version(&self) -> u64 {
+        if self.doc_id == Document::ROOT {
+            self.state.main_named_items_version.get()
+        } else {
+            self.state.detached_named_items_version.get()
         }
-        let mut entries: Vec<(String, Vec<NodeId>)> = Vec::new();
+    }
+
+    fn refresh(&self) {
+        let ver = self.current_version();
+        if self.cache.borrow().version == ver {
+            return;
+        }
+        let mut map: HashMap<JsStr, Vec<NodeId>> = HashMap::new();
+        let mut order: Vec<JsStr> = Vec::new();
         let mut push_entry = |key: &str, nid: NodeId| {
-            if let Some((_, list)) = entries.iter_mut().find(|(k, _)| k == key) {
+            let js_key = JsStr::new(key);
+            if let Some(list) = map.get_mut(&js_key) {
                 if !list.contains(&nid) {
                     list.push(nid);
                 }
             } else {
-                entries.push((key.to_string(), vec![nid]));
+                order.push(js_key.clone());
+                map.insert(js_key, vec![nid]);
             }
         };
         {
@@ -1420,24 +1507,31 @@ impl DocumentNamedHooks {
             }
         }
         let mut c = self.cache.borrow_mut();
-        c.0 = v_main;
-        c.1 = v_det;
-        c.2 = entries;
+        c.version = ver;
+        c.map = map;
+        c.order = order;
     }
 }
 
 impl HostHooks for DocumentNamedHooks {
     fn get(&self, rt: &mut Runtime, this: &Value, key: &PropertyKey) -> Result<Option<Value>, Value> {
-        let Some(s) = key.as_string() else { return Ok(None) };
-        if s.is_empty() || rt.fast_get_own_data(this, &s).is_some() {
+        let PropertyKey::String(js) = key else { return Ok(None) };
+        if js.as_slice().is_empty() {
             return Ok(None);
         }
         self.refresh();
         let found = {
             let c = self.cache.borrow();
-            c.2.iter().find(|(k, _)| k == &s).map(|(_, list)| (list.len(), list.first().copied()))
+            if c.map.is_empty() {
+                return Ok(None);
+            }
+            c.map.get(js).map(|list| (list.len(), list.first().copied()))
         };
         let Some((len, first)) = found else { return Ok(None) };
+        let s = js.to_rust_string();
+        if rt.fast_get_own_data(this, &s).is_some() {
+            return Ok(None);
+        }
         if len == 1 {
             let nid = first.unwrap();
             let is_iframe = self.state.dom.borrow().element(nid).is_some_and(|e| e.is_html("iframe"));
@@ -1452,25 +1546,30 @@ impl HostHooks for DocumentNamedHooks {
             return Ok(Some(el));
         }
         let f = rt.rooted(self.named_collection_fn);
-        let col = rt.call_value(&f, &Value::Undefined, &[this.clone(), Value::str(&s)])?;
+        let col = rt.call_value(&f, &Value::Undefined, &[this.clone(), Value::String(js.clone())])?;
         Ok(Some(col))
     }
 
     fn has(&self, _rt: &mut Runtime, _this: &Value, key: &PropertyKey) -> bool {
-        let Some(s) = key.as_string() else { return false };
-        if s.is_empty() {
+        let PropertyKey::String(js) = key else { return false };
+        if js.as_slice().is_empty() {
             return false;
         }
         self.refresh();
-        self.cache.borrow().2.iter().any(|(k, _)| k == &s)
+        let c = self.cache.borrow();
+        !c.map.is_empty() && c.map.contains_key(js)
     }
 
     fn own_keys(&self, rt: &mut Runtime, this: &Value) -> Vec<PropertyKey> {
         self.refresh();
         let c = self.cache.borrow();
-        c.2.iter()
-            .filter(|(k, _)| rt.fast_get_own_data(this, k).is_none())
-            .map(|(k, _)| PropertyKey::String(JsStr::new(k)))
+        if c.order.is_empty() {
+            return Vec::new();
+        }
+        c.order
+            .iter()
+            .filter(|k| rt.fast_get_own_data(this, &k.to_rust_string()).is_none())
+            .map(|k| PropertyKey::String(k.clone()))
             .collect()
     }
 }
@@ -2027,6 +2126,9 @@ fn install_dom_fast_paths(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) 
                                                     empty_changed,
                                                 );
                                             } else {
+                                                if !is_comment && !is_text && super::subtree_has_doc_named_tag(&dom, child_id) {
+                                                    st_rc.bump_detached_named_items();
+                                                }
                                                 st_rc.bump_tree_only();
                                                 st_rc.touch_detached();
                                             }
@@ -2444,7 +2546,7 @@ fn install_dom_fast_paths(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) 
                     doc_id: slop_html::Document::ROOT,
                     wrap_ctx: wrap_ctx.clone(),
                     named_collection_fn: doc_named_collection_root,
-                    cache: RefCell::new((u64::MAX, u64::MAX, Vec::new())),
+                    cache: RefCell::new(DocumentNamedCache::new()),
                 }),
             );
             let st_dh = st_install.clone();
@@ -2460,7 +2562,7 @@ fn install_dom_fast_paths(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) 
                             doc_id: *id_f as NodeId,
                             wrap_ctx: wc_dh.clone(),
                             named_collection_fn: doc_named_collection_root,
-                            cache: RefCell::new((u64::MAX, u64::MAX, Vec::new())),
+                            cache: RefCell::new(DocumentNamedCache::new()),
                         }),
                     );
                 }
