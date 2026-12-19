@@ -559,7 +559,7 @@ impl<'b> crate::Engine<'_, 'b> {
         let mut outer_stack = None;
         if emit {
             self.items.push(crate::DisplayItem::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, color: 0, alpha: 0, node: None });
-            self.items.push(crate::DisplayItem::Backgrounds { paint: [0.0; 4], area: [0.0; 4], radii: [0.0; 4], layers: Default::default(), opacity: 1.0, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
+            self.items.push(crate::DisplayItem::Backgrounds { paint: [0.0; 4], area: [0.0; 4], radii: [0.0; 4], layers: Default::default(), opacity: 1.0, node: u32::MAX, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
             layer_at = self.items.len();
             let z = s.z_index.unwrap_or(0);
             self.items.push(crate::DisplayItem::PushLayer { z, order, transform: None, escapes: false, context: true, fixed: false });
@@ -625,7 +625,7 @@ impl<'b> crate::Engine<'_, 'b> {
         }
         if let Some(i) = images {
             let taken = std::mem::replace(&mut self.items[i], crate::DisplayItem::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, color: 0, alpha: 0, node: None });
-            if let crate::DisplayItem::Backgrounds { paint, area, radii, layers, opacity, mask, edges, .. } = taken {
+            if let crate::DisplayItem::Backgrounds { paint, area, radii, layers, opacity, node, mask, edges, .. } = taken {
                 // Border and padding widths, side by side in the parent's terms.
                 let dirs = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
                 let mut turned_edges = [[0.0; 4]; 2];
@@ -638,7 +638,7 @@ impl<'b> crate::Engine<'_, 'b> {
                     }
                 }
                 let (paint, area) = (turn_rect(paint), turn_rect(area));
-                self.items[bg_slot + 1] = crate::DisplayItem::Backgrounds { paint, area, radii, layers, opacity, items: Vec::new(), mask, edges: turned_edges };
+                self.items[bg_slot + 1] = crate::DisplayItem::Backgrounds { paint, area, radii, layers, opacity, node, items: Vec::new(), mask, edges: turned_edges };
                 self.refill_backgrounds(bg_slot + 1, paint, area, radii);
             }
         }
@@ -677,6 +677,7 @@ impl<'b> crate::Engine<'_, 'b> {
                         radii: [0.0; 4],
                         layers: Default::default(),
                         opacity: 1.0,
+                        node: u32::MAX,
                         items: vec![crate::DisplayItem::PushTransform(Box::new(crate::Transform { node: None, owner: None, bounds: phys, origin: [x0, y0], matrix: back, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None })), image, crate::DisplayItem::PopTransform],
                         mask: None,
                         edges: [[0.0; 4]; 2],

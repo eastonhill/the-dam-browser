@@ -6018,8 +6018,11 @@ fn prepare_plane_3d(
     }
     // Project the 4 corners of the padded source rect through m_doc, clipping at W >= 1e-3.
     let (sx0, sy0, sx1, sy1) = (bx_raw - pad, by_raw - pad, bx_raw + bw + pad, by_raw + bh + pad);
-    let (cx0, cy0, cw, ch) = canvas.clip();
+    let (cx0, cy0, cw, ch) = intersect(canvas.clip(), canvas.limit());
     let (cx0, cy0, cx1, cy1) = (clip.0.max(cx0), clip.1.max(cy0), (clip.0 + clip.2).min(cx0 + cw), (clip.1 + clip.3).min(cy0 + ch));
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return None;
+    }
     let (x0, y0, x1, y1, _) = project_plane_bounds_clipped(&m_doc, sx0, sy0, sx1, sy1, scroll_x, scroll_y, scale, top, cx0, cy0, cx1, cy1)?;
 
     let has_blur = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|op| matches!(op, slop_style::FilterOp::Blur(b) if *b > 0.0)));
@@ -6880,8 +6883,11 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     let (tx_dev, ty_dev) = (t.translate[0] * scale, t.translate[1] * scale);
     let map = |x: f32, y: f32| (ox + tx_dev + m_a * (x - ox) + m_c * (y - oy), oy + ty_dev + m_b * (x - ox) + m_d * (y - oy));
     let corners = [map(sx0, sy0), map(sx0 + w as f32, sy0), map(sx0, sy0 + h as f32), map(sx0 + w as f32, sy0 + h as f32)];
-    let (cx0, cy0, cw, ch) = canvas.clip();
+    let (cx0, cy0, cw, ch) = intersect(canvas.clip(), canvas.limit());
     let (cx0, cy0, cx1, cy1) = (clip.0.max(cx0), clip.1.max(cy0), (clip.0 + clip.2).min(cx0 + cw), (clip.1 + clip.3).min(cy0 + ch));
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
     let x0 = (corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min).floor() as i32).max(cx0);
     let x1 = (corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(cx1);
     let y0 = (corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min).floor() as i32).max(cy0);

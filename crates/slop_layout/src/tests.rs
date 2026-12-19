@@ -5120,3 +5120,108 @@ fn fixed_img_placeholder_patch_matches_full_layout_object_fit_cover() {
         "placeholder fill must be cleared after image loads"
     );
 }
+
+#[test]
+fn try_update_paint_only_patches_css_gradient_and_leaf_text_color_in_place() {
+    let html = r#"<style>
+      body { margin: 0; }
+      .gauge { width: 54px; height: 54px; border-radius: 50%; background: conic-gradient(rgb(40, 120, 240) 30%, #1c273b 0); }
+      .gauge.hot { background: conic-gradient(rgb(240, 80, 40) 75%, #1c273b 0); }
+      .gauge.sized { background: conic-gradient(rgb(240, 80, 40) 75%, #1c273b 0); background-size: 20px 20px; }
+      .up { color: rgb(46, 204, 113); font-size: 12px; }
+      .dn { color: rgb(255, 92, 108); font-size: 12px; }
+    </style>
+    <div id="g" class="gauge"></div>
+    <span id="v" class="up">123.45</span>"#;
+    let mut doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let old_styles = slop_style::style_document(&doc, &sheets, &env);
+    let mut patched = layout_with(&doc, &old_styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let g = node_of(&doc, "g");
+    let v = node_of(&doc, "v");
+    let mut old_sub = HashMap::new();
+    old_sub.insert(g, old_styles.get(g).and_then(|s| s.clone()));
+    old_sub.insert(v, old_styles.get(v).and_then(|s| s.clone()));
+
+    doc.set_attribute(g, "class", "gauge hot");
+    doc.set_attribute(v, "class", "dn");
+    let new_styles = slop_style::style_document(&doc, &sheets, &env);
+    let roots = [g | slop_style::SHALLOW_ROOT, v | slop_style::SHALLOW_ROOT];
+    let dmg = patched
+        .try_update_paint_with_damage(&doc, &roots, &old_sub, &new_styles, false)
+        .expect("gradient + leaf text color update must patch in place");
+    assert!(dmg.any_item_changed);
+    assert!(dmg.mutated_nodes.contains(&g));
+    assert!(dmg.mutated_nodes.contains(&v));
+
+    // Verify gradient and text color match a fresh full layout.
+    let reference = layout_with(&doc, &new_styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    let bg_grad = |lr: &LayoutResult| {
+        lr.items.iter().find_map(|it| match it {
+            DisplayItem::Backgrounds { node, items, .. } if *node == g as u32 => items.iter().find_map(|sub| match sub {
+                DisplayItem::Gradient { gradient, .. } => Some(gradient.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+    };
+    assert_eq!(bg_grad(&patched), bg_grad(&reference));
+    let txt_col = |lr: &LayoutResult| {
+        lr.items.iter().find_map(|it| match it {
+            DisplayItem::Text { text, color, .. } if text == "123.45" => Some(*color),
+            _ => None,
+        })
+    };
+    assert_eq!(txt_col(&patched), txt_col(&reference));
+
+    // Structural background-size change must fall back cleanly with Err.
+    let mut old_sub2 = HashMap::new();
+    old_sub2.insert(g, new_styles.get(g).and_then(|s| s.clone()));
+    doc.set_attribute(g, "class", "gauge sized");
+    let sized_styles = slop_style::style_document(&doc, &sheets, &env);
+    assert!(patched.try_update_paint_with_damage(&doc, &[g | slop_style::SHALLOW_ROOT], &old_sub2, &sized_styles, false).is_err());
+}
+
+#[test]
+fn try_update_hit_transforms_patches_2d_translate_without_items() {
+    let html = r#"<style>
+      body { margin: 0; }
+      #box { width: 80px; height: 40px; will-change: transform; transform: translate3d(0, 10px, 0); }
+    </style>
+    <div id="box"></div>"#;
+    let mut doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let old_styles = slop_style::style_document(&doc, &sheets, &env);
+    let mut hit_only = layout_with(&doc, &old_styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    // Script thread strips display items from hit_layout.
+    hit_only.items.clear();
+
+    let id = node_of(&doc, "box");
+    let mut old_sub = HashMap::new();
+    old_sub.insert(id, old_styles.get(id).and_then(|s| s.clone()));
+    doc.set_attribute(id, "style", "transform: translate3d(0, 35px, 0)");
+    let new_styles = slop_style::style_document(&doc, &sheets, &env);
+
+    let updated = hit_only
+        .try_update_hit_transforms(&doc, &[id | slop_style::SHALLOW_ROOT], &old_sub, &new_styles)
+        .expect("2D translate on will-change: transform must patch hit_layout in place");
+    assert!(updated);
+
+    let reference = layout_with(&doc, &new_styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    let pb = hit_only.boxes.iter().find(|b| b.node == id).unwrap().transformed_border_box();
+    let rb = reference.boxes.iter().find(|b| b.node == id).unwrap().transformed_border_box();
+    assert!((pb[0] - rb[0]).abs() < 0.01 && (pb[1] - rb[1]).abs() < 0.01 && (pb[2] - rb[2]).abs() < 0.01 && (pb[3] - rb[3]).abs() < 0.01, "patched={pb:?} ref={rb:?}");
+}

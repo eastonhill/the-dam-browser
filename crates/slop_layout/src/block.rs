@@ -1026,7 +1026,7 @@ impl<'b> Engine<'_, 'b> {
             std::sync::Arc::new(s.background.iter().filter(|l| !l.local).cloned().collect())
         };
         let images = if emit && s.visible && !hide_empty_cell && (!outer_bg_layers.is_empty() || mask.is_some()) {
-            self.items.push(DisplayItem::Backgrounds { paint: [0.0; 4], area: [0.0; 4], radii: [0.0; 4], layers: outer_bg_layers, opacity: s.paint_opacity, items: Vec::new(), mask, edges: [bw, pad] });
+            self.items.push(DisplayItem::Backgrounds { paint: [0.0; 4], area: [0.0; 4], radii: [0.0; 4], layers: outer_bg_layers, opacity: s.paint_opacity, node: b.node.map_or(u32::MAX, |n| n as u32), items: Vec::new(), mask, edges: [bw, pad] });
             Some(self.items.len() - 1)
         } else {
             None
@@ -2098,6 +2098,7 @@ impl<'b> Engine<'_, 'b> {
                         radii: [0.0; 4],
                         layers: std::sync::Arc::new(local_layers),
                         opacity: s.paint_opacity,
+                        node: u32::MAX,
                         items: Vec::new(),
                         mask: None,
                         edges: [bw, pad],
@@ -2192,6 +2193,7 @@ impl<'b> Engine<'_, 'b> {
                         radii: [0.0; 4],
                         layers: std::sync::Arc::new(local_layers),
                         opacity: s.paint_opacity,
+                        node: u32::MAX,
                         items: Vec::new(),
                         mask: None,
                         edges: [bw, pad],

@@ -1792,7 +1792,8 @@ fn install_dom_fast_paths(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) 
     });
 
     let f_set = flags.clone();
-    let set_flags_fn = rt.new_function("setDomFlags", 5, move |rt, _this, args| {
+    let st_geo = state.clone();
+    let set_flags_fn = rt.new_function("setDomFlags", 6, move |rt, _this, args| {
         let slow = args.first().is_some_and(|v| rt.to_bool(v));
         if args.first().is_some() {
             f_set.dom_slow.set(slow);
@@ -1810,6 +1811,13 @@ fn install_dom_fast_paths(rt: &mut Runtime, dom_obj: &Value, state: &Rc<State>) 
         }
         if let Some(v) = args.get(4) {
             f_set.has_other_docs.set(rt.to_bool(v));
+        }
+        if let Some(v) = args.get(5) {
+            let active = rt.to_bool(v);
+            st_geo.has_geo.set(active);
+            if !active {
+                st_geo.geo_dirty.set(false);
+            }
         }
         Ok(Value::Undefined)
     });

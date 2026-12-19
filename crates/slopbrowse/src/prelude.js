@@ -1562,9 +1562,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // hasTopLayer: popovers showing or dialogs open, whose removing steps must run.
   let hasCE = 0, hasMO = 0, hasRanges = 0, hasGeo = 0, hasPendingScripts = 0, hasTopLayer = 0, hasShadow = 0, hasOtherDocs = 0, hasTrustedTypes = 0, hasNodeIterators = 0, domSlowNoDocs = 0, domSlow = 0;
   function syncDomSlow() {
-    domSlowNoDocs = hasMO | hasCE | hasRanges | hasGeo | hasTopLayer | hasShadow | hasTrustedTypes | hasNodeIterators;
+    domSlowNoDocs = hasMO | hasCE | hasRanges | hasTopLayer | hasShadow | hasTrustedTypes | hasNodeIterators;
     domSlow = domSlowNoDocs | hasOtherDocs;
-    dom.setDomFlags(domSlow, hasCE, hasPendingScripts, domSlowNoDocs, hasOtherDocs);
+    dom.setDomFlags(domSlow, hasCE, hasPendingScripts, domSlowNoDocs, hasOtherDocs, hasGeo);
   }
   // Slot change signalling (DOM §4.2.2.3): microtask-coalesced `slotchange`
   // events whenever a shadow root's `<slot>` assigned nodes change.
@@ -3876,7 +3876,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (el._kind === 1 && (!domSlowNoDocs || (!(hasMO | hasTopLayer | hasTrustedTypes | hasScopedCE) && (!hasCeObservedAttrs || el._ce !== 'custom') && (value !== null || !attrNodes.has(el))))) {
       const c0 = n.charCodeAt(0);
       if (n === 'class' || (n.length > 5 && ((c0 === 100 && n.charCodeAt(4) === 45 && n.startsWith('data-')) || (c0 === 97 && n.charCodeAt(4) === 45 && n.startsWith('aria-') && !(ariaRefAttrMap && ariaRefAttrMap.has(n)))))) {
-        if (hasGeo) scheduleGeometryCheck();
+        if (hasGeo && hasShadow) scheduleGeometryCheck();
         schedulePaintCheck();
         if (value === null) dom.removeAttr(el._id, n); else dom.setAttr(el._id, n, value);
         return;
@@ -4157,7 +4157,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           if (!movingNode && focusedElement && focusedElement._id !== this._id && isInclusiveDescendantId(focusedElement._id, this._id)) {
             clearFocusForFixup();
           }
-          if (hasGeo) scheduleGeometryCheck();
+          if (hasGeo && hasShadow) scheduleGeometryCheck();
           dom.setTextContent(this._id, value);
           if (hasPendingScripts) prepareScripts();
         } else {
@@ -4194,7 +4194,6 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         if (!(hasMO | hasRanges | hasTopLayer | hasTrustedTypes | hasScopedCE) && !hasSlotChangeListener && !nodeIterators.size && dom.parent(child._id) == null && (!hasOtherDocs || ownerDocOfId(this._id) === ownerDocOfId(child._id))) {
           const root = dom.rootOf(this._id);
           if (root !== 0 && root !== child._id && dom.kind(root) !== 9) {
-            if (hasGeo) scheduleGeometryCheck();
             dom.insertBefore(this._id, child._id, null);
             if (this._localName === 'video' || this._localName === 'audio') mediaChildrenChanged(this._id);
             return child;
@@ -4233,7 +4232,6 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           if (!(hasMO | hasRanges | hasTopLayer | hasTrustedTypes | hasScopedCE) && !hasSlotChangeListener && !nodeIterators.size && dom.parent(child._id) == null && (!hasOtherDocs || ownerDocOfId(this._id) === ownerDocOfId(child._id))) {
             const root = dom.rootOf(this._id);
             if (root !== 0 && root !== child._id && dom.kind(root) !== 9) {
-              if (hasGeo) scheduleGeometryCheck();
               dom.insertBefore(this._id, child._id, refId);
               if (this._localName === 'video' || this._localName === 'audio') mediaChildrenChanged(this._id);
               return child;
@@ -18683,6 +18681,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }, 0, [], false);
     // HTML "Update the rendering" steps 13-14: ResizeObserver then IntersectionObserver.
     if (geometryObservers.size) {
+      if (host.takeGeoDirty()) geometryDirty = true;
       const geoCost = host.layoutCost();
       const geoGap = host.now() - lastGeoRun;
       let forceGeo = false;
@@ -26982,6 +26981,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     runningGeometryObservers = true;
     geometryDirty = false;
+    host.takeGeoDirty();
     lastGeoRun = host.now();
     obsCache = {
       rect: new Map(),

@@ -89,7 +89,7 @@ pub enum DisplayItem {
     /// only through the mask's alpha.
     /// `edges`: the box's border and padding widths (top, right, bottom,
     /// left), for layers whose origin or clip is not the padding box.
-    Backgrounds { paint: [f32; 4], area: [f32; 4], radii: [f32; 4], layers: Arc<Vec<BgLayer>>, opacity: f32, items: Vec<DisplayItem>, mask: Option<Box<MaskFill>>, edges: [[f32; 4]; 2] },
+    Backgrounds { paint: [f32; 4], area: [f32; 4], radii: [f32; 4], layers: Arc<Vec<BgLayer>>, opacity: f32, node: u32, items: Vec<DisplayItem>, mask: Option<Box<MaskFill>>, edges: [[f32; 4]; 2] },
     /// Everything up to the matching `PopClip` is clipped to this rectangle.
     /// Non-zero `radii` `[tl, tr, br, bl]` apply an analytical rounded clip
     /// (for `overflow: hidden` + `border-radius`).
@@ -625,6 +625,208 @@ impl HitLayout {
             }
         }
     }
+
+    /// Update `HitTransform` chains in place on a renderer-supplied
+    /// `HitLayout` when a subtree restyle only changed paint-only properties
+    /// and/or 2D transforms.
+    pub fn try_update_hit_transforms(
+        &mut self,
+        doc: &Document,
+        roots: &[NodeId],
+        old_styles: &HashMap<NodeId, Option<Rc<ComputedStyle>>>,
+        new_styles: &StyleMap,
+    ) -> Result<bool, &'static str> {
+        try_update_hit_transforms_in(
+            &mut self.boxes,
+            &mut self.links,
+            &mut self.fixed_boxes,
+            &mut self.fixed_links,
+            doc,
+            roots,
+            old_styles,
+            new_styles,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_update_hit_transforms_in(
+    boxes: &mut [LinkArea],
+    links: &mut [LinkArea],
+    fixed_boxes: &mut [LinkArea],
+    fixed_links: &mut [LinkArea],
+    doc: &Document,
+    roots: &[NodeId],
+    old_styles: &HashMap<NodeId, Option<Rc<ComputedStyle>>>,
+    new_styles: &StyleMap,
+) -> Result<bool, &'static str> {
+    let mut tf_nodes: HashMap<NodeId, (&ComputedStyle, bool)> = HashMap::new();
+    for &raw_root in roots {
+        let shallow = raw_root & slop_style::SHALLOW_ROOT != 0;
+        let root = raw_root & !slop_style::SHALLOW_ROOT;
+        if root >= doc.nodes.len() {
+            return Err("root_out_of_bounds");
+        }
+        if shallow {
+            let old_rc = old_styles.get(&root).and_then(|s| s.as_ref());
+            let new_rc = new_styles.get(root).and_then(|s| s.as_ref());
+            if match (old_rc, new_rc) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b) || **a == **b,
+                _ => false,
+            } {
+                continue;
+            }
+            if doc.shadow_root(root).is_some() || doc.children(root).iter().any(|&c| doc.element(c).is_some()) {
+                let pruned = doc.shadow_root(root).is_none()
+                    && !doc.element(root).is_some_and(|e| e.is_html("slot"))
+                    && match (old_rc, new_rc) {
+                        (Some(old), Some(new)) => {
+                            old.inherited_for_children_eq(new)
+                                && doc.children(root).iter().all(|&c| {
+                                    doc.element(c).is_none()
+                                        || new_styles.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                                })
+                        }
+                        _ => false,
+                    };
+                if !pruned {
+                    return Err("shallow_changed_with_children");
+                }
+            }
+        }
+        let iter: Box<dyn Iterator<Item = NodeId> + '_> = if shallow {
+            Box::new(std::iter::once(root))
+        } else {
+            Box::new(std::iter::once(root).chain(doc.composed_descendants(root)))
+        };
+        for n in iter {
+            let old = old_styles.get(&n).and_then(|s| s.as_deref());
+            let new = new_styles.get(n).and_then(|s| s.as_deref());
+            match (old, new) {
+                (None, None) => continue,
+                (Some(o), Some(nw)) => {
+                    if !o.layout_eq_ignoring_2d_transform(nw) {
+                        return Err("layout_eq_diff");
+                    }
+                    let tf_changed = o.transform != nw.transform
+                        || o.transform_prop_ops != nw.transform_prop_ops
+                        || o.combined_transform_ops != nw.combined_transform_ops
+                        || o.translate != nw.translate
+                        || o.own_translate != nw.own_translate
+                        || o.own_scale != nw.own_scale
+                        || o.own_rotate != nw.own_rotate;
+                    if tf_changed {
+                        let unbaked = (o.compositor_transform && nw.compositor_transform)
+                            || (o.will_change_transform && nw.will_change_transform);
+                        let tl_changed = o.translate != nw.translate || o.own_translate != nw.own_translate;
+                        if o.transform_3d.is_some()
+                            || nw.transform_3d.is_some()
+                            || o.preserve_3d
+                            || nw.preserve_3d
+                            || o.motion.is_some()
+                            || nw.motion.is_some()
+                            || (!unbaked && o.has_transform() != nw.has_transform())
+                            || o.transform_origin != nw.transform_origin
+                            || o.transform_origin_z != nw.transform_origin_z
+                            || o.transform_box != nw.transform_box
+                            || nw.transform_box.uses_content_box()
+                            || o.perspective.is_some()
+                            || nw.perspective.is_some()
+                            || o.backface_hidden != nw.backface_hidden
+                        {
+                            return Err("tf_structure_or_3d");
+                        }
+                        if tl_changed && !unbaked {
+                            return Err("tf_baked_translate");
+                        }
+                        let mut anc = doc.parent(n);
+                        while let Some(p) = anc {
+                            if new_styles.get(p).and_then(Option::as_ref).is_some_and(|ps| ps.perspective.is_some()) {
+                                return Err("tf_ancestor_perspective");
+                            }
+                            anc = doc.parent(p);
+                        }
+                        tf_nodes.insert(n, (nw, unbaked));
+                    }
+                }
+                _ => return Err("node_style_presence_changed"),
+            }
+        }
+    }
+    if tf_nodes.is_empty() {
+        return Ok(false);
+    }
+    if anchor::any(doc, new_styles) {
+        return Err("tf_anchor_geometry");
+    }
+    let mut new_locals: HashMap<NodeId, [f32; 16]> = HashMap::with_capacity(tf_nodes.len());
+    let mut seen_owner: HashMap<NodeId, bool> = HashMap::with_capacity(tf_nodes.len());
+    for areas in [&*boxes, &*fixed_boxes] {
+        for area in areas {
+            let Some(&(nw, unbaked)) = tf_nodes.get(&area.node) else { continue };
+            if seen_owner.insert(area.node, true).is_some() {
+                return Err("tf_fragmented");
+            }
+            let Some(ref ht) = area.transform else {
+                return Err("missing_hit_transform");
+            };
+            if ht.owner != Some(area.node) {
+                return Err("hit_transform_owner_mismatch");
+            }
+            let [bx, by, bw, bh] = [area.x, area.y, area.w, area.h];
+            let (new_m, new_tl) = match nw.resolve_transform_4x4(bw, bh) {
+                None => (
+                    nw.transform.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                    if unbaked {
+                        nw.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(bw), ty.resolve(bh)])
+                    } else {
+                        [0.0, 0.0]
+                    },
+                ),
+                Some(m) => {
+                    if !slop_style::is_matrix_2d(&m) {
+                        return Err("tf_resolved_3d");
+                    }
+                    if !unbaked && (m[12].abs() > 1e-4 || m[13].abs() > 1e-4) {
+                        return Err("tf_resolved_3d_or_translate");
+                    }
+                    ([m[0], m[1], m[4], m[5]], if unbaked { [m[12], m[13]] } else { [0.0, 0.0] })
+                }
+            };
+            let ox = bx + nw.transform_origin[0].resolve(bw);
+            let oy = by + nw.transform_origin[1].resolve(bh);
+            let local = [
+                new_m[0], new_m[1], 0.0, 0.0,
+                new_m[2], new_m[3], 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                new_tl[0], new_tl[1], 0.0, 1.0,
+            ];
+            let t_pos = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, ox, oy, 0.0, 1.0];
+            let t_neg = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -ox, -oy, 0.0, 1.0];
+            let after_m = slop_style::mul4(slop_style::mul4(t_pos, local), t_neg);
+            if after_m != ht.local {
+                new_locals.insert(area.node, after_m);
+            }
+        }
+    }
+    if seen_owner.len() != tf_nodes.len() {
+        return Err("missing_tf_box");
+    }
+    if new_locals.is_empty() {
+        return Ok(false);
+    }
+    let mut cache = HashMap::new();
+    for areas in [boxes, links, fixed_boxes, fixed_links] {
+        for area in areas {
+            let Some(t) = &area.transform else { continue };
+            let updated = t.updated(&new_locals, &mut cache);
+            if !Arc::ptr_eq(t, &updated) {
+                area.transform = Some(updated);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub struct LayoutResult {
@@ -1813,8 +2015,34 @@ impl LayoutResult {
     ) -> Result<PaintUpdateDamage, &'static str> {
         let mut changed: HashMap<NodeId, (Color, Color, f32, bool)> = HashMap::new();
         let mut border_nodes: HashMap<NodeId, ([(u32, u8); 4], bool)> = HashMap::new();
+        let mut bg_grad_nodes: HashMap<NodeId, &Arc<Vec<BgLayer>>> = HashMap::new();
+        let mut fg_text_candidates: Vec<(NodeId, u32, f32, u32, u8)> = Vec::new();
         let mut tf_nodes: HashMap<NodeId, (&ComputedStyle, bool)> = HashMap::new();
         let mut layer_op_nodes: HashMap<NodeId, f32> = HashMap::new();
+        fn bg_layers_gradient_only_diff(old: &[BgLayer], new: &[BgLayer]) -> bool {
+            if old.is_empty() || old.len() != new.len() {
+                return false;
+            }
+            old.iter().zip(new.iter()).all(|(ol, nl)| {
+                ol.clip != slop_style::background::BOX_TEXT
+                    && nl.clip != slop_style::background::BOX_TEXT
+                    && !ol.local
+                    && !nl.local
+                    && !ol.fixed
+                    && !nl.fixed
+                    && ol.resolution == nl.resolution
+                    && ol.size == nl.size
+                    && ol.position == nl.position
+                    && ol.repeat == nl.repeat
+                    && ol.fill == nl.fill
+                    && ol.origin == nl.origin
+                    && ol.clip == nl.clip
+                    && ol.composite == nl.composite
+                    && ol.blend_mode == nl.blend_mode
+                    && (ol.image == nl.image
+                        || matches!((&ol.image, &nl.image), (BgImage::Gradient(_), BgImage::Gradient(_))))
+            })
+        }
         for &raw_root in roots {
             let shallow = raw_root & slop_style::SHALLOW_ROOT != 0;
             let root = raw_root & !slop_style::SHALLOW_ROOT;
@@ -1834,7 +2062,7 @@ impl LayoutResult {
                 } {
                     continue;
                 }
-                if !doc.children(root).is_empty() {
+                if doc.shadow_root(root).is_some() || doc.children(root).iter().any(|&c| doc.element(c).is_some()) {
                     let pruned = doc.shadow_root(root).is_none()
                         && !doc.element(root).is_some_and(|e| e.is_html("slot"))
                         && match (old_rc, new_rc) {
@@ -1882,12 +2110,17 @@ impl LayoutResult {
                             || o.own_translate != nw.own_translate
                             || o.own_scale != nw.own_scale
                             || o.own_rotate != nw.own_rotate;
+                        let bg_layers_changed = o.background != nw.background;
+                        let bg_grad_only = bg_layers_changed
+                            && o.mask.is_empty()
+                            && nw.mask.is_empty()
+                            && bg_layers_gradient_only_diff(&o.background, &nw.background);
                         let complex_changed = o.visible != nw.visible
                             || o.border_radius != nw.border_radius
                             || o.corner_shape != nw.corner_shape
                             || o.border_image != nw.border_image
                             || o.box_shadow != nw.box_shadow
-                            || o.background != nw.background
+                            || (bg_layers_changed && !bg_grad_only)
                             || o.mask != nw.mask
                             || (o.backdrop_blur - nw.backdrop_blur).abs() > 1e-4
                             || o.backdrop_filter != nw.backdrop_filter
@@ -1943,17 +2176,41 @@ impl LayoutResult {
                                 return Err("layer_opacity_structure");
                             }
                         }
+                        if bg_grad_only {
+                            bg_grad_nodes.insert(n, &nw.background);
+                        }
                         if !bg_changed && !fg_changed && !op_changed && !border_changed {
                             continue;
                         }
                         if fg_changed || op_changed {
-                            // Text items are not tagged with NodeId; fall back if this
-                            // element directly owns visible text.
+                            // Text items are not tagged with NodeId; allow single-line leaf
+                            // text color updates when `!op_changed` and styling is simple.
                             let has_text = doc.children(n).iter().any(|&c| {
                                 matches!(&doc.node(c).data, slop_html::NodeData::Text(t) if t.bytes().any(|b| !b.is_ascii_whitespace()))
                             });
                             if has_text {
-                                return Err("has_text");
+                                let simple_fg_text = !op_changed
+                                    && fg_changed
+                                    && doc.children(n).len() == 1
+                                    && matches!(&doc.node(doc.children(n)[0]).data, slop_html::NodeData::Text(_))
+                                    && nw.visible
+                                    && nw.writing_mode == 0
+                                    && !nw.underline
+                                    && !nw.overline
+                                    && !nw.line_through
+                                    && nw.text_shadow.is_empty()
+                                    && matches!(nw.emphasis_style, slop_style::TextEmphasisStyle::None)
+                                    && !nw.has_transform()
+                                    && nw.transform_3d.is_none()
+                                    && !new_styles.before.contains_key(&n)
+                                    && !new_styles.after.contains_key(&n)
+                                    && !new_styles.first_letter.contains_key(&n)
+                                    && !new_styles.first_line.contains_key(&n);
+                                if simple_fg_text {
+                                    fg_text_candidates.push((n, rgb(o.color), o.font_size, rgb(nw.color), alpha(nw.color, nw.paint_opacity)));
+                                } else {
+                                    return Err("has_text");
+                                }
                             }
                         }
                         if op_changed {
@@ -1992,20 +2249,135 @@ impl LayoutResult {
                 }
             }
         }
-        if changed.is_empty() && border_nodes.is_empty() && tf_nodes.is_empty() && layer_op_nodes.is_empty() {
+        if changed.is_empty() && border_nodes.is_empty() && bg_grad_nodes.is_empty() && fg_text_candidates.is_empty() && tf_nodes.is_empty() && layer_op_nodes.is_empty() {
             return Ok(PaintUpdateDamage::default());
         }
-        // Verify before mutating that every node needing a visible background
-        // or border has a tagged item in `self.items`, and every 2D
-        // transform / layer-opacity node has a `PushLayer { transform: Some(tr) }` in `self.items`.
+        // Resolve each leaf text color update read-only before mutating any item.
+        // For batches (>8), index boxes and Text items once so resolution stays
+        // O(B + I + K log I) instead of O(K * (B + I)).
+        let mut fg_text_updates: Vec<(usize, NodeId, u32, u8)> = Vec::with_capacity(fg_text_candidates.len());
+        let fg_box_idx: Option<HashMap<NodeId, Option<(usize, bool)>>> = (fg_text_candidates.len() > 8).then(|| {
+            let mut m: HashMap<NodeId, Option<(usize, bool)>> = HashMap::with_capacity(self.boxes.len() + self.fixed_boxes.len());
+            for (i, b) in self.boxes.iter().enumerate() {
+                m.entry(b.node).and_modify(|v| *v = None).or_insert(Some((i, false)));
+            }
+            for (i, b) in self.fixed_boxes.iter().enumerate() {
+                m.entry(b.node).and_modify(|v| *v = None).or_insert(Some((i, true)));
+            }
+            m
+        });
+        let fg_text_idx: Option<Vec<(f32, usize, bool)>> = (fg_text_candidates.len() > 8).then(|| {
+            let mut v: Vec<(f32, usize, bool)> = Vec::new();
+            let mut fixed_depth = 0usize;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    DisplayItem::PushFixed => fixed_depth += 1,
+                    DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                    DisplayItem::Text { baseline, .. } => v.push((*baseline, idx, fixed_depth > 0)),
+                    _ => {}
+                }
+            }
+            v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        });
+        for &(el, old_rgb, font_size, new_rgb, new_a) in &fg_text_candidates {
+            let (bi, is_fixed) = if let Some(ref bm) = fg_box_idx {
+                match bm.get(&el) {
+                    Some(Some(pair)) => *pair,
+                    Some(None) => return Err("fg_text_multi_box"),
+                    None => return Err("fg_text_no_box"),
+                }
+            } else {
+                let mut box_match: Option<(usize, bool)> = None;
+                for (i, b) in self.boxes.iter().enumerate() {
+                    if b.node == el {
+                        if box_match.is_some() {
+                            return Err("fg_text_multi_box");
+                        }
+                        box_match = Some((i, false));
+                    }
+                }
+                for (i, b) in self.fixed_boxes.iter().enumerate() {
+                    if b.node == el {
+                        if box_match.is_some() {
+                            return Err("fg_text_multi_box");
+                        }
+                        box_match = Some((i, true));
+                    }
+                }
+                let Some(pair) = box_match else {
+                    return Err("fg_text_no_box");
+                };
+                pair
+            };
+            let area = if is_fixed { &self.fixed_boxes[bi] } else { &self.boxes[bi] };
+            let [bx, by, bw, bh] = area.unclipped;
+            if bw <= 0.0 || bh <= 0.0 {
+                return Err("fg_text_empty_box");
+            }
+            let mut text_idx: Option<usize> = None;
+            if let Some(ref ti) = fg_text_idx {
+                let start = ti.partition_point(|&(bl, _, _)| bl < by);
+                for &(bl, idx, item_fixed) in &ti[start..] {
+                    if bl > by + bh + 2.0 {
+                        break;
+                    }
+                    if item_fixed != is_fixed {
+                        continue;
+                    }
+                    if let DisplayItem::Text { x, size, color, .. } = &self.items[idx]
+                        && (*size - font_size).abs() < 0.01
+                        && *color == old_rgb
+                        && *x >= bx - 1.0
+                        && *x <= bx + bw + 1.0
+                    {
+                        if text_idx.is_some() {
+                            return Err("fg_text_multi_item");
+                        }
+                        text_idx = Some(idx);
+                    }
+                }
+            } else {
+                let mut fixed_depth = 0usize;
+                for (idx, item) in self.items.iter().enumerate() {
+                    match item {
+                        DisplayItem::PushFixed => fixed_depth += 1,
+                        DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                        DisplayItem::Text { x, baseline, size, color, .. }
+                            if (fixed_depth > 0) == is_fixed
+                                && (*size - font_size).abs() < 0.01
+                                && *color == old_rgb
+                                && *x >= bx - 1.0
+                                && *x <= bx + bw + 1.0
+                                && *baseline >= by
+                                && *baseline <= by + bh + 2.0 =>
+                        {
+                            if text_idx.is_some() {
+                                return Err("fg_text_multi_item");
+                            }
+                            text_idx = Some(idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some(tidx) = text_idx else {
+                return Err("fg_text_no_item");
+            };
+            fg_text_updates.push((tidx, el, new_rgb, new_a));
+        }
+        // Verify before mutating that every node needing a visible background,
+        // gradient background, or border has a tagged item in `self.items`,
+        // and every 2D transform / layer-opacity node has a transform layer.
         let mut need_bg_count = changed.values().filter(|v| v.3).count();
         let mut need_border_count = border_nodes.values().filter(|v| v.1).count();
         let mut resolved_tf: HashMap<NodeId, ([f32; 4], [f32; 2])> = HashMap::new();
         let mut found_layer_op: HashMap<NodeId, bool> = HashMap::new();
+        let mut found_bg_grad: HashMap<NodeId, bool> = HashMap::new();
         if !tf_nodes.is_empty() && anchor::any(doc, new_styles) {
             return Err("tf_anchor_geometry");
         }
-        if need_bg_count > 0 || need_border_count > 0 || !tf_nodes.is_empty() || !layer_op_nodes.is_empty() {
+        if need_bg_count > 0 || need_border_count > 0 || !bg_grad_nodes.is_empty() || !tf_nodes.is_empty() || !layer_op_nodes.is_empty() {
             let mut found_bg: HashMap<NodeId, bool> = HashMap::new();
             let mut found_border: HashMap<NodeId, bool> = HashMap::new();
             for item in &self.items {
@@ -2024,6 +2396,45 @@ impl LayoutResult {
                             && found_border.insert(*n, true).is_none()
                         {
                             need_border_count -= 1;
+                        }
+                    }
+                    DisplayItem::Backgrounds { node, layers, items: bg_items, mask, .. }
+                        if !bg_grad_nodes.is_empty() && *node != u32::MAX =>
+                    {
+                        let n = *node as NodeId;
+                        if let Some(&new_layers) = bg_grad_nodes.get(&n) {
+                            if mask.is_some() || layers.len() != new_layers.len() {
+                                return Err("bg_grad_mismatch");
+                            }
+                            if layers.len() > 1 {
+                                for (i, li) in layers.iter().enumerate() {
+                                    if let BgImage::Gradient(gi) = &li.image {
+                                        for lj in &layers[i + 1..] {
+                                            if let BgImage::Gradient(gj) = &lj.image && Arc::ptr_eq(gi, gj) {
+                                                return Err("bg_grad_dup_arc");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let mut any_grad = false;
+                            for bi in bg_items {
+                                if let DisplayItem::Gradient { gradient, .. } = bi {
+                                    let matched = layers.iter().zip(new_layers.iter()).any(|(ol, nl)| {
+                                        matches!(
+                                            (&ol.image, &nl.image),
+                                            (BgImage::Gradient(og), BgImage::Gradient(_)) if Arc::ptr_eq(gradient, og)
+                                        )
+                                    });
+                                    if !matched {
+                                        return Err("bg_grad_layer_miss");
+                                    }
+                                    any_grad = true;
+                                }
+                            }
+                            if any_grad {
+                                found_bg_grad.insert(n, true);
+                            }
                         }
                     }
                     DisplayItem::PushLayer { transform: Some(tr), .. }
@@ -2074,6 +2485,9 @@ impl LayoutResult {
             }
             if need_border_count > 0 {
                 return Err("missing_border_item");
+            }
+            if found_bg_grad.len() != bg_grad_nodes.len() {
+                return Err("missing_bg_grad_item");
             }
             if resolved_tf.len() != tf_nodes.len() {
                 return Err("missing_tf_layer");
@@ -2143,6 +2557,30 @@ impl LayoutResult {
                         }
                     }
                 }
+                DisplayItem::Backgrounds { node, layers, items: bg_items, mask: None, .. }
+                    if !bg_grad_nodes.is_empty() && *node != u32::MAX =>
+                {
+                    let n = *node as NodeId;
+                    if let Some(&new_layers) = bg_grad_nodes.get(&n) {
+                        for bi in bg_items.iter_mut() {
+                            if let DisplayItem::Gradient { gradient, .. } = bi
+                                && let Some((_, nl)) = layers.iter().zip(new_layers.iter()).find(|(ol, _)| {
+                                    matches!(&ol.image, BgImage::Gradient(og) if Arc::ptr_eq(gradient, og))
+                                })
+                                && let BgImage::Gradient(ng) = &nl.image
+                            {
+                                if !Arc::ptr_eq(gradient, ng) && **gradient != **ng {
+                                    *gradient = ng.clone();
+                                    any_item_changed = true;
+                                    if !mutated_nodes.contains(&n) {
+                                        mutated_nodes.push(n);
+                                    }
+                                }
+                            }
+                        }
+                        *layers = new_layers.clone();
+                    }
+                }
                 DisplayItem::Image { node, alpha: a, .. } => {
                     if let Some(&(_, _, op, _)) = changed.get(node) {
                         let new_a = (op * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -2170,6 +2608,18 @@ impl LayoutResult {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (tidx, el, new_rgb, new_a) in fg_text_updates {
+            if let DisplayItem::Text { color, alpha: a, .. } = &mut self.items[tidx]
+                && (*color != new_rgb || *a != new_a)
+            {
+                *color = new_rgb;
+                *a = new_a;
+                any_item_changed = true;
+                if !mutated_nodes.contains(&el) {
+                    mutated_nodes.push(el);
+                }
             }
         }
         if any_item_changed {
@@ -2222,6 +2672,32 @@ impl LayoutResult {
             transformed: Some(moved),
             any_item_changed,
         })
+    }
+
+    /// Update `HitTransform` chains in place on a display-list-stripped
+    /// `LayoutResult` (used by the script thread's `hit_layout`) when a subtree
+    /// restyle only changed paint-only properties and/or 2D transforms.
+    ///
+    /// Returns `Ok(true)` if any `HitTransform` changed, `Ok(false)` if all
+    /// changes were purely non-geometric paint updates, or `Err` if a full
+    /// layout is still required.
+    pub fn try_update_hit_transforms(
+        &mut self,
+        doc: &Document,
+        roots: &[NodeId],
+        old_styles: &HashMap<NodeId, Option<Rc<ComputedStyle>>>,
+        new_styles: &StyleMap,
+    ) -> Result<bool, &'static str> {
+        try_update_hit_transforms_in(
+            &mut self.boxes,
+            &mut self.links,
+            &mut self.fixed_boxes,
+            &mut self.fixed_links,
+            doc,
+            roots,
+            old_styles,
+            new_styles,
+        )
     }
 
     /// Attempt to patch single-line leaf `textContent` updates directly inside
@@ -2333,6 +2809,39 @@ impl LayoutResult {
         // Track updated horizontal intervals per parent/grandparent container
         // so multiple patched siblings in the same row cannot collide.
         let mut effective_spans: HashMap<NodeId, (f32, f32)> = HashMap::new();
+        // For batches (>8), index unique boxes, link nodes, and Text baselines
+        // once so resolution stays O(B + I + K log I) instead of O(K * (B + I)).
+        let batch_box_idx: Option<HashMap<NodeId, Option<(usize, bool)>>> = (dedup.len() > 8).then(|| {
+            let mut m: HashMap<NodeId, Option<(usize, bool)>> = HashMap::with_capacity(self.boxes.len() + self.fixed_boxes.len());
+            for (i, b) in self.boxes.iter().enumerate() {
+                m.entry(b.node).and_modify(|v| *v = None).or_insert(Some((i, false)));
+            }
+            for (i, b) in self.fixed_boxes.iter().enumerate() {
+                m.entry(b.node).and_modify(|v| *v = None).or_insert(Some((i, true)));
+            }
+            m
+        });
+        let batch_text_idx: Option<Vec<(f32, usize, bool)>> = (dedup.len() > 8).then(|| {
+            let mut v: Vec<(f32, usize, bool)> = Vec::new();
+            let mut fixed_depth = 0usize;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    DisplayItem::PushFixed => fixed_depth += 1,
+                    DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                    DisplayItem::Text { baseline, .. } => v.push((*baseline, idx, fixed_depth > 0)),
+                    _ => {}
+                }
+            }
+            v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        });
+        let lookup_unique_box = |n: NodeId| -> Option<(usize, bool)> {
+            if let Some(ref bm) = batch_box_idx {
+                bm.get(&n).and_then(|&v| v)
+            } else {
+                find_unique_box(&self.boxes, &self.fixed_boxes, n)
+            }
+        };
 
         for el in dedup {
             let Some(el_data) = doc.element(el) else {
@@ -2400,7 +2909,7 @@ impl LayoutResult {
                 return Err("complex_style");
             }
 
-            let Some((box_idx, is_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, el) else {
+            let Some((box_idx, is_fixed)) = lookup_unique_box(el) else {
                 return Err("no_unique_box");
             };
             let boxes_slice = if is_fixed { &self.fixed_boxes } else { &self.boxes };
@@ -2413,26 +2922,49 @@ impl LayoutResult {
 
             let want_color = rgb(s.color);
             let mut text_match: Option<(usize, f32, FontKey, f32, &str)> = None;
-            let mut fixed_depth = 0usize;
-            for (idx, item) in self.items.iter().enumerate() {
-                match item {
-                    DisplayItem::PushFixed => fixed_depth += 1,
-                    DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
-                    DisplayItem::Text { x, baseline, text, font, size, color, .. }
-                        if (fixed_depth > 0) == is_fixed
-                            && (*size - s.font_size).abs() < 0.01
-                            && *color == want_color
-                            && *x >= bx - 1.0
-                            && *x <= bx + bw + 1.0
-                            && *baseline >= by
-                            && *baseline <= by + bh + 2.0 =>
+            if let Some(ref ti) = batch_text_idx {
+                let start = ti.partition_point(|&(bl, _, _)| bl < by);
+                for &(bl, idx, item_fixed) in &ti[start..] {
+                    if bl > by + bh + 2.0 {
+                        break;
+                    }
+                    if item_fixed != is_fixed {
+                        continue;
+                    }
+                    if let DisplayItem::Text { x, text, font, size, color, .. } = &self.items[idx]
+                        && (*size - s.font_size).abs() < 0.01
+                        && *color == want_color
+                        && *x >= bx - 1.0
+                        && *x <= bx + bw + 1.0
                     {
                         if text_match.is_some() {
                             return Err("multiple_text_items");
                         }
                         text_match = Some((idx, *x, *font, *size, text.as_str()));
                     }
-                    _ => {}
+                }
+            } else {
+                let mut fixed_depth = 0usize;
+                for (idx, item) in self.items.iter().enumerate() {
+                    match item {
+                        DisplayItem::PushFixed => fixed_depth += 1,
+                        DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                        DisplayItem::Text { x, baseline, text, font, size, color, .. }
+                            if (fixed_depth > 0) == is_fixed
+                                && (*size - s.font_size).abs() < 0.01
+                                && *color == want_color
+                                && *x >= bx - 1.0
+                                && *x <= bx + bw + 1.0
+                                && *baseline >= by
+                                && *baseline <= by + bh + 2.0 =>
+                        {
+                            if text_match.is_some() {
+                                return Err("multiple_text_items");
+                            }
+                            text_match = Some((idx, *x, *font, *size, text.as_str()));
+                        }
+                        _ => {}
+                    }
                 }
             }
             let Some((text_idx, text_x, font, font_size, old_text)) = text_match else {
@@ -2455,10 +2987,24 @@ impl LayoutResult {
 
             let (new_bx, new_bw, new_text_x, parent_resize) =
                 if !s.width.is_auto() && !area.fragment && !s.overflow_scroll_container && new_w <= content_w + 0.5 {
-                    let tx = match s.text_align {
-                        slop_style::TextAlign::Left | slop_style::TextAlign::Start | slop_style::TextAlign::Justify => text_x,
-                        slop_style::TextAlign::Center | slop_style::TextAlign::WebkitCenter => content_x + (content_w - new_w) * 0.5,
-                        slop_style::TextAlign::Right | slop_style::TextAlign::End => content_x + content_w - new_w,
+                    let tx = if s.display == slop_style::Display::Grid {
+                        if s.justify_items == slop_style::Align::Center {
+                            content_x + (content_w - new_w) * 0.5
+                        } else {
+                            return Err("grid_align");
+                        }
+                    } else if s.display == slop_style::Display::Flex {
+                        if !s.flex_column && s.justify_content == slop_style::Justify::Center {
+                            content_x + (content_w - new_w) * 0.5
+                        } else {
+                            return Err("flex_align");
+                        }
+                    } else {
+                        match s.text_align {
+                            slop_style::TextAlign::Left | slop_style::TextAlign::Start | slop_style::TextAlign::Justify => text_x,
+                            slop_style::TextAlign::Center | slop_style::TextAlign::WebkitCenter => content_x + (content_w - new_w) * 0.5,
+                            slop_style::TextAlign::Right | slop_style::TextAlign::End => content_x + content_w - new_w,
+                        }
                     };
                     (bx, bw, tx, None)
                 } else {
@@ -2488,7 +3034,7 @@ impl LayoutResult {
                     {
                         return Err("complex_parent_style");
                     }
-                    let Some((p_box_idx, p_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, parent) else {
+                    let Some((p_box_idx, p_fixed)) = lookup_unique_box(parent) else {
                         return Err("no_parent_box");
                     };
                     if p_fixed != is_fixed {
@@ -2546,7 +3092,7 @@ impl LayoutResult {
                         let min_left = if let Some(prev) = prev_elem {
                             if let Some(&(_, prev_r)) = effective_spans.get(&prev) {
                                 prev_r + p_gap
-                            } else if let Some((pb_idx, pb_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, prev)
+                            } else if let Some((pb_idx, pb_fixed)) = lookup_unique_box(prev)
                                 && pb_fixed == is_fixed
                             {
                                 let pb = &boxes_slice[pb_idx].unclipped;
@@ -2601,7 +3147,7 @@ impl LayoutResult {
                             if !p_style.width.is_auto() {
                                 // Fixed-width parent box inside flex grandparent: `p_right` is already fixed.
                             } else if gp_row_flex && p_transparent {
-                                let Some((gp_box_idx, gp_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, gp) else {
+                                let Some((gp_box_idx, gp_fixed)) = lookup_unique_box(gp) else {
                                     return Err("no_gp_box");
                                 };
                                 if gp_fixed != is_fixed || gp_style.padding[1].has_percentage() {
@@ -2626,7 +3172,7 @@ impl LayoutResult {
                                 avail_right = if let Some(ns) = next_sib {
                                     if let Some(&(ns_l, _)) = effective_spans.get(&ns) {
                                         ns_l - gp_gap
-                                    } else if let Some((nb_idx, nb_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, ns)
+                                    } else if let Some((nb_idx, nb_fixed)) = lookup_unique_box(ns)
                                         && nb_fixed == is_fixed
                                     {
                                         boxes_slice[nb_idx].unclipped[0] - gp_gap
@@ -6228,7 +6774,7 @@ impl<'b> Engine<'_, 'b> {
                                     gradient: gradient.clone(),
                                     alpha: *alpha,
                                 },
-                                DisplayItem::Backgrounds { paint, area, radii, layers, opacity, items, mask, edges } => {
+                                DisplayItem::Backgrounds { paint, area, radii, layers, opacity, node, items, mask, edges } => {
                                     let dy = frag_y - sy0;
                                     let mut r = *radii;
                                     if !is_clone {
@@ -6258,6 +6804,7 @@ impl<'b> Engine<'_, 'b> {
                                         radii: r,
                                         layers: layers.clone(),
                                         opacity: *opacity,
+                                        node: *node,
                                         items: sub,
                                         mask: mask.clone(),
                                         edges: *edges,

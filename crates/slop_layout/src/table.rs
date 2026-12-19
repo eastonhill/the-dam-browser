@@ -1139,7 +1139,7 @@ impl<'b> Engine<'_, 'b> {
                                     bg.push((self.items.len(), 0.0, 0.0));
                                     image_layers.push((self.items.len(), layer));
                                     let paint = [cgx, y, cgw, 0.0];
-                                    self.items.push(DisplayItem::Backgrounds { paint, area: paint, radii: [0.0; 4], layers: s.background.clone(), opacity: s.paint_opacity, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
+                                    self.items.push(DisplayItem::Backgrounds { paint, area: paint, radii: [0.0; 4], layers: s.background.clone(), opacity: s.paint_opacity, node: u32::MAX, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
                                 }
                             }
                         }
@@ -1164,7 +1164,7 @@ impl<'b> Engine<'_, 'b> {
                             bg.push((self.items.len(), shift.0, shift.1));
                             image_layers.push((self.items.len(), layer));
                             let paint = [bg_x, y, bg_w, 0.0];
-                            self.items.push(DisplayItem::Backgrounds { paint, area: paint, radii: [0.0; 4], layers: s.background.clone(), opacity: s.paint_opacity, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
+                            self.items.push(DisplayItem::Backgrounds { paint, area: paint, radii: [0.0; 4], layers: s.background.clone(), opacity: s.paint_opacity, node: u32::MAX, items: Vec::new(), mask: None, edges: [[0.0; 4]; 2] });
                         }
                     }
                 }

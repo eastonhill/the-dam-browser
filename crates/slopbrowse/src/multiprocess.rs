@@ -3075,16 +3075,38 @@ impl RendererState {
                             let (sdx, sdy) = sticky_shift(box_idx, fixed);
                             add_box(rect, fixed, sdx, sdy);
                         }
+                        let box_by_node: Option<HashMap<NodeId, Vec<(usize, bool)>>> = (hints.paint_nodes.len() > 8).then(|| {
+                            let mut m: HashMap<NodeId, Vec<(usize, bool)>> = HashMap::with_capacity(old_layout.boxes.len() + old_layout.fixed_boxes.len());
+                            for (bi, b) in old_layout.boxes.iter().enumerate() {
+                                m.entry(b.node).or_default().push((bi, false));
+                            }
+                            for (bi, b) in old_layout.fixed_boxes.iter().enumerate() {
+                                m.entry(b.node).or_default().push((bi, true));
+                            }
+                            m
+                        });
                         for &node in &hints.paint_nodes {
                             let mut cur = Some(node);
                             let mut found = false;
                             while let Some(n) = cur {
-                                for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
-                                    for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
+                                if let Some(ref bm) = box_by_node {
+                                    if let Some(entries) = bm.get(&n) {
                                         found = true;
-                                        let (sdx, sdy) = sticky_shift(bi, fixed);
-                                        add_box(b.transformed_border_box(), fixed, sdx, sdy);
-                                        add_box(b.border_box(), fixed, sdx, sdy);
+                                        for &(bi, fixed) in entries {
+                                            let b = if fixed { &old_layout.fixed_boxes[bi] } else { &old_layout.boxes[bi] };
+                                            let (sdx, sdy) = sticky_shift(bi, fixed);
+                                            add_box(b.transformed_border_box(), fixed, sdx, sdy);
+                                            add_box(b.border_box(), fixed, sdx, sdy);
+                                        }
+                                    }
+                                } else {
+                                    for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
+                                        for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
+                                            found = true;
+                                            let (sdx, sdy) = sticky_shift(bi, fixed);
+                                            add_box(b.transformed_border_box(), fixed, sdx, sdy);
+                                            add_box(b.border_box(), fixed, sdx, sdy);
+                                        }
                                     }
                                 }
                                 if found {
@@ -3403,16 +3425,39 @@ impl RendererState {
                                 extend_damage(&mut dmg, (x0, y0, x1 - x0, y1 - y0));
                             }
                         };
+                        let dmg_node_count = damage.mutated_nodes.len() + hints.paint_nodes.len();
+                        let box_by_node: Option<HashMap<NodeId, Vec<(usize, bool)>>> = (dmg_node_count > 8).then(|| {
+                            let mut m: HashMap<NodeId, Vec<(usize, bool)>> = HashMap::with_capacity(old_layout.boxes.len() + old_layout.fixed_boxes.len());
+                            for (bi, b) in old_layout.boxes.iter().enumerate() {
+                                m.entry(b.node).or_default().push((bi, false));
+                            }
+                            for (bi, b) in old_layout.fixed_boxes.iter().enumerate() {
+                                m.entry(b.node).or_default().push((bi, true));
+                            }
+                            m
+                        });
                         for &node in damage.mutated_nodes.iter().chain(hints.paint_nodes.iter()) {
                             let mut cur = Some(node);
                             let mut found = false;
                             while let Some(n) = cur {
-                                for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
-                                    for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
+                                if let Some(ref bm) = box_by_node {
+                                    if let Some(entries) = bm.get(&n) {
                                         found = true;
-                                        let (sdx, sdy) = sticky_shift(bi, fixed);
-                                        add_box_shifted(b.transformed_border_box(), fixed, sdx, sdy);
-                                        add_box_shifted(b.border_box(), fixed, sdx, sdy);
+                                        for &(bi, fixed) in entries {
+                                            let b = if fixed { &old_layout.fixed_boxes[bi] } else { &old_layout.boxes[bi] };
+                                            let (sdx, sdy) = sticky_shift(bi, fixed);
+                                            add_box_shifted(b.transformed_border_box(), fixed, sdx, sdy);
+                                            add_box_shifted(b.border_box(), fixed, sdx, sdy);
+                                        }
+                                    }
+                                } else {
+                                    for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
+                                        for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
+                                            found = true;
+                                            let (sdx, sdy) = sticky_shift(bi, fixed);
+                                            add_box_shifted(b.transformed_border_box(), fixed, sdx, sdy);
+                                            add_box_shifted(b.border_box(), fixed, sdx, sdy);
+                                        }
                                     }
                                 }
                                 if found {

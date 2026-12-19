@@ -1494,14 +1494,14 @@ pub struct UiMutationHints {
     /// cache invalidation).
     pub paint_nodes: Vec<NodeId>,
     /// Leaf element nodes whose single non-empty `Text` child changed in place
-    /// (capped at 16; overflow promotes to `layout_needed = true`).
+    /// (capped at 512; overflow promotes to `layout_needed = true`).
     pub leaf_text_nodes: Vec<NodeId>,
 }
 
 impl UiMutationHints {
     pub fn push_paint_node(&mut self, node: NodeId) {
         if !self.paint_nodes.contains(&node) {
-            if self.paint_nodes.len() < 32 {
+            if self.paint_nodes.len() < 512 {
                 self.paint_nodes.push(node);
             } else {
                 self.layout_needed = true;
@@ -1511,7 +1511,7 @@ impl UiMutationHints {
 
     pub fn push_leaf_text(&mut self, node: NodeId) {
         if !self.leaf_text_nodes.contains(&node) {
-            if self.leaf_text_nodes.len() < 16 {
+            if self.leaf_text_nodes.len() < 512 {
                 self.leaf_text_nodes.push(node);
             } else {
                 self.layout_needed = true;
@@ -2143,6 +2143,8 @@ struct State {
     /// (excludes `touch_detached`), so inline-iframe DOM edits do not trigger
     /// redundant main-document hit-test/geometry relayouts.
     main_version: Cell<u64>,
+    pub(crate) has_geo: Cell<bool>,
+    pub(crate) geo_dirty: Cell<bool>,
     /// Counts mutations to detached trees (such as same-origin iframe
     /// documents) so main-document edits do not force inline iframe repaints.
     detached_version: Cell<u64>,
@@ -3120,6 +3122,9 @@ impl State {
     fn bump_main(&self) {
         self.version.set(self.version.get() + 1);
         self.main_version.set(self.main_version.get() + 1);
+        if self.has_geo.get() {
+            self.geo_dirty.set(true);
+        }
     }
 
     #[inline]
@@ -4520,8 +4525,9 @@ impl State {
         let dom = self.dom.borrow();
         let (width, height) = self.viewport.get();
         let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+        let use_remote_hit = !self.geometry_own.get() && self.renderer_hit_layout.borrow().is_some();
         let can_skip_layout = !self.layout_struct_dirty.get()
-            && self.hit_layout.borrow().is_some()
+            && (use_remote_hit || self.hit_layout.borrow().is_some())
             && self.canvas_images.borrow().len() == self.layout_canvas_images.get();
         let mut dirty = std::mem::replace(&mut *self.style_dirty.borrow_mut(), StyleDirty::Clean);
         let dirty_label = if debug_restyle() {
@@ -4557,6 +4563,39 @@ impl State {
             }
             (StyleDirty::Subtrees(roots), Some(mut cached)) => {
                 let prepared = self.prepared_sheets(&dom, &env);
+                let old_sub = if can_skip_layout
+                    && !(cq && containers.is_empty())
+                    && roots.len() <= 512
+                {
+                    let mut m = std::collections::HashMap::new();
+                    let mut count = 0usize;
+                    for &raw_r in &roots {
+                        let shallow = raw_r & slop_style::SHALLOW_ROOT != 0;
+                        let r = raw_r & !slop_style::SHALLOW_ROOT;
+                        if r >= dom.nodes.len() {
+                            count = usize::MAX;
+                            break;
+                        }
+                        if shallow {
+                            count += 1;
+                            m.insert(r, cached.get(r).and_then(|s| s.clone()));
+                        } else {
+                            for n in std::iter::once(r).chain(dom.composed_descendants(r)) {
+                                count += 1;
+                                if count > 512 {
+                                    break;
+                                }
+                                m.insert(n, cached.get(n).and_then(|s| s.clone()));
+                            }
+                        }
+                        if count > 512 {
+                            break;
+                        }
+                    }
+                    (count <= 512).then_some(m)
+                } else {
+                    None
+                };
                 let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
                 slop_css::selector::with_match_context(target, is_xml, || {
                     match with_page_style_env(fonts, || {
@@ -4567,7 +4606,37 @@ impl State {
                                 self.headless_anim_version.set(self.main_version.get());
                                 self.headless_anim_now.set(anims.now.to_bits());
                             }
-                            (cached, changed || !can_skip_layout || (cq && containers.is_empty()))
+                            let mut need_layout = changed || !can_skip_layout || (cq && containers.is_empty());
+                            if changed
+                                && can_skip_layout
+                                && !(cq && containers.is_empty())
+                                && let Some(old_sub) = old_sub.as_ref()
+                            {
+                                let patched = if use_remote_hit {
+                                    if let Some((ref mut rver, ref mut rhit)) = *self.renderer_hit_layout.borrow_mut() {
+                                        match rhit.try_update_hit_transforms(&dom, &roots, old_sub, &cached) {
+                                            Ok(tf_updated) => {
+                                                *rver = self.main_version.get();
+                                                Some(tf_updated)
+                                            }
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else if let Some(layout) = self.hit_layout.borrow_mut().as_mut() {
+                                    layout.try_update_hit_transforms(&dom, &roots, old_sub, &cached).ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(tf_updated) = patched {
+                                    if tf_updated {
+                                        self.transformed_bounds.take();
+                                    }
+                                    need_layout = false;
+                                }
+                            }
+                            (cached, need_layout)
                         }
                         None => {
                             if debug_restyle() {
@@ -4613,7 +4682,7 @@ impl State {
         }
         if !layout_needed {
             let cur_scroll = self.scroll.get();
-            if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
+            if self.geometry_own.get() && (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
                 if let Some(layout) = self.hit_layout.borrow().as_ref() {
                     *self.geometry.borrow_mut() = element_boxes(layout, cur_scroll);
                     self.layout_scroll.set(cur_scroll);
@@ -7785,6 +7854,8 @@ impl ScriptHost {
             ui_resources_dirty: Cell::new(0),
             version: Cell::new(0),
             main_version: Cell::new(0),
+            has_geo: Cell::new(false),
+            geo_dirty: Cell::new(false),
             detached_version: Cell::new(0),
             tree_version: Cell::new(0),
             id_version: Cell::new(0),
@@ -8505,6 +8576,9 @@ impl ScriptHost {
     fn flush_dirty_sheets(&mut self) {
         if self.state.cssom_dirty.replace(false) {
             self.call_global("__flushDirtySheets", &[]);
+        }
+        if self.state.geo_dirty.replace(false) {
+            self.call_global("__notifyGeometry", &[]);
         }
     }
 
@@ -20038,6 +20112,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
     });
     // Milliseconds the last layout for geometry took (to pace observers).
     native!("layoutCost", 0, |_rt, st, _args| Ok(Value::Number(st.last_layout.get().as_secs_f64() * 1000.0)));
+    native!("takeGeoDirty", 0, |_rt, st, _args| Ok(Value::Bool(st.geo_dirty.replace(false))));
     native!("scrollTo", 1, |rt, st, args| {
         let y = args.first().map_or(0.0, |v| rt.to_number(v));
         if y.is_finite() {
@@ -31760,6 +31835,96 @@ mod tests {
         assert_eq!(
             res.as_deref(),
             Some(r#"{"t_in":[true,50,50],"t_out":[false,0,0],"t_inset":[true,80,80],"t_fixed":[true,60,60],"t_contents":[true,100,100],"h0":[false,0,0],"recs2":0,"pendingAfterEval":false}"#)
+        );
+    }
+
+    #[test]
+    fn geometry_observer_notifies_without_disabling_dom_fast_paths() {
+        let html = r#"<div id="host"><div id="target" style="width:100px;height:40px"></div></div>"#;
+        let mut h = host(html);
+        h.eval_console(r#"
+            window.__roCount = 0;
+            window.__lastW = 0;
+            const t = document.getElementById('target');
+            const ro = new ResizeObserver(entries => {
+                for (const e of entries) {
+                    window.__roCount++;
+                    window.__lastW = Math.round(e.contentRect.width);
+                }
+            });
+            ro.observe(t);
+        "#);
+        assert!(h.state.has_geo.get(), "ResizeObserver should set has_geo");
+        h.run_until(Duration::from_millis(400), Duration::from_millis(60), &mut |h| {
+            h.eval_string("window.__roCount >= 1").as_deref() == Some("true")
+        });
+        assert_eq!(h.eval_string("window.__lastW").as_deref(), Some("100"));
+
+        // Detached fragment mutations must NOT set geo_dirty, while connected
+        // style/attribute updates via native fast paths MUST wake ResizeObserver.
+        h.state.geo_dirty.set(false);
+        h.eval_console(r#"
+            const frag = document.createDocumentFragment();
+            const d = document.createElement('div');
+            d.className = 'cell';
+            d.dataset.rowId = '7';
+            d.textContent = 'hello';
+            frag.appendChild(d);
+        "#);
+        assert!(!h.state.geo_dirty.get(), "detached DOM mutations must not dirty geometry");
+
+        h.eval_console("document.getElementById('target').style.width = '240px';");
+        h.run_until(Duration::from_millis(400), Duration::from_millis(60), &mut |h| {
+            h.eval_string("window.__lastW === 240").as_deref() == Some("true")
+        });
+        assert_eq!(h.eval_string("window.__lastW").as_deref(), Some("240"));
+    }
+
+    #[test]
+    fn ensure_geometry_skips_full_layout_for_2d_transform_updates() {
+        let css = "body { margin: 0; } #box { width: 80px; height: 40px; will-change: transform; transform: translate3d(0, 10px, 0); }";
+        let html = format!("<style>{css}</style><div id='box'></div>");
+        let mut h = host(&html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        let y0 = h.eval_string("Math.round(document.getElementById('box').getBoundingClientRect().top)");
+        assert_eq!(y0.as_deref(), Some("10"));
+        let layouts_before = h.state.layouts.get();
+
+        let y1 = h.eval_string(r#"
+            (() => {
+                const el = document.getElementById('box');
+                el.style.transform = 'translate3d(0, 42px, 0)';
+                return Math.round(el.getBoundingClientRect().top);
+            })()
+        "#);
+        assert_eq!(y1.as_deref(), Some("42"));
+        assert_eq!(
+            h.state.layouts.get(),
+            layouts_before,
+            "pure 2D translate on will-change: transform must update hit_layout without a full layout"
+        );
+
+        // Also exercise the multiprocess path where `renderer_hit_layout` is
+        // authoritative (`!geometry_own`) and `hit_layout` is absent.
+        let hit = h.state.hit_layout.borrow_mut().take().unwrap().hit_layout();
+        let boxes = h.state.geometry.borrow().clone();
+        let ver = h.state.version.get();
+        let nodes = h.state.dom.borrow().nodes.len();
+        h.set_geometry_versioned_with_hit(ver, nodes, boxes, Some(hit));
+        assert!(!h.state.geometry_own.get());
+        let layouts_remote_before = h.state.layouts.get();
+        let y2 = h.eval_string(r#"
+            (() => {
+                const el = document.getElementById('box');
+                el.style.transform = 'translate3d(0, 77px, 0)';
+                return Math.round(el.getBoundingClientRect().top);
+            })()
+        "#);
+        assert_eq!(y2.as_deref(), Some("77"));
+        assert_eq!(
+            h.state.layouts.get(),
+            layouts_remote_before,
+            "pure 2D translate must also update renderer_hit_layout in place without a full layout"
         );
     }
 }

@@ -3294,7 +3294,7 @@ impl<'b> Engine<'_, 'b> {
                     let radii = crate::radii(st, w, h);
                     let edges = [st.border_width, [pad(0), if ends { pad(1) } else { 0.0 }, pad(2), if starts { pad(3) } else { 0.0 }]];
                     let items = self.background_tiles(&st.background, paint, area, edges, radii, st.paint_opacity);
-                    self.items.push(DisplayItem::Backgrounds { paint, area, radii, layers: st.background.clone(), opacity: st.paint_opacity, items, mask: None, edges });
+                    self.items.push(DisplayItem::Backgrounds { paint, area, radii, layers: st.background.clone(), opacity: st.paint_opacity, node: u32::MAX, items, mask: None, edges });
                 }
                 self.borders(st, bx, top, w, h);
                 if style.outline.is_some() {
@@ -3496,7 +3496,7 @@ impl<'b> Engine<'_, 'b> {
                             let radii = crate::radii(style, w, h);
                             let edges = [bw, pad];
                             let items = self.background_tiles(&style.background, paint, area, edges, radii, style.paint_opacity);
-                            self.items.push(DisplayItem::Backgrounds { paint, area, radii, layers: style.background.clone(), opacity: style.paint_opacity, items, mask: None, edges });
+                            self.items.push(DisplayItem::Backgrounds { paint, area, radii, layers: style.background.clone(), opacity: style.paint_opacity, node: u32::MAX, items, mask: None, edges });
                         }
                         match &r.kind {
                             ReplacedKind::Image | ReplacedKind::Svg => {
