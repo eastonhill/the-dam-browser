@@ -145,44 +145,78 @@ fn has_rel_percent_v(st: &ComputedStyle) -> bool {
             || matches!(&st.bottom, Size::Len(l) if l.has_percentage()))
 }
 
-/// Whether any in-flow descendant of `box_` depends on its containing block's
-/// definite height (percentage `height`/`min-height`/`max-height` or relative
-/// percentage `top`/`bottom`).
-fn has_percent_height_descendant(box_: &BlockBox) -> bool {
+/// Whether `st` directly resolves any vertical size or offset against its
+/// containing block's definite height (`p.ch` / `p.quirks_ch`).
+fn style_depends_on_ch(st: &ComputedStyle) -> bool {
+    matches!(&st.height, Size::Len(l) if l.has_percentage() || l.calc_size_basis() == Some(slop_style::values::CalcSizeBasis::Stretch))
+        || matches!(&st.max_height, Size::Len(l) if l.has_percentage() || l.calc_size_basis() == Some(slop_style::values::CalcSizeBasis::Stretch))
+        || st.min_height.has_percentage()
+        || st.min_height.calc_size_basis() == Some(slop_style::values::CalcSizeBasis::Stretch)
+        || st.height_intrinsic == 5
+        || st.min_height_intrinsic == 5
+        || st.max_height_intrinsic == 5
+        || has_rel_percent_v(st)
+        || st.orthogonal != 0
+        || st.has_motion_path()
+}
+
+/// Whether any in-flow descendant of `box_` can actually observe `box_`'s
+/// definite height (`p.ch` / `p.quirks_ch` / stretched flex or grid sizing).
+///
+/// Per CSS 2.1 §10.5 (and `block.rs`), a real DOM `Kind::Block` element with
+/// `height: auto` does NOT forward `pct_h` to its children in standards mode,
+/// so recursing blindly through `height: auto` blocks causes false-positive
+/// full-page rewinds on deeply nested flex layouts (e.g. YouTube watch page).
+/// Recursion continues only where definite height actually propagates:
+/// anonymous `Kind::Block` wrappers (`block.rs` inline replaced forwarding),
+/// quirks-mode `Kind::Block` chains (WHATWG Quirks Mode §3.2), stretched or
+/// flexed items of a `Kind::Flex` container, and items of a `Kind::Grid`.
+fn has_percent_height_descendant(box_: &BlockBox, quirks: bool) -> bool {
+    if matches!(box_.kind, Kind::Flex) && box_.style.row_gap.has_percentage() {
+        return true;
+    }
     match &box_.content {
         Content::Blocks(children) => children.iter().any(|k| {
             if k.style.is_out_of_flow() {
                 return false;
             }
-            matches!(&k.style.height, Size::Len(l) if l.has_percentage())
-                || matches!(&k.style.max_height, Size::Len(l) if l.has_percentage())
-                || k.style.min_height.has_percentage()
-                || k.style.height_intrinsic == 5
-                || k.style.min_height_intrinsic == 5
-                || k.style.max_height_intrinsic == 5
-                || has_rel_percent_v(&k.style)
-                || (k.style.height.is_auto() && has_percent_height_descendant(k))
+            let (ks, _) = item_style(k);
+            if style_depends_on_ch(ks) || (!std::ptr::eq(ks, &*k.style) && style_depends_on_ch(&k.style)) {
+                return true;
+            }
+            if matches!(box_.kind, Kind::Flex)
+                && box_.style.flex_column
+                && (matches!(&ks.flex_basis, Size::Len(l) if l.has_percentage() || l.calc_size_basis() == Some(slop_style::values::CalcSizeBasis::Stretch))
+                    || ks.flex_basis_intrinsic == 5)
+            {
+                return true;
+            }
+            if !ks.height.is_auto() || !k.style.height.is_auto() {
+                return false;
+            }
+            let propagates = (k.node.is_none() && matches!(k.kind, Kind::Block))
+                || (quirks && matches!(k.kind, Kind::Block))
+                || match box_.kind {
+                    Kind::Flex if !box_.style.flex_column => {
+                        cross_align(&box_.style, ks) == Align::Stretch
+                            && !ks.margin[0].is_auto()
+                            && !ks.margin[2].is_auto()
+                    }
+                    Kind::Flex => ks.flex_grow > 0.0 || ks.flex_shrink > 0.0,
+                    Kind::Grid => true,
+                    _ => false,
+                };
+            propagates && has_percent_height_descendant(k, quirks)
         }),
         Content::Inline(items) => items.iter().any(|i| match i {
-            Item::Replaced(r) => {
-                matches!(&r.style.height, Size::Len(l) if l.has_percentage())
-                    || matches!(&r.style.max_height, Size::Len(l) if l.has_percentage())
-                    || r.style.min_height.has_percentage()
-                    || r.style.height_intrinsic == 5
-                    || r.style.min_height_intrinsic == 5
-                    || r.style.max_height_intrinsic == 5
-                    || has_rel_percent_v(&r.style)
-            }
+            Item::Replaced(r) => style_depends_on_ch(&r.style),
             Item::Open(_, st, _) | Item::Text { style: st, .. } => has_rel_percent_v(st),
-            Item::Box(b) => {
-                matches!(&b.style.height, Size::Len(l) if l.has_percentage())
-                    || matches!(&b.style.max_height, Size::Len(l) if l.has_percentage())
-                    || b.style.min_height.has_percentage()
-                    || b.style.height_intrinsic == 5
-                    || b.style.min_height_intrinsic == 5
-                    || b.style.max_height_intrinsic == 5
-                    || has_rel_percent_v(&b.style)
-                    || (b.style.height.is_auto() && has_percent_height_descendant(b))
+            Item::Box(b) | Item::Float(b) => {
+                style_depends_on_ch(&b.style)
+                    || (quirks
+                        && matches!(b.kind, Kind::Block)
+                        && b.style.height.is_auto()
+                        && has_percent_height_descendant(b, quirks))
             }
             _ => false,
         }),
@@ -1573,7 +1607,7 @@ impl<'b> Engine<'_, 'b> {
                 return false;
             }
             (p.r.height - f.size).abs() > 0.5
-                || (f.size > 0.0 && definite_post_flex(p) && has_percent_height_descendant(p.item))
+                || (f.size > 0.0 && definite_post_flex(p) && has_percent_height_descendant(p.item, self.quirks))
         };
         if skip_pass1.is_some() || placed.iter().zip(&flex).any(|(p, f)| needs_relayout(p, f)) {
             let forced: Vec<Option<f32>> = placed
@@ -2164,7 +2198,7 @@ impl<'b> Engine<'_, 'b> {
                                         || matches!(item.kind, Kind::Flex | Kind::Grid | Kind::Table { .. })
                                         || item.style.orthogonal != 0
                                         || item.node.is_some_and(|n| self.buttons.contains(&n))
-                                        || has_percent_height_descendant(item)
+                                        || has_percent_height_descendant(item, self.quirks)
                                         || (ist.is_positioned() && has_dependent_abspos(item))
                                         || matches!(&item.content, Content::Inline(inlines) if inlines.iter().any(|it| matches!(it, Item::Replaced(r) if r.stretch)));
                                     if pre_wants {
@@ -2385,7 +2419,7 @@ impl<'b> Engine<'_, 'b> {
                             // Already laid out at this exact definite stretched height in pass 0.
                             continue;
                         }
-                        let percent_children = has_percent_height_descendant(p.item);
+                        let percent_children = has_percent_height_descendant(p.item, self.quirks);
                         let abspos_children = (st.is_positioned() || st.has_transform() || st.perspective.is_some() || st.will_change_abspos_cb)
                             && has_dependent_abspos(p.item);
                         let wants = match p.item.kind {

@@ -11,15 +11,30 @@ impl<'b> Engine<'_, 'b> {
     /// (min-content, max-content) border-box widths plus horizontal margins.
     pub(crate) fn intrinsic(&mut self, b: &'b BlockBox) -> (f32, f32) {
         let key = b as *const BlockBox;
-        let use_cache = self.abs_forced_h.is_none() && self.inline_ch.is_none() && !self.ignore_own_width;
-        if use_cache {
+        let use_default_cache = self.abs_forced_h.is_none() && self.inline_ch.is_none() && !self.ignore_own_width;
+        let ctx_key = if !use_default_cache && !self.ignore_own_width && self.subgrids.is_empty() {
+            Some((
+                key,
+                self.inline_ch.map_or(u64::MAX, |v| v.to_bits() as u64),
+                self.abs_forced_h.map_or(u64::MAX, |v| v.to_bits() as u64),
+            ))
+        } else {
+            None
+        };
+        if use_default_cache {
             if let Some(&cached) = self.intrinsic_cache.get(&key) {
+                return cached;
+            }
+        } else if let Some(ck) = ctx_key {
+            if let Some(&cached) = self.intrinsic_cache_ctx.get(&ck) {
                 return cached;
             }
         }
         let result = if b.style.orthogonal != 0 { self.orthogonal_intrinsic(b) } else { self.compute_intrinsic(b) };
-        if use_cache {
+        if use_default_cache {
             self.intrinsic_cache.insert(key, result);
+        } else if let Some(ck) = ctx_key {
+            self.intrinsic_cache_ctx.insert(ck, result);
         }
         // Only look at the environment when debugging: this runs for every cell.
         if let Some(doc) = self.debug.filter(|_| std::env::var_os("SLOP_DEBUG_INTRINSIC").is_some()) {

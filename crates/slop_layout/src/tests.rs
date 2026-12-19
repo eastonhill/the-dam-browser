@@ -5288,3 +5288,107 @@ fn flex_row_stretch_skip_and_relayout_cases_are_exact() {
     assert!((box_of("def_col").h - 120.0).abs() < 0.5);
     assert!((box_of("def_pct").h - 60.0).abs() < 0.5);
 }
+
+#[test]
+fn stretched_flex_percent_height_propagation_matches_standards_and_quirks() {
+    let std_html = r#"<!DOCTYPE html>
+    <style>
+      body { margin: 0; }
+      .row { display: flex; flex-direction: row; width: 600px; }
+      .col { width: 150px; }
+      .wrap { display: block; }
+      .pct { height: 50%; }
+      .nested-row { display: flex; flex-direction: row; width: 150px; }
+      .nested-col { width: 150px; }
+      .tall { width: 150px; height: 200px; }
+    </style>
+    <div class="row">
+      <div id="std_col" class="col"><div class="wrap"><div id="std_deep_pct" class="pct">x</div></div></div>
+      <div id="direct_col" class="col"><div id="direct_pct" class="pct">x</div></div>
+      <div class="nested-row"><div class="nested-col"><div id="nested_pct" class="pct">x</div></div></div>
+      <div class="tall"></div>
+    </div>"#;
+    let doc = slop_html::parse(std_html);
+    assert!(!doc.quirks_mode);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let styles = slop_style::style_document(&doc, &sheets, &env);
+    let res = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    let h_of = |id: &str| {
+        let n = node_of(&doc, id);
+        res.boxes.iter().find(|b| b.node == n).unwrap_or_else(|| panic!("missing {id}")).h
+    };
+    // Standards mode: intermediate height:auto block does not forward definite height.
+    assert!((h_of("std_col") - 200.0).abs() < 0.5);
+    assert!(h_of("std_deep_pct") < 40.0, "deep % inside auto block must stay auto, got {}", h_of("std_deep_pct"));
+    // Direct % child and nested stretched flex row both resolve 50% of 200px = 100px.
+    assert!((h_of("direct_pct") - 100.0).abs() < 0.5, "direct_pct={}", h_of("direct_pct"));
+    assert!((h_of("nested_pct") - 100.0).abs() < 0.5, "nested_pct={}", h_of("nested_pct"));
+
+    // Quirks mode (no DOCTYPE): height:auto block chain forwards percentage height.
+    let quirks_html = r#"<style>
+      body { margin: 0; }
+      .row { display: flex; flex-direction: row; width: 400px; }
+      .col { width: 150px; }
+      .wrap { display: block; }
+      .pct { height: 50%; }
+      .tall { width: 150px; height: 200px; }
+    </style>
+    <div class="row">
+      <div class="col"><div class="wrap"><div id="quirks_pct" class="pct">x</div></div></div>
+      <div class="tall"></div>
+    </div>"#;
+    let qdoc = slop_html::parse(quirks_html);
+    assert!(qdoc.quirks_mode);
+    let qsheets: Vec<slop_style::AuthorSheet> = qdoc
+        .descendants(Document::ROOT)
+        .filter(|&n| qdoc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&qdoc.text_content(n)), None, None))
+        .collect();
+    let qstyles = slop_style::style_document(&qdoc, &qsheets, &env);
+    let qres = layout_with(&qdoc, &qstyles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    let qn = node_of(&qdoc, "quirks_pct");
+    let qh = qres.boxes.iter().find(|b| b.node == qn).unwrap().h;
+    assert!((qh - 100.0).abs() < 0.5, "quirks_pct={qh}");
+}
+
+#[test]
+fn inline_fast_path_handles_plaintext_nowrap_and_ellipsis_fit_vs_overflow() {
+    let html = r#"<!DOCTYPE html>
+    <style>
+      body { margin: 0; font-size: 14px; }
+      .fit { width: 300px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
+      .cut { width: 40px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
+      .rtl { width: 200px; unicode-bidi: plaintext; }
+    </style>
+    <div id="fit" class="fit">  Short Title  </div>
+    <div id="cut" class="cut">Very Long Overflowing Title</div>
+    <div id="rtl" class="rtl">שלום עולם</div>"#;
+    let doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let env = MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let styles = slop_style::style_document(&doc, &sheets, &env);
+    let res = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let texts: Vec<&str> = res
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| *t == "Short Title"), "fitting ellipsis/nowrap should emit trimmed text: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains('…')), "overflowing ellipsis must still truncate with ellipsis: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("שלום") || t.contains("םולש")), "RTL plaintext must still render Hebrew: {texts:?}");
+}

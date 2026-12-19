@@ -3836,6 +3836,7 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
         quirks: doc.quirks_mode,
         viewport,
         intrinsic_cache: slop_style::values::FastMap::default(),
+        intrinsic_cache_ctx: slop_style::values::FastMap::default(),
         measuring: 0,
         measure_cache: slop_style::values::FastMap::default(),
         orthogonal_width: 0.0,
@@ -5604,6 +5605,8 @@ struct Engine<'a, 'b> {
     scrollports: Vec<(f32, f32)>,
     /// (min-content, max-content) widths already computed, by box address.
     intrinsic_cache: slop_style::values::FastMap<*const BlockBox, (f32, f32)>,
+    /// Context-keyed intrinsic cache when `inline_ch` or `abs_forced_h` is set.
+    intrinsic_cache_ctx: slop_style::values::FastMap<(*const BlockBox, u64, u64), (f32, f32)>,
     /// Nesting depth of throwaway measure passes (`mark()` → layout → `rewind()`).
     /// When non-zero, display items, hit-test boxes, links, positioned/fixed
     /// pending boxes, stickies, and scroll/overflow side tables are not emitted.

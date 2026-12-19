@@ -821,12 +821,15 @@ fn is_fast_ascii_pieces(text: &str, style: &ComputedStyle) -> bool {
     is_simple_latin_chars(text, ws.collapses_spaces(), effective_word_spacing(style) == 0.0)
 }
 
-/// Fast-path eligibility for single-item `layout_inline`: normal or pre-wrap
-/// ASCII and simple LTR Latin text, including ASCII hyphens (`'-'`) and
-/// en/em dashes (`–`/`—`), which introduce zero-width break opportunities.
+/// Fast-path eligibility for single-item `layout_inline`: normal, nowrap, or
+/// pre-wrap ASCII and simple LTR Latin text, including ASCII hyphens (`'-'`)
+/// and en/em dashes (`–`/`—`), which introduce zero-width break opportunities.
 #[inline]
 fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool {
-    matches!(style.white_space, slop_style::WhiteSpace::Normal | slop_style::WhiteSpace::PreWrap)
+    matches!(
+        style.white_space,
+        slop_style::WhiteSpace::Normal | slop_style::WhiteSpace::Nowrap | slop_style::WhiteSpace::PreWrap
+    )
         && style.text_transform == TextTransform::None
         && style.text_transform_flags == 0
         && !style.line_break_anywhere
@@ -1319,12 +1322,10 @@ impl<'b> Engine<'_, 'b> {
             && self.clamp.is_none()
             && self.floats.last().is_none_or(Vec::is_empty)
             && !block.direction.is_rtl()
-            && block.unicode_bidi != UnicodeBidi::Plaintext
             && block.text_indent.resolve(cw) == 0.0
             && block.hanging_punctuation == 0
             && !matches!(block.text_align, TextAlign::Justify)
             && block.text_align_last == TextAlignLast::Auto
-            && !block.ellipsis
             && effective_letter_spacing(block) == 0.0
         {
             if let Item::Text { text, style, link, background } = &items[0] {
@@ -1335,13 +1336,20 @@ impl<'b> Engine<'_, 'b> {
                     && (style.display != slop_style::Display::Inline || !matches!(style.position, slop_style::Position::Relative | slop_style::Position::Sticky))
                     && is_simple_ascii_text_with_hyphens(text, style)
                 {
+                    let text: &str = if style.white_space.collapses_spaces() {
+                        text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                    } else {
+                        text.as_str()
+                    };
                     let bytes = text.as_bytes();
                     let len = bytes.len();
-                    if bytes[0] > b' ' && bytes[len - 1] > b' ' {
+                    if len > 0 && bytes[0] > b' ' && bytes[len - 1] > b' ' {
                         let font = self.font(style);
                         if self.text.is_plain_style(self.fonts, font, style) {
                             let size = style.font_size;
                             let space_w = self.advance(font, ' ', size);
+                            let wraps = style.white_space != slop_style::WhiteSpace::Nowrap;
+                            let ellipsis_active = block.ellipsis && block.overflow_hidden;
                             let mut stack_lines = [(0usize, 0usize, 0.0f32); 8];
                             let mut n_stack = 0usize;
                             let mut heap_lines: Vec<(usize, usize, f32)> = Vec::new();
@@ -1356,18 +1364,22 @@ impl<'b> Engine<'_, 'b> {
                                 let mut hyphen_break = false;
                                 i += 1;
                                 while i < len && bytes[i] > b' ' {
-                                    if is_dash_break_at(text, bytes, i, style) {
+                                    if wraps && is_dash_break_at(text, bytes, i, style) {
                                         hyphen_break = true;
                                         break;
                                     }
                                     i += 1;
                                 }
                                 let w = self.measure(font, &text[start..i], size);
-                                if w > cw + 0.01 && (style.overflow_wrap > 0 || style.word_break == 3) {
+                                if wraps && w > cw + 0.01 && (style.overflow_wrap > 0 || style.word_break == 3) {
                                     ok = false;
                                     break;
                                 }
-                                if line_end > line_start && line_w + gap_w + w > cw + 0.01 {
+                                if wraps && line_end > line_start && line_w + gap_w + w > cw + 0.01 {
+                                    if ellipsis_active && line_w > cw + 0.5 {
+                                        ok = false;
+                                        break;
+                                    }
                                     if heap_lines.is_empty() && n_stack < stack_lines.len() {
                                         stack_lines[n_stack] = (line_start, line_end, line_w);
                                         n_stack += 1;
@@ -1399,6 +1411,9 @@ impl<'b> Engine<'_, 'b> {
                                     gap_w = space_w;
                                     i += 1;
                                 }
+                            }
+                            if ok && ellipsis_active && line_w > cw + 0.5 {
+                                ok = false;
                             }
                             if ok && line_end > line_start {
                                 if heap_lines.is_empty() && n_stack < stack_lines.len() {
@@ -5098,7 +5113,10 @@ impl<'b> Engine<'_, 'b> {
             UnicodeBidi::Plaintext => None,
             _ => Some(u8::from(block.direction.is_rtl())),
         };
-        let needed = base != Some(0)
+        // Under UAX #9 P2-P3, `unicode-bidi: plaintext` (`base == None`) with no
+        // RTL/AN/explicit-bidi characters resolves every paragraph to level 0
+        // (LTR) with no odd levels, matching `levels == None` bit-for-bit.
+        let needed = base == Some(1)
             || pieces.iter().any(|p| match p {
                 Piece::Word { text, .. } => !text.is_ascii() && bidi::needs_bidi(text.chars()),
                 Piece::Bidi(_) => true,
