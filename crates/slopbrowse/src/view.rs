@@ -896,7 +896,12 @@ impl MaskKey {
                 // Pixels strictly inside the unblurred cutout interior are guaranteed 0.
                 let skip = if cw > 0.0 && ch > 0.0 {
                     let sr = slop_svg::fit_radii(cw, ch, r.map(shrink));
-                    let m = margin + 1;
+                    let blur_reach = if sigma >= 0.3 {
+                        3 * ((sigma * sigma * 4.0 + 1.0).sqrt() * 0.5).round().max(1.0) as i32
+                    } else {
+                        0
+                    };
+                    let m = margin.max(blur_reach) + 1;
                     let sx0 = (dx + spread + m + sr[0].max(sr[3]).ceil() as i32).max(0) as usize;
                     let sx1 = (w + dx - spread - m - sr[1].max(sr[2]).ceil() as i32).max(0) as usize;
                     let sy0 = (dy + spread + m + sr[0].max(sr[1]).ceil() as i32).max(0) as usize;
@@ -1672,7 +1677,7 @@ fn paint_list(
                     } else {
                         let px = |v: f32| (v * scale).round() as i32;
                         let m = scaled.mask(MaskKey::InsetShadow(dw, dh, radii.map(px), px(*dx), px(*dy), px(*b), px(*spread)));
-                        canvas.blend_coverage_u8(&m.coverage, m.w, m.h, x0, y0, *color, *alpha, None);
+                        canvas.blend_coverage_u8(&m.coverage, m.w, m.h, x0, y0, *color, *alpha, m.skip);
                     }
                 } else {
                     let reach = b + spread.abs() + dx.abs().max(dy.abs());
@@ -1857,7 +1862,16 @@ fn paint_list(
                     }
                     let full_area = (dw as u64).saturating_mul(dh as u64);
                     let vis_area = (vis.2 as u64).saturating_mul(vis.3 as u64);
-                    if dw > 16384.0 || dh > 16384.0 || (full_area > 512 * 512 && vis_area.saturating_mul(4) < full_area.saturating_mul(3)) {
+                    let want_region = dw > 16384.0
+                        || dh > 16384.0
+                        || (full_area > 1_048_576
+                            && vis_area.saturating_mul(4) < full_area.saturating_mul(3)
+                            && !scaled.cache.contains_key(&(
+                                Source::Gradient(ByAddress::new(gradient, scale)),
+                                dw as u32,
+                                dh as u32,
+                            )));
+                    if want_region {
                         let full_w = dw.clamp(1.0, u32::MAX as f32) as u32;
                         let full_h = dh.clamp(1.0, u32::MAX as f32) as u32;
                         let ox = vis.0 - x0 as i32;
@@ -4738,6 +4752,87 @@ fn is_static_layer_items(items: &[DisplayItem]) -> bool {
     true
 }
 
+/// Find the tight bounding box `(x0, y0, x1, y1)` of non-`VIDEO_HOLE` pixels in
+/// a `w × h` layer buffer using 4-pixel chunks.
+#[inline]
+fn tight_non_hole_bounds(pixels: &[u32], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut ax0 = w;
+    let mut ay0 = h;
+    let mut ax1 = 0usize;
+    let mut ay1 = 0usize;
+    for py in 0..h {
+        let row = &pixels[py * w..(py + 1) * w];
+        let mut i = 0;
+        let mut first = None;
+        while i + 4 <= w {
+            if row[i] != VIDEO_HOLE || row[i + 1] != VIDEO_HOLE || row[i + 2] != VIDEO_HOLE || row[i + 3] != VIDEO_HOLE {
+                for k in 0..4 {
+                    if row[i + k] != VIDEO_HOLE {
+                        first = Some(i + k);
+                        break;
+                    }
+                }
+                break;
+            }
+            i += 4;
+        }
+        if first.is_none() {
+            while i < w {
+                if row[i] != VIDEO_HOLE {
+                    first = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+        }
+        let Some(f) = first else { continue };
+        let mut last = f + 1;
+        let mut j = w;
+        while j >= f + 4 {
+            let b = j - 4;
+            if row[b] != VIDEO_HOLE || row[b + 1] != VIDEO_HOLE || row[b + 2] != VIDEO_HOLE || row[b + 3] != VIDEO_HOLE {
+                for k in (0..4).rev() {
+                    if row[b + k] != VIDEO_HOLE {
+                        last = b + k + 1;
+                        break;
+                    }
+                }
+                break;
+            }
+            j = b;
+        }
+        if last == f + 1 && j > f + 1 {
+            for idx in (f + 1..j).rev() {
+                if row[idx] != VIDEO_HOLE {
+                    last = idx + 1;
+                    break;
+                }
+            }
+        }
+        ay0 = ay0.min(py);
+        ay1 = py + 1;
+        ax0 = ax0.min(f);
+        ax1 = ax1.max(last);
+    }
+    (ax0 < ax1 && ay0 < ay1).then_some((ax0, ay0, ax1, ay1))
+}
+
+#[inline(always)]
+fn src_over_premul_pixel(p: u32, d: u32) -> u32 {
+    let s_inv = p >> 24;
+    if s_inv == 0 {
+        return p;
+    }
+    let d_inv = d >> 24;
+    let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
+    let rb_p = (d & 0x00ff_00ff) * s_inv + 0x0080_0080;
+    let rb_d = ((rb_p + ((rb_p >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let r = (((p >> 16) & 0xff) + (rb_d >> 16)).min(255);
+    let g = (((p >> 8) & 0xff) + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
+    let b = ((p & 0xff) + (rb_d & 0xff)).min(255);
+    (out_inv << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Blit a premultiplied `VIDEO_HOLE`-transparent layer directly onto `canvas`
 /// with integer SrcOver compositing (no extra opacity/mask modulation).
 #[inline]
@@ -4745,26 +4840,43 @@ fn blit_premul_identity(canvas: &mut Canvas, pixels: &[u32], w: usize, bx0: i32,
     let cw_px = canvas.width;
     let u0 = (bx0 + du) as usize;
     let u1 = (bx1 + du) as usize;
+    let span = u1 - u0;
     for py in by0..by1 {
         let v = (py + dv) as usize;
         let src_row = &pixels[v * w + u0..v * w + u1];
         let dst_row = &mut canvas.pixels[py as usize * cw_px + bx0 as usize..py as usize * cw_px + bx1 as usize];
-        for (&p, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-            if p == VIDEO_HOLE {
+        let mut i = 0;
+        while i + 4 <= span {
+            let p0 = src_row[i];
+            let p1 = src_row[i + 1];
+            let p2 = src_row[i + 2];
+            let p3 = src_row[i + 3];
+            if p0 == VIDEO_HOLE && p1 == VIDEO_HOLE && p2 == VIDEO_HOLE && p3 == VIDEO_HOLE {
+                i += 4;
                 continue;
             }
-            let s_inv = p >> 24;
-            if s_inv == 0 {
-                *dst = p;
+            if ((p0 | p1 | p2 | p3) >> 24) == 0 {
+                dst_row[i] = p0;
+                dst_row[i + 1] = p1;
+                dst_row[i + 2] = p2;
+                dst_row[i + 3] = p3;
+                i += 4;
                 continue;
             }
-            let d = *dst;
-            let d_inv = d >> 24;
-            let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
-            let r = (((p >> 16) & 0xff) + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
-            let g = (((p >> 8) & 0xff) + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
-            let b = ((p & 0xff) + div255_u32((d & 0xff) * s_inv)).min(255);
-            *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
+            for k in 0..4 {
+                let p = src_row[i + k];
+                if p != VIDEO_HOLE {
+                    dst_row[i + k] = src_over_premul_pixel(p, dst_row[i + k]);
+                }
+            }
+            i += 4;
+        }
+        while i < span {
+            let p = src_row[i];
+            if p != VIDEO_HOLE {
+                dst_row[i] = src_over_premul_pixel(p, dst_row[i]);
+            }
+            i += 1;
         }
     }
 }
@@ -5648,23 +5760,9 @@ fn apply_canvas_filter_chain_with_scratch(
                 continue;
             }
             // Locate tight non-VIDEO_HOLE bounding box in `layer.pixels`.
-            let mut ax0 = w;
-            let mut ay0 = h;
-            let mut ax1 = 0usize;
-            let mut ay1 = 0usize;
-            for py in 0..h {
-                let row = &layer.pixels[py * w..(py + 1) * w];
-                if let Some(first) = row.iter().position(|&p| p != VIDEO_HOLE) {
-                    let last = row.iter().rposition(|&p| p != VIDEO_HOLE).unwrap_or(first) + 1;
-                    ay0 = ay0.min(py);
-                    ay1 = py + 1;
-                    ax0 = ax0.min(first);
-                    ax1 = ax1.max(last);
-                }
-            }
-            if ax0 >= ax1 || ay0 >= ay1 {
+            let Some((ax0, ay0, ax1, ay1)) = tight_non_hole_bounds(&layer.pixels, w, h) else {
                 continue;
-            }
+            };
             let sigma = blur.clamp(0.0, 64.0) * 0.5 * scale;
             let blur_pad = if sigma > 0.01 { (sigma * 3.0).ceil() as usize + 2 } else { 0 };
             let rx0 = ax0.saturating_sub(blur_pad);
@@ -5715,30 +5813,92 @@ fn apply_canvas_filter_chain_with_scratch(
                 let sy = (py as i32 - dy - ry0 as i32) as usize;
                 let srow = &scratch.a[sy * rw + sx_start..sy * rw + sx_start + span];
                 let drow = &mut layer.pixels[py * w + dst_x0..py * w + dst_x1];
-                for (&v_src, dst) in srow.iter().zip(drow.iter_mut()) {
-                    if v_src < 64 {
+                let mut i = 0;
+                while i + 4 <= span {
+                    let p0 = drow[i];
+                    let p1 = drow[i + 1];
+                    let p2 = drow[i + 2];
+                    let p3 = drow[i + 3];
+                    // Fully opaque card interior: drop-shadow sits behind it, so skip all 4.
+                    if ((p0 | p1 | p2 | p3) >> 24) == 0 {
+                        i += 4;
                         continue;
                     }
-                    let p = *dst;
-                    let da_inv = p >> 24;
-                    if da_inv == 0 {
+                    let v0 = srow[i];
+                    let v1 = srow[i + 1];
+                    let v2 = srow[i + 2];
+                    let v3 = srow[i + 3];
+                    if v0 < 64 && v1 < 64 && v2 < 64 && v3 < 64 {
+                        i += 4;
                         continue;
                     }
-                    let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
-                    if p == VIDEO_HOLE {
-                        *dst = hole_lut[a_u8 as usize];
+                    if p0 == VIDEO_HOLE && p1 == VIDEO_HOLE && p2 == VIDEO_HOLE && p3 == VIDEO_HOLE {
+                        if v0 >= 64 {
+                            drow[i] = hole_lut[((v0 as u32 + 64) >> 7).min(255) as usize];
+                        }
+                        if v1 >= 64 {
+                            drow[i + 1] = hole_lut[((v1 as u32 + 64) >> 7).min(255) as usize];
+                        }
+                        if v2 >= 64 {
+                            drow[i + 2] = hole_lut[((v2 as u32 + 64) >> 7).min(255) as usize];
+                        }
+                        if v3 >= 64 {
+                            drow[i + 3] = hole_lut[((v3 as u32 + 64) >> 7).min(255) as usize];
+                        }
+                        i += 4;
                         continue;
                     }
-                    let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
-                    if eff_u8 == 0 {
-                        continue;
+                    for k in 0..4 {
+                        let v_src = srow[i + k];
+                        if v_src < 64 {
+                            continue;
+                        }
+                        let p = drow[i + k];
+                        let da_inv = p >> 24;
+                        if da_inv == 0 {
+                            continue;
+                        }
+                        let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
+                        if p == VIDEO_HOLE {
+                            drow[i + k] = hole_lut[a_u8 as usize];
+                            continue;
+                        }
+                        let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
+                        if eff_u8 == 0 {
+                            continue;
+                        }
+                        let fg_a = 255 - da_inv;
+                        let out_a = (fg_a + eff_u8).min(255);
+                        let out_r = (((p >> 16) & 0xff) + div255_u32(sr_u * eff_u8)).min(out_a);
+                        let out_g = (((p >> 8) & 0xff) + div255_u32(sg_u * eff_u8)).min(out_a);
+                        let out_b = ((p & 0xff) + div255_u32(sb_u * eff_u8)).min(out_a);
+                        drow[i + k] = ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b;
                     }
-                    let fg_a = 255 - da_inv;
-                    let out_a = (fg_a + eff_u8).min(255);
-                    let out_r = (((p >> 16) & 0xff) + div255_u32(sr_u * eff_u8)).min(out_a);
-                    let out_g = (((p >> 8) & 0xff) + div255_u32(sg_u * eff_u8)).min(out_a);
-                    let out_b = ((p & 0xff) + div255_u32(sb_u * eff_u8)).min(out_a);
-                    *dst = ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                    i += 4;
+                }
+                while i < span {
+                    let v_src = srow[i];
+                    if v_src >= 64 {
+                        let p = drow[i];
+                        let da_inv = p >> 24;
+                        if da_inv != 0 {
+                            let a_u8 = ((v_src as u32 + 64) >> 7).min(255);
+                            if p == VIDEO_HOLE {
+                                drow[i] = hole_lut[a_u8 as usize];
+                            } else {
+                                let eff_u8 = div255_u32(div255_u32(a_u8 * scol_a) * da_inv);
+                                if eff_u8 != 0 {
+                                    let fg_a = 255 - da_inv;
+                                    let out_a = (fg_a + eff_u8).min(255);
+                                    let out_r = (((p >> 16) & 0xff) + div255_u32(sr_u * eff_u8)).min(out_a);
+                                    let out_g = (((p >> 8) & 0xff) + div255_u32(sg_u * eff_u8)).min(out_a);
+                                    let out_b = ((p & 0xff) + div255_u32(sb_u * eff_u8)).min(out_a);
+                                    drow[i] = ((255 - out_a) << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
                 }
             }
         }
@@ -7982,6 +8142,26 @@ mod video_hole_tests {
                 (fr - rr).abs() <= 2 && (fg - rg).abs() <= 2 && (fb - rb).abs() <= 2,
                 "pixel {i}: fast=({fr},{fg},{fb}) ref=({rr},{rg},{rb})"
             );
+        }
+    }
+
+    #[test]
+    fn inset_shadow_skip_matches_full_blend() {
+        let mut scaled = ScaledImages::default();
+        for &(w, h, radii, dx, dy, blur, spread) in &[
+            (120, 60, [14, 14, 14, 14], 0, 1, 0, 0),
+            (120, 60, [10, 10, 10, 10], 2, 3, 6, 1),
+            (100, 50, [0, 0, 0, 0], 0, 0, 8, 2),
+        ] {
+            let m = scaled.mask(MaskKey::InsetShadow(w, h, radii, dx, dy, blur, spread));
+            assert!(m.skip.is_some(), "expected non-empty skip rect for inset shadow {w}x{h} blur={blur}");
+            let mut with_skip = Canvas::new(140, 80);
+            let mut without_skip = Canvas::new(140, 80);
+            with_skip.pixels.fill(0x001e_293b);
+            without_skip.pixels.fill(0x001e_293b);
+            with_skip.blend_coverage_u8(&m.coverage, m.w, m.h, 10, 10, 0x00ff_ffff, 31, m.skip);
+            without_skip.blend_coverage_u8(&m.coverage, m.w, m.h, 10, 10, 0x00ff_ffff, 31, None);
+            assert_eq!(with_skip.pixels, without_skip.pixels, "inset shadow skip must match full blend bit-for-bit");
         }
     }
 }

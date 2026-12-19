@@ -4913,3 +4913,33 @@ fn latin_text_fast_paths_and_grid_fast_paths_preserve_geometry() {
     assert!((s0[3] - 176.0).abs() < 0.5, "flex:1 overflow:auto child should fill 200-24=176px: s0={s0:?}");
     assert_eq!(r.scrollers.get(&s0_n), Some(&ScrollOffset::new(0.0, 424.0)), "scroller max_y should be 600-176=424");
 }
+
+#[test]
+fn common_punctuation_fast_path_matches_general_line_breaking() {
+    // Compare fast-path inline layout (`text-transform: none`) against the
+    // general UAX #14 path (`text-transform: lowercase` on already-lowercase
+    // text) across en/em dashes, ellipses, NBSP, smart quotes, and symbols.
+    let samples = [
+        "section 1 · item 1 — checking sticky scroll smoothness",
+        "alpha—beta gamma–delta epsilon—. zeta–10 wait… €99™ −42",
+        "no\u{00a0}break\u{00a0}space and ‘single’ “double” ‹angle› • bullet",
+        "\u{00a0}",
+    ];
+    for (idx, sample) in samples.iter().enumerate() {
+        for &w in &[90.0f32, 160.0, 400.0] {
+            let html = format!(
+                "<style>body{{margin:0;font-size:13px}} #fast,#slow{{width:{w}px}} #slow{{text-transform:lowercase}}</style>\
+                 <div id=fast>{sample}</div><div id=slow>{sample}</div>"
+            );
+            let (doc, r) = render(&html, 500.0);
+            let bf = r.boxes.iter().find(|b| b.node == node_of(&doc, "fast")).unwrap().border_box();
+            let bs = r.boxes.iter().find(|b| b.node == node_of(&doc, "slow")).unwrap().border_box();
+            assert!(
+                (bf[3] - bs[3]).abs() < 0.01,
+                "sample {idx} w={w}: fast height {} != slow height {} ({sample:?})",
+                bf[3],
+                bs[3]
+            );
+        }
+    }
+}

@@ -703,23 +703,35 @@ fn upright_counter_matrix(wm: u8, scale_x: f32) -> [f32; 4] {
 }
 
 /// Non-ASCII LTR Latin letters and common typographic punctuation that have no
-/// bidi, combining-mark, whitespace, control, or intra-word line-break effects
-/// under `word-break: normal | break-word` (`UAX #14` classes `Other`/`Open`/`Close`).
+/// bidi, combining-mark, whitespace, or control effects under
+/// `word-break: normal | break-word` (with `–`/`—` break-after handled by
+/// `is_dash_break_at`).
 #[inline]
-fn is_simple_latin_non_ascii(c: char) -> bool {
+fn is_simple_latin_non_ascii(c: char, allow_nbsp: bool) -> bool {
+    let u = c as u32;
+    if u == 0x00A0 {
+        return allow_nbsp;
+    }
     matches!(
-        c as u32,
+        u,
         0x00A1..=0x00AC
             | 0x00AE..=0x00AF
             | 0x00B2..=0x024F
-            | 0x2018..=0x2019
-            | 0x201C..=0x201D
+            | 0x2013..=0x2014
+            | 0x2018..=0x201A
+            | 0x201C..=0x201E
             | 0x2022
+            | 0x2026
+            | 0x2032..=0x2033
+            | 0x2039..=0x203A
+            | 0x20AC
+            | 0x2122
+            | 0x2212
     )
 }
 
 #[inline]
-fn is_simple_latin_chars(text: &str, collapses_spaces: bool) -> bool {
+fn is_simple_latin_chars(text: &str, collapses_spaces: bool, allow_nbsp: bool) -> bool {
     let bytes = text.as_bytes();
     if text.is_ascii() {
         return if collapses_spaces {
@@ -738,7 +750,7 @@ fn is_simple_latin_chars(text: &str, collapses_spaces: bool) -> bool {
                 matches!(b, b' ' | b'\n' | 0x21..=0x7e) && b != b'|'
             }
         } else {
-            is_simple_latin_non_ascii(c)
+            is_simple_latin_non_ascii(c, allow_nbsp)
         }
     })
 }
@@ -751,6 +763,36 @@ fn starts_with_letter_at(text: &str, byte_idx: usize) -> bool {
     } else {
         text[byte_idx..].chars().next().is_some_and(char::is_alphabetic)
     }
+}
+
+#[inline]
+fn style_strictness(style: &ComputedStyle) -> crate::linebreak::Strictness {
+    match (style.line_break_strictness, style.cjk_lang) {
+        (1, true) => crate::linebreak::Strictness::CjkLoose,
+        (1, false) => crate::linebreak::Strictness::Loose,
+        (2, true) => crate::linebreak::Strictness::CjkStrict,
+        (2, false) => crate::linebreak::Strictness::Strict,
+        (_, true) => crate::linebreak::Strictness::CjkNormal,
+        (_, false) => crate::linebreak::Strictness::Normal,
+    }
+}
+
+/// Whether a zero-width break opportunity exists at byte index `i` (between the
+/// character ending at `i` and the non-space character starting at `i`) for
+/// ASCII hyphen `'-'` or UTF-8 en/em dashes (`–` U+2013, `—` U+2014).
+#[inline]
+fn is_dash_break_at(text: &str, bytes: &[u8], i: usize, style: &ComputedStyle) -> bool {
+    let prev = bytes[i - 1];
+    if prev == b'-' {
+        return starts_with_letter_at(text, i);
+    }
+    if i >= 3 && bytes[i - 3] == 0xE2 && bytes[i - 2] == 0x80 && matches!(prev, 0x93 | 0x94) {
+        let dash = if prev == 0x93 { '\u{2013}' } else { '\u{2014}' };
+        return text[i..].chars().next().is_some_and(|after| {
+            crate::linebreak::may_break_in(dash, after, crate::linebreak::Mode::Normal, style_strictness(style))
+        });
+    }
+    false
 }
 
 /// Fast-path eligibility for ASCII and simple LTR Latin text in `pieces()` and
@@ -776,12 +818,12 @@ fn is_fast_ascii_pieces(text: &str, style: &ComputedStyle) -> bool {
     {
         return false;
     }
-    is_simple_latin_chars(text, ws.collapses_spaces())
+    is_simple_latin_chars(text, ws.collapses_spaces(), effective_word_spacing(style) == 0.0)
 }
 
 /// Fast-path eligibility for single-item `layout_inline`: normal or pre-wrap
-/// ASCII and simple LTR Latin text, including ASCII hyphens (`'-'`), which
-/// introduce a zero-width break opportunity when followed by a letter.
+/// ASCII and simple LTR Latin text, including ASCII hyphens (`'-'`) and
+/// en/em dashes (`–`/`—`), which introduce zero-width break opportunities.
 #[inline]
 fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool {
     matches!(style.white_space, slop_style::WhiteSpace::Normal | slop_style::WhiteSpace::PreWrap)
@@ -792,7 +834,7 @@ fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool 
         && style.hanging_punctuation == 0
         && !(is_vertical_typographic(style.writing_mode)
             && (style.text_orientation == slop_style::TextOrientation::Upright || style.text_combine_upright))
-        && is_simple_latin_chars(text, style.white_space.collapses_spaces())
+        && is_simple_latin_chars(text, style.white_space.collapses_spaces(), effective_word_spacing(style) == 0.0)
 }
 
 impl<'b> Engine<'_, 'b> {
@@ -957,7 +999,7 @@ impl<'b> Engine<'_, 'b> {
                                     let mut hyphen_break = false;
                                     i += 1;
                                     while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                                        if wraps && bytes[i - 1] == b'-' && starts_with_letter_at(text, i) {
+                                        if wraps && is_dash_break_at(text, bytes, i, style) {
                                             hyphen_break = true;
                                             break;
                                         }
@@ -993,7 +1035,7 @@ impl<'b> Engine<'_, 'b> {
                                     let mut hyphen_break = false;
                                     i += 1;
                                     while i < len && bytes[i] != b' ' && bytes[i] != b'\n' {
-                                        if wraps && bytes[i - 1] == b'-' && starts_with_letter_at(text, i) {
+                                        if wraps && is_dash_break_at(text, bytes, i, style) {
                                             hyphen_break = true;
                                             break;
                                         }
@@ -1314,7 +1356,7 @@ impl<'b> Engine<'_, 'b> {
                                 let mut hyphen_break = false;
                                 i += 1;
                                 while i < len && bytes[i] > b' ' {
-                                    if bytes[i - 1] == b'-' && starts_with_letter_at(text, i) {
+                                    if is_dash_break_at(text, bytes, i, style) {
                                         hyphen_break = true;
                                         break;
                                     }
@@ -4596,6 +4638,8 @@ impl<'b> Engine<'_, 'b> {
             let (mut run, mut line) = (0.0f32, 0.0f32);
             let (mut pending, mut pending_glued) = (0.0f32, 0.0f32);
             let mut after_space = true;
+            let mut seen_key: Option<(FontKey, u32)> = None;
+            let mut seen_ascii = 0u128;
             for it in items {
                 let Item::Text { text, style, .. } = it else { continue };
                 let ws = style.white_space;
@@ -4603,6 +4647,14 @@ impl<'b> Engine<'_, 'b> {
                 let break_chars = wraps && (style.overflow_wrap == 2 || style.word_break == 3);
                 let font = self.font(style);
                 let size = style.font_size;
+                let plain_style = self.text.is_plain_style(self.fonts, font, style);
+                if break_chars {
+                    let key = (font, size.to_bits());
+                    if seen_key != Some(key) {
+                        seen_key = Some(key);
+                        seen_ascii = 0;
+                    }
+                }
                 let space_width = self.advance(font, ' ', size);
                 let bytes = text.as_bytes();
                 let len = bytes.len();
@@ -4631,14 +4683,14 @@ impl<'b> Engine<'_, 'b> {
                             let mut hyphen_break = false;
                             i += 1;
                             while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                                if wraps && bytes[i - 1] == b'-' && starts_with_letter_at(text, i) {
+                                if wraps && is_dash_break_at(text, bytes, i, style) {
                                     hyphen_break = true;
                                     break;
                                 }
                                 i += 1;
                             }
                             let word = &text[start..i];
-                            let w = self.measure_styled(font, word, style);
+                            let w = if plain_style { self.measure(font, word, size) } else { self.measure_styled(font, word, style) };
                             line += pending + w;
                             run += pending_glued;
                             pending = 0.0;
@@ -4646,9 +4698,19 @@ impl<'b> Engine<'_, 'b> {
                             if break_chars {
                                 min = min.max(run);
                                 if word.is_ascii() {
-                                    for &cb in &bytes[start..i] {
-                                        let cw_u = self.advance(font, cb as char, size);
-                                        min = min.max(cw_u);
+                                    if word.len() == 1 {
+                                        let cb = bytes[start];
+                                        seen_ascii |= 1u128 << cb;
+                                        min = min.max(w);
+                                    } else {
+                                        for &cb in &bytes[start..i] {
+                                            let bit = 1u128 << cb;
+                                            if (seen_ascii & bit) == 0 {
+                                                seen_ascii |= bit;
+                                                let cw_u = self.advance(font, cb as char, size);
+                                                min = min.max(cw_u);
+                                            }
+                                        }
                                     }
                                 } else {
                                     for ch in word.chars() {
@@ -4693,14 +4755,14 @@ impl<'b> Engine<'_, 'b> {
                             let mut hyphen_break = false;
                             i += 1;
                             while i < len && bytes[i] != b' ' && bytes[i] != b'\n' {
-                                if wraps && bytes[i - 1] == b'-' && starts_with_letter_at(text, i) {
+                                if wraps && is_dash_break_at(text, bytes, i, style) {
                                     hyphen_break = true;
                                     break;
                                 }
                                 i += 1;
                             }
                             let word = &text[start..i];
-                            let w = self.measure_styled(font, word, style);
+                            let w = if plain_style { self.measure(font, word, size) } else { self.measure_styled(font, word, style) };
                             line += pending + w;
                             run += pending_glued;
                             pending = 0.0;
@@ -4708,9 +4770,19 @@ impl<'b> Engine<'_, 'b> {
                             if break_chars {
                                 min = min.max(run);
                                 if word.is_ascii() {
-                                    for &cb in &bytes[start..i] {
-                                        let cw_u = self.advance(font, cb as char, size);
-                                        min = min.max(cw_u);
+                                    if word.len() == 1 {
+                                        let cb = bytes[start];
+                                        seen_ascii |= 1u128 << cb;
+                                        min = min.max(w);
+                                    } else {
+                                        for &cb in &bytes[start..i] {
+                                            let bit = 1u128 << cb;
+                                            if (seen_ascii & bit) == 0 {
+                                                seen_ascii |= bit;
+                                                let cw_u = self.advance(font, cb as char, size);
+                                                min = min.max(cw_u);
+                                            }
+                                        }
                                     }
                                 } else {
                                     for ch in word.chars() {

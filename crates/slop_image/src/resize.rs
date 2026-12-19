@@ -161,6 +161,307 @@ fn taps(src: usize, dst: usize, filter: ResizeFilter) -> Taps {
     }
 }
 
+struct FixedTaps {
+    start: Vec<usize>,
+    offset: Vec<usize>,
+    weights: Vec<u16>,
+    /// True when every output pixel has exactly 2 taps (e.g. bilinear enlarge),
+    /// enabling a branchless 2-tap inner loop.
+    all_two_taps: bool,
+}
+
+const FIXED_SHIFT: u32 = 14;
+const FIXED_ONE: u32 = 1 << FIXED_SHIFT;
+const FIXED_HALF: u32 = 1 << (FIXED_SHIFT - 1);
+
+/// Convert non-negative float taps (summing to 1.0) into 14-bit fixed-point
+/// weights whose sum for every output pixel is *exactly* `FIXED_ONE` (16384),
+/// preserving flat colours bit-for-bit.
+fn quantize_taps(t: &Taps) -> FixedTaps {
+    let dst = t.start.len();
+    let mut weights = Vec::with_capacity(t.weights.len());
+    let mut all_two_taps = dst > 0;
+    for i in 0..dst {
+        let ws = &t.weights[t.offset[i]..t.offset[i + 1]];
+        if ws.len() != 2 {
+            all_two_taps = false;
+        }
+        let at = weights.len();
+        let mut sum = 0i32;
+        let mut max_idx = 0usize;
+        let mut max_w = -1.0f32;
+        for (k, &w) in ws.iter().enumerate() {
+            if w > max_w {
+                max_w = w;
+                max_idx = k;
+            }
+            let q = (w.max(0.0) * FIXED_ONE as f32 + 0.5) as i32;
+            sum += q;
+            weights.push(q.clamp(0, FIXED_ONE as i32) as u16);
+        }
+        let diff = FIXED_ONE as i32 - sum;
+        if diff != 0 && !ws.is_empty() {
+            let slot = &mut weights[at + max_idx];
+            *slot = (*slot as i32 + diff).clamp(0, FIXED_ONE as i32) as u16;
+        }
+    }
+    FixedTaps { start: t.start.clone(), offset: t.offset.clone(), weights, all_two_taps }
+}
+
+/// Returns `true` iff every pixel in `rgba` has alpha == 255.
+#[inline]
+fn is_all_opaque(rgba: &[u8]) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+        let (chunks, rem) = rgba.as_chunks::<32>();
+        for c in chunks {
+            let a0 = u64::from_ne_bytes(c[0..8].try_into().unwrap());
+            let a1 = u64::from_ne_bytes(c[8..16].try_into().unwrap());
+            let a2 = u64::from_ne_bytes(c[16..24].try_into().unwrap());
+            let a3 = u64::from_ne_bytes(c[24..32].try_into().unwrap());
+            if (a0 & a1 & a2 & a3 & ALPHA_MASK) != ALPHA_MASK {
+                return false;
+            }
+        }
+        rem.chunks_exact(4).all(|p| p[3] == 255)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        rgba.chunks_exact(4).all(|p| p[3] == 255)
+    }
+}
+
+/// Returns `true` iff every pixel in `rgba` has alpha == 0.
+#[inline]
+fn is_all_transparent(rgba: &[u8]) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+        let (chunks, rem) = rgba.as_chunks::<32>();
+        for c in chunks {
+            let a0 = u64::from_ne_bytes(c[0..8].try_into().unwrap());
+            let a1 = u64::from_ne_bytes(c[8..16].try_into().unwrap());
+            let a2 = u64::from_ne_bytes(c[16..24].try_into().unwrap());
+            let a3 = u64::from_ne_bytes(c[24..32].try_into().unwrap());
+            if ((a0 | a1 | a2 | a3) & ALPHA_MASK) != 0 {
+                return false;
+            }
+        }
+        rem.chunks_exact(4).all(|p| p[3] == 0)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        rgba.chunks_exact(4).all(|p| p[3] == 0)
+    }
+}
+
+fn resize_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; dw * dh * 4];
+    let sx_scale = sw as f64 / dw as f64;
+    let sy_scale = sh as f64 / dh as f64;
+    let xs: Vec<usize> = (0..dw).map(|x| ((((x as f64 + 0.5) * sx_scale).floor() as usize).min(sw - 1)) * 4).collect();
+    for (y, dst_row) in rgba.chunks_exact_mut(dw * 4).enumerate() {
+        let sy = (((y as f64 + 0.5) * sy_scale).floor() as usize).min(sh - 1);
+        let src_row = &src[sy * sw * 4..(sy + 1) * sw * 4];
+        for (out, &sx) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+            if src_row[sx + 3] != 0 {
+                out.copy_from_slice(&src_row[sx..sx + 4]);
+            }
+        }
+    }
+    rgba
+}
+
+/// Single-pass 1D horizontal resample (`sh == dh`) with 14-bit fixed-point
+/// non-negative weights (zero intermediate `mid` allocation).
+fn resize_1d_h_fixed(src: &[u8], sw: usize, sh: usize, dw: usize, tx: &FixedTaps, all_opaque: bool) -> Vec<u8> {
+    let mut rgba = vec![0u8; dw * sh * 4];
+    for (src_row, dst_row) in src.chunks_exact(sw * 4).zip(rgba.chunks_exact_mut(dw * 4)) {
+        if all_opaque || is_all_opaque(src_row) {
+            if tx.all_two_taps {
+                for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let wi = tx.offset[x];
+                    let w0 = u32::from(tx.weights[wi]);
+                    let w1 = u32::from(tx.weights[wi + 1]);
+                    let px = &src_row[tx.start[x] * 4..];
+                    out[0] = ((u32::from(px[0]) * w0 + u32::from(px[4]) * w1 + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                    out[1] = ((u32::from(px[1]) * w0 + u32::from(px[5]) * w1 + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                    out[2] = ((u32::from(px[2]) * w0 + u32::from(px[6]) * w1 + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                    out[3] = 255;
+                }
+            } else {
+                for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let ws = &tx.weights[tx.offset[x]..tx.offset[x + 1]];
+                    let px = &src_row[tx.start[x] * 4..];
+                    let mut r = FIXED_HALF;
+                    let mut g = FIXED_HALF;
+                    let mut b = FIXED_HALF;
+                    for (p, &wt) in px.as_chunks::<4>().0.iter().zip(ws) {
+                        let w = u32::from(wt);
+                        r += u32::from(p[0]) * w;
+                        g += u32::from(p[1]) * w;
+                        b += u32::from(p[2]) * w;
+                    }
+                    out[0] = (r >> FIXED_SHIFT) as u8;
+                    out[1] = (g >> FIXED_SHIFT) as u8;
+                    out[2] = (b >> FIXED_SHIFT) as u8;
+                    out[3] = 255;
+                }
+            }
+        } else if !is_all_transparent(src_row) {
+            for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let ws = &tx.weights[tx.offset[x]..tx.offset[x + 1]];
+                let px = &src_row[tx.start[x] * 4..];
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut a = 0u32;
+                for (p, &wt) in px.as_chunks::<4>().0.iter().zip(ws) {
+                    let pa = u32::from(p[3]);
+                    if pa == 0 {
+                        continue;
+                    }
+                    let aw = pa * u32::from(wt);
+                    r += u32::from(p[0]) * aw;
+                    g += u32::from(p[1]) * aw;
+                    b += u32::from(p[2]) * aw;
+                    a += aw;
+                }
+                if a > 0 {
+                    let half = a >> 1;
+                    out[0] = ((r + half) / a).min(255) as u8;
+                    out[1] = ((g + half) / a).min(255) as u8;
+                    out[2] = ((b + half) / a).min(255) as u8;
+                    out[3] = ((a + FIXED_HALF) >> FIXED_SHIFT).min(255) as u8;
+                }
+            }
+        }
+    }
+    rgba
+}
+
+/// Single-pass 1D vertical resample (`sw == dw`) with 14-bit fixed-point
+/// non-negative weights (zero intermediate `mid` allocation).
+fn resize_1d_v_fixed(src: &[u8], sw: usize, dh: usize, ty: &FixedTaps, all_opaque: bool) -> Vec<u8> {
+    let mut rgba = vec![0u8; sw * dh * 4];
+    let mut row = vec![0u32; sw * 4];
+    if all_opaque {
+        for (y, dst_row) in rgba.chunks_exact_mut(sw * 4).enumerate() {
+            row.fill(0);
+            let ws = &ty.weights[ty.offset[y]..ty.offset[y + 1]];
+            for (k, &wt) in ws.iter().enumerate() {
+                let w = u32::from(wt);
+                let srow = &src[(ty.start[y] + k) * sw * 4..][..sw * 4];
+                for (acc, p) in row.as_chunks_mut::<4>().0.iter_mut().zip(srow.as_chunks::<4>().0) {
+                    acc[0] += u32::from(p[0]) * w;
+                    acc[1] += u32::from(p[1]) * w;
+                    acc[2] += u32::from(p[2]) * w;
+                }
+            }
+            for (out, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                out[0] = ((acc[0] + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                out[1] = ((acc[1] + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                out[2] = ((acc[2] + FIXED_HALF) >> FIXED_SHIFT) as u8;
+                out[3] = 255;
+            }
+        }
+    } else {
+        for (y, dst_row) in rgba.chunks_exact_mut(sw * 4).enumerate() {
+            row.fill(0);
+            let ws = &ty.weights[ty.offset[y]..ty.offset[y + 1]];
+            for (k, &wt) in ws.iter().enumerate() {
+                let w = u32::from(wt);
+                let srow = &src[(ty.start[y] + k) * sw * 4..][..sw * 4];
+                for (acc, p) in row.as_chunks_mut::<4>().0.iter_mut().zip(srow.as_chunks::<4>().0) {
+                    let pa = u32::from(p[3]);
+                    if pa == 0 {
+                        continue;
+                    }
+                    let aw = pa * w;
+                    acc[0] += u32::from(p[0]) * aw;
+                    acc[1] += u32::from(p[1]) * aw;
+                    acc[2] += u32::from(p[2]) * aw;
+                    acc[3] += aw;
+                }
+            }
+            for (out, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                let a = acc[3];
+                if a > 0 {
+                    let half = a >> 1;
+                    out[0] = ((acc[0] + half) / a).min(255) as u8;
+                    out[1] = ((acc[1] + half) / a).min(255) as u8;
+                    out[2] = ((acc[2] + half) / a).min(255) as u8;
+                    out[3] = ((a + FIXED_HALF) >> FIXED_SHIFT).min(255) as u8;
+                }
+            }
+        }
+    }
+    rgba
+}
+
+/// Fast 2D fixed-point resample for opaque images with non-negative weights
+/// (`Auto`, `Box`, `Bilinear`): 4-lane aligned `u16` intermediate buffer (8.8
+/// fixed point, half the size of `f32`) for clean SIMD vertical accumulation
+/// and zero divisions.
+fn resize_2d_opaque_fixed(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, tx: &FixedTaps, ty: &FixedTaps) -> Vec<u8> {
+    let mut mid = vec![0u16; dw * sh * 4];
+    if tx.all_two_taps {
+        for (src_row, dst_row) in src.chunks_exact(sw * 4).zip(mid.chunks_exact_mut(dw * 4)) {
+            for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let wi = tx.offset[x];
+                let w0 = u32::from(tx.weights[wi]);
+                let w1 = u32::from(tx.weights[wi + 1]);
+                let px = &src_row[tx.start[x] * 4..];
+                out[0] = ((u32::from(px[0]) * w0 + u32::from(px[4]) * w1 + 32) >> 6) as u16;
+                out[1] = ((u32::from(px[1]) * w0 + u32::from(px[5]) * w1 + 32) >> 6) as u16;
+                out[2] = ((u32::from(px[2]) * w0 + u32::from(px[6]) * w1 + 32) >> 6) as u16;
+            }
+        }
+    } else {
+        for (src_row, dst_row) in src.chunks_exact(sw * 4).zip(mid.chunks_exact_mut(dw * 4)) {
+            for (x, out) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let ws = &tx.weights[tx.offset[x]..tx.offset[x + 1]];
+                let px = &src_row[tx.start[x] * 4..];
+                let mut r = 32u32;
+                let mut g = 32u32;
+                let mut b = 32u32;
+                for (p, &wt) in px.as_chunks::<4>().0.iter().zip(ws) {
+                    let w = u32::from(wt);
+                    r += u32::from(p[0]) * w;
+                    g += u32::from(p[1]) * w;
+                    b += u32::from(p[2]) * w;
+                }
+                out[0] = (r >> 6) as u16;
+                out[1] = (g >> 6) as u16;
+                out[2] = (b >> 6) as u16;
+            }
+        }
+    }
+    let mut rgba = vec![0u8; dw * dh * 4];
+    let mut row = vec![0u32; dw * 4];
+    const FINAL_SHIFT: u32 = FIXED_SHIFT + 8;
+    const FINAL_HALF: u32 = 1 << (FINAL_SHIFT - 1);
+    for (y, dst_row) in rgba.chunks_exact_mut(dw * 4).enumerate() {
+        row.fill(0);
+        let ws = &ty.weights[ty.offset[y]..ty.offset[y + 1]];
+        for (k, &wt) in ws.iter().enumerate() {
+            let w = u32::from(wt);
+            let srow = &mid[(ty.start[y] + k) * dw * 4..][..dw * 4];
+            for (acc, &v) in row.iter_mut().zip(srow) {
+                *acc += u32::from(v) * w;
+            }
+        }
+        for (out, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+            out[0] = ((acc[0] + FINAL_HALF) >> FINAL_SHIFT) as u8;
+            out[1] = ((acc[1] + FINAL_HALF) >> FINAL_SHIFT) as u8;
+            out[2] = ((acc[2] + FINAL_HALF) >> FINAL_SHIFT) as u8;
+            out[3] = 255;
+        }
+    }
+    rgba
+}
+
 impl Image {
     /// Scale to `w` x `h` pixels: area averaging when shrinking, bilinear
     /// when enlarging ([`ResizeFilter::Auto`]).
@@ -178,7 +479,30 @@ impl Image {
         if sw == 0 || sh == 0 || dw == 0 || dh == 0 || self.rgba.len() < sw * sh * 4 {
             return Image { width: w, height: h, rgba: vec![0; dw * dh * 4] };
         }
+        if filter == ResizeFilter::Nearest {
+            return Image { width: w, height: h, rgba: resize_nearest(&self.rgba, sw, sh, dw, dh) };
+        }
+        // Non-negative kernels (`Auto`, `Box`, `Bilinear`): fixed-point integer
+        // paths avoid intermediate buffer allocations for 1D resizes and avoid
+        // premultiplication / float division for opaque images.
+        if matches!(filter, ResizeFilter::Auto | ResizeFilter::Box | ResizeFilter::Bilinear) {
+            let all_opaque = is_all_opaque(&self.rgba);
+            if sh == dh {
+                let tx = quantize_taps(&taps(sw, dw, filter));
+                return Image { width: w, height: h, rgba: resize_1d_h_fixed(&self.rgba, sw, sh, dw, &tx, all_opaque) };
+            }
+            if sw == dw {
+                let ty = quantize_taps(&taps(sh, dh, filter));
+                return Image { width: w, height: h, rgba: resize_1d_v_fixed(&self.rgba, sw, dh, &ty, all_opaque) };
+            }
+            if all_opaque {
+                let tx = quantize_taps(&taps(sw, dw, filter));
+                let ty = quantize_taps(&taps(sh, dh, filter));
+                return Image { width: w, height: h, rgba: resize_2d_opaque_fixed(&self.rgba, sw, sh, dw, dh, &tx, &ty) };
+            }
+        }
 
+        // General path (Lanczos-3 with negative lobes, or 2D alpha-bearing images).
         // Horizontal pass, into premultiplied floats.
         let tx = taps(sw, dw, filter);
         let mut mid = vec![0f32; dw * sh * 4];
@@ -215,10 +539,10 @@ impl Image {
             for (out, acc) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
                 let a = acc[3];
                 if a > 0.0 {
-                    let colour = |c: f32| (c / a + 0.5).clamp(0.0, 255.0) as u8;
-                    out[0] = colour(acc[0]);
-                    out[1] = colour(acc[1]);
-                    out[2] = colour(acc[2]);
+                    let inv_a = 1.0 / a;
+                    out[0] = (acc[0] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                    out[1] = (acc[1] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                    out[2] = (acc[2] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
                     out[3] = (a + 0.5).clamp(0.0, 255.0) as u8;
                 }
             }
@@ -339,6 +663,70 @@ mod tests {
         let photo = image(23, 17, |x, y| [(x * 11) as u8, (y * 15) as u8, ((x * y) % 256) as u8, 255]);
         for (w, h) in [(5, 4), (40, 30), (23, 40)] {
             assert_eq!(photo.resize(w, h), photo.resize_with(w, h, ResizeFilter::Auto));
+        }
+    }
+
+    #[test]
+    fn fixed_point_paths_match_f32_reference() {
+        fn ref_resize(img: &Image, w: u32, h: u32, filter: ResizeFilter) -> Image {
+            let (sw, sh) = (img.width as usize, img.height as usize);
+            let (dw, dh) = (w as usize, h as usize);
+            let tx = taps(sw, dw, filter);
+            let mut mid = vec![0f32; dw * sh * 4];
+            for (src, dst) in img.rgba.chunks_exact(sw * 4).zip(mid.chunks_exact_mut(dw * 4)) {
+                for (x, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let weights = &tx.weights[tx.offset[x]..tx.offset[x + 1]];
+                    let px = &src[tx.start[x] * 4..];
+                    let mut acc = [0f32; 4];
+                    for (p, &wt) in px.as_chunks::<4>().0.iter().zip(weights) {
+                        let a = f32::from(p[3]) * wt;
+                        acc[0] += f32::from(p[0]) * a;
+                        acc[1] += f32::from(p[1]) * a;
+                        acc[2] += f32::from(p[2]) * a;
+                        acc[3] += a;
+                    }
+                    out.copy_from_slice(&acc);
+                }
+            }
+            let ty = taps(sh, dh, filter);
+            let mut rgba = vec![0u8; dw * dh * 4];
+            let mut row = vec![0f32; dw * 4];
+            for (y, dst) in rgba.chunks_exact_mut(dw * 4).enumerate() {
+                row.fill(0.0);
+                let weights = &ty.weights[ty.offset[y]..ty.offset[y + 1]];
+                for (k, &wt) in weights.iter().enumerate() {
+                    let src = &mid[(ty.start[y] + k) * dw * 4..][..dw * 4];
+                    for (acc, &v) in row.iter_mut().zip(src) {
+                        *acc += v * wt;
+                    }
+                }
+                for (out, acc) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
+                    let a = acc[3];
+                    if a > 0.0 {
+                        out[0] = (acc[0] / a + 0.5).clamp(0.0, 255.0) as u8;
+                        out[1] = (acc[1] / a + 0.5).clamp(0.0, 255.0) as u8;
+                        out[2] = (acc[2] / a + 0.5).clamp(0.0, 255.0) as u8;
+                        out[3] = (a + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            Image { width: w, height: h, rgba }
+        }
+
+        let opaque = image(64, 40, |x, y| [((x * 17 + y * 5) % 256) as u8, ((x * 3 + y * 19) % 256) as u8, ((x * y) % 256) as u8, 255]);
+        let alpha = image(64, 40, |x, y| {
+            let a = if (x + y) % 5 == 0 { 0 } else if (x * 3 + y) % 4 == 0 { 255 } else { ((x * 7 + y * 13) % 255) as u8 };
+            [((x * 11 + 31) % 256) as u8, ((y * 13 + 7) % 256) as u8, ((x + y * 9) % 256) as u8, a]
+        });
+        for img in [&opaque, &alpha] {
+            for filter in [ResizeFilter::Auto, ResizeFilter::Box, ResizeFilter::Bilinear, ResizeFilter::Nearest] {
+                for (w, h) in [(48, 40), (96, 40), (64, 24), (64, 65), (37, 29), (90, 55)] {
+                    let got = img.resize_with(w, h, filter);
+                    let exp = ref_resize(img, w, h, filter);
+                    let max_diff = got.rgba.iter().zip(&exp.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                    assert!(max_diff <= 1, "{filter:?} {w}x{h} max_diff={max_diff}");
+                }
+            }
         }
     }
 }

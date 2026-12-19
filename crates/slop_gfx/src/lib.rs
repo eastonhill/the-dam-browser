@@ -153,12 +153,10 @@ impl Canvas {
         }
         let sx0 = (x0 as i32 - x) as usize;
         let len = x1 - x0;
-        let alpha_u = alpha as u32;
-        let is_black = color == 0;
-        let blend_span = |cov_slice: &[u8], dst_slice: &mut [u32]| {
-            let mut i = 0;
-            let n = cov_slice.len();
-            if alpha == 255 {
+        if alpha == 255 {
+            let blend_span_opaque = |cov_slice: &[u8], dst_slice: &mut [u32]| {
+                let mut i = 0;
+                let n = cov_slice.len();
                 while i + 8 <= n {
                     let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
                     if word == 0 {
@@ -192,13 +190,53 @@ impl Canvas {
                     }
                     i += 1;
                 }
-            } else if is_black {
-                // Common case: black drop/box shadows (`rgba(0, 0, 0, a)`),
-                // where `sr == sg == sb == 0` so blending only scales dst by `255 - a`.
-                let mut inv_lut = [255u32; 256];
-                for c in 1..256 {
-                    inv_lut[c] = 255 - div255(c as u32 * alpha_u);
+            };
+            for py in y0..y1 {
+                let cy = (py as i32 - y) as usize;
+                let cov_row = &coverage[cy * w + sx0..cy * w + sx0 + len];
+                let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                if let Some((kx0, ky0, kx1, ky1)) = skip
+                    && cy >= ky0
+                    && cy < ky1
+                {
+                    let left = kx0.saturating_sub(sx0).min(len);
+                    let right = kx1.saturating_sub(sx0).min(len);
+                    if left > 0 {
+                        blend_span_opaque(&cov_row[..left], &mut dst_row[..left]);
+                    }
+                    if right < len {
+                        blend_span_opaque(&cov_row[right..], &mut dst_row[right..]);
+                    }
+                } else {
+                    blend_span_opaque(cov_row, dst_row);
                 }
+            }
+            return;
+        }
+        let alpha_u = alpha as u32;
+        if color == 0 {
+            #[inline(always)]
+            fn scale_black_shadow(dst: u32, inv: u32) -> u32 {
+                if dst == 0xff00_0000 {
+                    return inv << 24;
+                }
+                let da = dst >> 24;
+                let rb_p = (dst & 0x00ff_00ff) * inv + 0x0080_0080;
+                let rb = ((rb_p + ((rb_p >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+                let g = div255(((dst >> 8) & 0xff) * inv) << 8;
+                if da == 0 {
+                    rb | g
+                } else {
+                    (div255(da * inv) << 24) | rb | g
+                }
+            }
+            let mut inv_lut = [255u32; 256];
+            for c in 1..256 {
+                inv_lut[c] = 255 - div255(c as u32 * alpha_u);
+            }
+            let blend_span_black = |cov_slice: &[u8], dst_slice: &mut [u32]| {
+                let mut i = 0;
+                let n = cov_slice.len();
                 while i + 8 <= n {
                     let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
                     if word == 0 {
@@ -214,17 +252,7 @@ impl Canvas {
                         if inv == 255 {
                             continue;
                         }
-                        let dst = dst_slice[i + k];
-                        if dst == 0xff00_0000 {
-                            dst_slice[i + k] = inv << 24;
-                            continue;
-                        }
-                        let da = dst >> 24;
-                        let out_a = if da == 0 { 0 } else { div255(da * inv) };
-                        dst_slice[i + k] = (out_a << 24)
-                            | (div255(((dst >> 16) & 0xff) * inv) << 16)
-                            | (div255(((dst >> 8) & 0xff) * inv) << 8)
-                            | div255((dst & 0xff) * inv);
+                        dst_slice[i + k] = scale_black_shadow(dst_slice[i + k], inv);
                     }
                     i += 8;
                 }
@@ -233,51 +261,69 @@ impl Canvas {
                     if c != 0 {
                         let inv = inv_lut[c as usize];
                         if inv != 255 {
-                            let dst = dst_slice[i];
-                            if dst == 0xff00_0000 {
-                                dst_slice[i] = inv << 24;
-                            } else {
-                                let da = dst >> 24;
-                                let out_a = if da == 0 { 0 } else { div255(da * inv) };
-                                dst_slice[i] = (out_a << 24)
-                                    | (div255(((dst >> 16) & 0xff) * inv) << 16)
-                                    | (div255(((dst >> 8) & 0xff) * inv) << 8)
-                                    | div255((dst & 0xff) * inv);
-                            }
+                            dst_slice[i] = scale_black_shadow(dst_slice[i], inv);
                         }
                     }
                     i += 1;
                 }
-            } else {
-                while i + 8 <= n {
-                    let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
-                    if word == 0 {
-                        i += 8;
+            };
+            for py in y0..y1 {
+                let cy = (py as i32 - y) as usize;
+                let cov_row = &coverage[cy * w + sx0..cy * w + sx0 + len];
+                let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                if let Some((kx0, ky0, kx1, ky1)) = skip
+                    && cy >= ky0
+                    && cy < ky1
+                {
+                    let left = kx0.saturating_sub(sx0).min(len);
+                    let right = kx1.saturating_sub(sx0).min(len);
+                    if left > 0 {
+                        blend_span_black(&cov_row[..left], &mut dst_row[..left]);
+                    }
+                    if right < len {
+                        blend_span_black(&cov_row[right..], &mut dst_row[right..]);
+                    }
+                } else {
+                    blend_span_black(cov_row, dst_row);
+                }
+            }
+            return;
+        }
+        let mut alpha_lut = [0u32; 256];
+        for c in 1..256 {
+            alpha_lut[c] = div255(c as u32 * alpha_u);
+        }
+        let blend_span = |cov_slice: &[u8], dst_slice: &mut [u32]| {
+            let mut i = 0;
+            let n = cov_slice.len();
+            while i + 8 <= n {
+                let word = u64::from_ne_bytes(cov_slice[i..i + 8].try_into().unwrap());
+                if word == 0 {
+                    i += 8;
+                    continue;
+                }
+                for k in 0..8 {
+                    let c = cov_slice[i + k];
+                    if c == 0 {
                         continue;
                     }
-                    for k in 0..8 {
-                        let c = cov_slice[i + k];
-                        if c == 0 {
-                            continue;
-                        }
-                        let a = div255(c as u32 * alpha_u);
-                        if a == 0 {
-                            continue;
-                        }
-                        dst_slice[i + k] = blend_over(dst_slice[i + k], sr, sg, sb, a);
+                    let a = alpha_lut[c as usize];
+                    if a == 0 {
+                        continue;
                     }
-                    i += 8;
+                    dst_slice[i + k] = blend_over(dst_slice[i + k], sr, sg, sb, a);
                 }
-                while i < n {
-                    let c = cov_slice[i];
-                    if c != 0 {
-                        let a = div255(c as u32 * alpha_u);
-                        if a != 0 {
-                            dst_slice[i] = blend_over(dst_slice[i], sr, sg, sb, a);
-                        }
+                i += 8;
+            }
+            while i < n {
+                let c = cov_slice[i];
+                if c != 0 {
+                    let a = alpha_lut[c as usize];
+                    if a != 0 {
+                        dst_slice[i] = blend_over(dst_slice[i], sr, sg, sb, a);
                     }
-                    i += 1;
                 }
+                i += 1;
             }
         };
         for py in y0..y1 {
@@ -319,16 +365,37 @@ impl Canvas {
                 let sy = (py as i32 - y) as usize;
                 let src_row = &rgba[(sy * w + sx0) * 4..(sy * w + sx0 + len) * 4];
                 let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
-                for (s, dst) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+                let mut i = 0;
+                while i + 4 <= len {
+                    let s = &src_row[i * 4..i * 4 + 16];
+                    let (a0, a1, a2, a3) = (s[3], s[7], s[11], s[15]);
+                    if (a0 & a1 & a2 & a3) == 255 {
+                        dst_row[i] = rgb(s[0], s[1], s[2]);
+                        dst_row[i + 1] = rgb(s[4], s[5], s[6]);
+                        dst_row[i + 2] = rgb(s[8], s[9], s[10]);
+                        dst_row[i + 3] = rgb(s[12], s[13], s[14]);
+                    } else if (a0 | a1 | a2 | a3) != 0 {
+                        for k in 0..4 {
+                            let p = &s[k * 4..k * 4 + 4];
+                            let a = p[3];
+                            if a == 255 {
+                                dst_row[i + k] = rgb(p[0], p[1], p[2]);
+                            } else if a != 0 {
+                                dst_row[i + k] = blend_over(dst_row[i + k], p[0] as u32, p[1] as u32, p[2] as u32, a as u32);
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                while i < len {
+                    let s = &src_row[i * 4..i * 4 + 4];
                     let a = s[3];
-                    if a == 0 {
-                        continue;
-                    }
                     if a == 255 {
-                        *dst = rgb(s[0], s[1], s[2]);
-                        continue;
+                        dst_row[i] = rgb(s[0], s[1], s[2]);
+                    } else if a != 0 {
+                        dst_row[i] = blend_over(dst_row[i], s[0] as u32, s[1] as u32, s[2] as u32, a as u32);
                     }
-                    *dst = blend_over(*dst, s[0] as u32, s[1] as u32, s[2] as u32, a as u32);
+                    i += 1;
                 }
             }
         } else {

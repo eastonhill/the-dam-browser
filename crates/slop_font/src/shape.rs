@@ -262,19 +262,81 @@ impl Layout {
     pub(crate) fn has_substitutions(&self) -> bool {
         !self.gsub.active.is_empty()
     }
+}
 
-    /// Precompute bitmasks over printable ASCII bytes (`0x21..=0x7E`) whose
+/// High-frequency BMP punctuation and symbol characters precomputed on `Font`
+/// (glyph ID, advance width, GSUB/GPOS participation bitmasks) so real-world
+/// prose containing dashes, smart quotes, bullets, ellipses, or currency/symbol
+/// marks stays on the zero-allocation measurement fast path.
+pub(crate) const COMMON_PUNCT: [char; 17] = [
+    '\u{2013}', // – en-dash
+    '\u{2014}', // — em-dash
+    '\u{2018}', // ‘ left single quotation mark
+    '\u{2019}', // ’ right single quotation mark
+    '\u{201A}', // ‚ single low-9 quotation mark
+    '\u{201C}', // “ left double quotation mark
+    '\u{201D}', // ” right double quotation mark
+    '\u{201E}', // „ double low-9 quotation mark
+    '\u{2022}', // • bullet
+    '\u{2026}', // … horizontal ellipsis
+    '\u{2032}', // ′ prime
+    '\u{2033}', // ″ double prime
+    '\u{2039}', // ‹ single left-pointing angle quotation mark
+    '\u{203A}', // › single right-pointing angle quotation mark
+    '\u{20AC}', // € euro sign
+    '\u{2122}', // ™ trade mark sign
+    '\u{2212}', // − minus sign
+];
+
+#[inline(always)]
+pub(crate) fn common_punct_index(cp: u32) -> Option<usize> {
+    if !(0x2013..=0x2212).contains(&cp) {
+        return None;
+    }
+    match cp {
+        0x2013 => Some(0),
+        0x2014 => Some(1),
+        0x2018 => Some(2),
+        0x2019 => Some(3),
+        0x201A => Some(4),
+        0x201C => Some(5),
+        0x201D => Some(6),
+        0x201E => Some(7),
+        0x2022 => Some(8),
+        0x2026 => Some(9),
+        0x2032 => Some(10),
+        0x2033 => Some(11),
+        0x2039 => Some(12),
+        0x203A => Some(13),
+        0x20AC => Some(14),
+        0x2122 => Some(15),
+        0x2212 => Some(16),
+        _ => None,
+    }
+}
+
+impl Layout {
+    /// Precompute bitmasks over printable ASCII bytes (`0x21..=0x7E`), Latin-1
+    /// Supplement (`0xA0..=0xFF`, excluding `0xAD`), and `COMMON_PUNCT` whose
     /// glyph appears in the first-glyph coverage of any default active GSUB or
-    /// GPOS lookup, plus `complex_gpos_mask` for bytes touched by non-`SinglePos`/
-    /// non-`PairPos` GPOS lookups or ignored by any active GPOS lookup.
-    pub(crate) fn latin1_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128], latin1_hi_glyphs: &[u16; 96]) -> (u128, u128, u128, u128, u128) {
+    /// GPOS lookup, plus `complex_gpos_mask` for ASCII bytes touched by
+    /// non-`SinglePos`/non-`PairPos` GPOS lookups or ignored by any active GPOS lookup.
+    pub(crate) fn latin1_masks(
+        &self,
+        d: &[u8],
+        ascii_glyphs: &[u16; 128],
+        latin1_hi_glyphs: &[u16; 96],
+        common_punct_glyphs: &[u16; COMMON_PUNCT.len()],
+    ) -> (u128, u128, u128, u128, u128, u32, u32) {
         let mut gsub_mask = 0u128;
         let mut l1_gsub_mask = 0u128;
+        let mut cp_gsub_mask = 0u32;
         for lookup in self.gsub.active() {
             let chained = lookup.kind == 6;
             if !matches!(lookup.kind, 1..=6) {
                 gsub_mask = u128::MAX;
                 l1_gsub_mask = u128::MAX;
+                cp_gsub_mask = u32::MAX;
                 break;
             }
             for &t in &lookup.subtables {
@@ -282,6 +344,7 @@ impl Layout {
                     if matches!(lookup.kind, 5 | 6) && rd_u16(d, t).is_none_or(|f| !matches!(f, 1..=3)) {
                         gsub_mask = u128::MAX;
                         l1_gsub_mask = u128::MAX;
+                        cp_gsub_mask = u32::MAX;
                     }
                     continue;
                 };
@@ -291,7 +354,7 @@ impl Layout {
                         gsub_mask |= 1u128 << b;
                     }
                 }
-                for cp in 0xA1u8..=0xFF {
+                for cp in 0xA0u8..=0xFF {
                     if cp == 0xAD {
                         continue;
                     }
@@ -301,11 +364,17 @@ impl Layout {
                         l1_gsub_mask |= 1u128 << idx;
                     }
                 }
+                for (idx, &g) in common_punct_glyphs.iter().enumerate() {
+                    if g != 0 && (cp_gsub_mask & (1u32 << idx)) == 0 && coverage(d, cov, g).is_some() {
+                        cp_gsub_mask |= 1u32 << idx;
+                    }
+                }
             }
         }
         let mut gpos_mask = 0u128;
         let mut complex_gpos_mask = 0u128;
         let mut l1_gpos_mask = 0u128;
+        let mut cp_gpos_mask = 0u32;
         for lookup in self.gpos.active() {
             let chained = lookup.kind == 8;
             let simple_kind = matches!(lookup.kind, 1 | 2);
@@ -313,6 +382,7 @@ impl Layout {
                 gpos_mask = u128::MAX;
                 complex_gpos_mask = u128::MAX;
                 l1_gpos_mask = u128::MAX;
+                cp_gpos_mask = u32::MAX;
                 break;
             }
             // If a lookup's flag skips an ASCII printable glyph (e.g. a mark),
@@ -332,6 +402,7 @@ impl Layout {
                         gpos_mask = u128::MAX;
                         complex_gpos_mask = u128::MAX;
                         l1_gpos_mask = u128::MAX;
+                        cp_gpos_mask = u32::MAX;
                     }
                     continue;
                 };
@@ -344,7 +415,7 @@ impl Layout {
                         }
                     }
                 }
-                for cp in 0xA1u8..=0xFF {
+                for cp in 0xA0u8..=0xFF {
                     if cp == 0xAD {
                         continue;
                     }
@@ -354,9 +425,14 @@ impl Layout {
                         l1_gpos_mask |= 1u128 << idx;
                     }
                 }
+                for (idx, &g) in common_punct_glyphs.iter().enumerate() {
+                    if g != 0 && (cp_gpos_mask & (1u32 << idx)) == 0 && coverage(d, cov, g).is_some() {
+                        cp_gpos_mask |= 1u32 << idx;
+                    }
+                }
             }
         }
-        (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask)
+        (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask, cp_gsub_mask, cp_gpos_mask)
     }
 
     /// Build the default-instance ASCII `SinglePos` + `PairPos` + legacy `kern`
@@ -2021,6 +2097,7 @@ impl Font {
         let mut n = 0usize;
         let mut ascii_mask = 0u128;
         let mut l1_mask = 0u128;
+        let mut cp_mask = 0u32;
         let mut has_non_latin1 = false;
         for (cluster, c) in text.char_indices() {
             if n >= 64 {
@@ -2037,7 +2114,7 @@ impl Font {
                 }
                 ascii_mask |= 1u128 << u;
                 (g, self.ascii_advances[u as usize])
-            } else if (0xA1..=0xFF).contains(&u) && u != 0xAD {
+            } else if (0xA0..=0xFF).contains(&u) && u != 0xAD {
                 let idx = (u - 0xA0) as usize;
                 let g = self.latin1_hi_glyphs[idx];
                 if g == 0 {
@@ -2045,6 +2122,13 @@ impl Font {
                 }
                 l1_mask |= 1u128 << idx;
                 (g, self.latin1_hi_advances[idx])
+            } else if let Some(idx) = common_punct_index(u) {
+                let g = self.common_punct_glyphs[idx];
+                if g == 0 {
+                    return None;
+                }
+                cp_mask |= 1u32 << idx;
+                (g, self.common_punct_advances[idx])
             } else {
                 if matches!(classify(c), Class::Ignored | Class::Space)
                     || is_combining_mark(c)
@@ -2065,12 +2149,14 @@ impl Font {
         }
         let need_gsub = (ascii_mask & self.ascii_gsub_mask) != 0
             || (l1_mask & self.latin1_hi_gsub_mask) != 0
+            || (cp_mask & self.common_punct_gsub_mask) != 0
             || (has_non_latin1 && self.layout.has_substitutions());
         if need_gsub {
             return None;
         }
         let need_gpos = (ascii_mask & self.ascii_gpos_mask) != 0
             || (l1_mask & self.latin1_hi_gpos_mask) != 0
+            || (cp_mask & self.common_punct_gpos_mask) != 0
             || self.layout.kern.is_some()
             || (has_non_latin1 && self.layout.has_kerning());
         let scale = px_size / self.units_per_em as f32;

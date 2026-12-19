@@ -152,20 +152,27 @@ pub struct Font {
     /// Lock-free per-glyph advance cache (f32 bits, NaN = uncomputed) when
     /// `coords` is non-empty, avoiding repeated `HVAR`/`gvar` decoding.
     var_advances: std::sync::Arc<Vec<std::sync::atomic::AtomicU32>>,
-    /// Precomputed ASCII (`0x00..=0x7F`) and Latin-1 Supplement (`0xA0..=0xFF`)
-    /// glyph IDs and default-instance advances (in font units).
+    /// Precomputed ASCII (`0x00..=0x7F`), Latin-1 Supplement (`0xA0..=0xFF`),
+    /// and common BMP punctuation (`–—‘’‚“”„•…′″‹›€™−`) glyph IDs and
+    /// default-instance advances (in font units).
     ascii_glyphs: [u16; 128],
     ascii_advances: [u16; 128],
     latin1_hi_glyphs: [u16; 96],
     latin1_hi_advances: [u16; 96],
+    common_punct_glyphs: [u16; shape::COMMON_PUNCT.len()],
+    common_punct_advances: [u16; shape::COMMON_PUNCT.len()],
     /// Bitmasks over ASCII bytes `0x21..=0x7E` whose glyph can trigger default
     /// active GSUB / GPOS lookups.
     ascii_gsub_mask: u128,
     ascii_gpos_mask: u128,
-    /// Bitmasks over Latin-1 Supplement `0xA1..=0xFF` (bit `cp - 0xA0`, excluding
+    /// Bitmasks over Latin-1 Supplement `0xA0..=0xFF` (bit `cp - 0xA0`, excluding
     /// `0xAD` soft hyphen) whose glyph can trigger default active GSUB / GPOS lookups.
     latin1_hi_gsub_mask: u128,
     latin1_hi_gpos_mask: u128,
+    /// Bitmasks over `shape::COMMON_PUNCT` whose glyph can trigger default
+    /// active GSUB / GPOS lookups.
+    common_punct_gsub_mask: u32,
+    common_punct_gpos_mask: u32,
     /// Subset of `ascii_gpos_mask` that requires full GPOS evaluation (e.g.
     /// mark attachment, contextual GPOS, ignored ASCII glyphs, or two-glyph
     /// `PairPos` with non-zero second value record). Bytes NOT in this mask
@@ -322,10 +329,14 @@ impl Font {
             ascii_advances: [0; 128],
             latin1_hi_glyphs: [0; 96],
             latin1_hi_advances: [0; 96],
+            common_punct_glyphs: [0; shape::COMMON_PUNCT.len()],
+            common_punct_advances: [0; shape::COMMON_PUNCT.len()],
             ascii_gsub_mask: u128::MAX,
             ascii_gpos_mask: u128::MAX,
             latin1_hi_gsub_mask: u128::MAX,
             latin1_hi_gpos_mask: u128::MAX,
+            common_punct_gsub_mask: u32::MAX,
+            common_punct_gpos_mask: u32::MAX,
             ascii_complex_gpos_mask: u128::MAX,
             ascii_kern: std::sync::Arc::new(std::sync::OnceLock::new()),
             color,
@@ -341,13 +352,20 @@ impl Font {
             font.latin1_hi_glyphs[idx] = g;
             font.latin1_hi_advances[idx] = font.advance_width(g);
         }
-        let (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask) =
-            font.layout.latin1_masks(&font.data, &font.ascii_glyphs, &font.latin1_hi_glyphs);
+        for (idx, &ch) in shape::COMMON_PUNCT.iter().enumerate() {
+            let g = font.glyph_index_uncached(ch);
+            font.common_punct_glyphs[idx] = g;
+            font.common_punct_advances[idx] = font.advance_width(g);
+        }
+        let (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask, cp_gsub_mask, cp_gpos_mask) =
+            font.layout.latin1_masks(&font.data, &font.ascii_glyphs, &font.latin1_hi_glyphs, &font.common_punct_glyphs);
         font.ascii_gsub_mask = gsub_mask;
         font.ascii_gpos_mask = gpos_mask;
         font.ascii_complex_gpos_mask = complex_gpos_mask;
         font.latin1_hi_gsub_mask = l1_gsub_mask;
         font.latin1_hi_gpos_mask = l1_gpos_mask;
+        font.common_punct_gsub_mask = cp_gsub_mask;
+        font.common_punct_gpos_mask = cp_gpos_mask;
         Ok(font)
     }
 
@@ -751,6 +769,9 @@ impl Font {
         }
         if (0xA0..=0xFF).contains(&cp) {
             return self.latin1_hi_glyphs[(cp - 0xA0) as usize];
+        }
+        if let Some(idx) = shape::common_punct_index(cp) {
+            return self.common_punct_glyphs[idx];
         }
         self.glyph_index_uncached(c)
     }
@@ -1466,6 +1487,15 @@ mod tests {
                 "·",
                 "«bonjour»",
                 "“hello”",
+                "—",
+                "–",
+                "word—word",
+                "10–20",
+                "wait…",
+                "€99™",
+                "−42",
+                "•",
+                "\u{00A0}",
                 "fi-ö",
                 "AVÅ",
             ] {
