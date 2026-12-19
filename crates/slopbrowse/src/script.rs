@@ -1130,9 +1130,33 @@ impl State {
         }
         // The boxes of the same layout as the runs: `geometry` may hold the
         // window's (or renderer's) boxes instead, laid out at another scroll.
-        let geometry = match self.hit_layout.borrow().as_ref() {
-            Some(layout) => element_boxes(layout, self.layout_scroll.get()),
-            None => self.geometry.borrow().clone(),
+        // When `geometry_own` is true, `self.geometry` already holds `hit_layout`'s
+        // boxes at `layout_scroll`, avoiding an O(N) `element_boxes` rebuild per call;
+        // otherwise cache `hit_boxes` once per `(version, layout_scroll)`.
+        let scroll_bits = self.layout_scroll.get().to_bits();
+        let own_geom_guard = if self.geometry_own.get() || self.hit_layout.borrow().is_none() {
+            Some(self.geometry.borrow())
+        } else {
+            None
+        };
+        let cached_hit_boxes: Option<Rc<std::collections::HashMap<NodeId, [f32; 4]>>> = if own_geom_guard.is_none() {
+            let existing = self.hit_boxes.borrow().as_ref().and_then(|(v, sb, m)| (*v == version && *sb == scroll_bits).then(|| m.clone()));
+            if let Some(m) = existing {
+                Some(m)
+            } else if let Some(layout) = self.hit_layout.borrow().as_ref() {
+                let m = Rc::new(element_boxes(layout, self.layout_scroll.get()));
+                *self.hit_boxes.borrow_mut() = Some((version, scroll_bits, m.clone()));
+                Some(m)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let geometry: &std::collections::HashMap<NodeId, [f32; 4]> = match (&own_geom_guard, &cached_hit_boxes) {
+            (Some(g), _) => g,
+            (_, Some(m)) => m,
+            _ => return None,
         };
         let root_box = *geometry.get(&root)?;
         let dom = self.dom.borrow();
@@ -1160,6 +1184,51 @@ impl State {
         let runs = self.text_runs.borrow().clone();
         let mut fonts = self.fonts.borrow_mut();
         let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
+        let filtered_runs: Option<Vec<crate::caret::TextRun>> = if runs.len() > 64 {
+            let index_entry = self.text_runs_index.borrow().as_ref().and_then(|(v, ma, mb, idx)| (*v == version).then(|| (*ma, *mb, idx.clone())));
+            let (max_above, max_below, by_y) = match index_entry {
+                Some(e) => e,
+                None => {
+                    let mut seen_metrics = std::collections::HashSet::new();
+                    let mut max_above = 0.0f32;
+                    let mut max_below = 0.0f32;
+                    let mut by_y: Vec<(f32, u32)> = Vec::with_capacity(runs.len());
+                    for (i, run) in runs.iter().enumerate() {
+                        if seen_metrics.insert((run.font, run.size.to_bits())) {
+                            let m = fonts.get(run.font).font().v_metrics(run.size);
+                            if m.ascent.is_finite() {
+                                max_above = max_above.max(m.ascent.max(0.0));
+                            }
+                            if m.descent.is_finite() {
+                                max_below = max_below.max(m.descent.max(0.0));
+                            }
+                        }
+                        by_y.push((run.baseline, i as u32));
+                    }
+                    by_y.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let by_y = Rc::new(by_y);
+                    *self.text_runs_index.borrow_mut() = Some((version, max_above, max_below, by_y.clone()));
+                    (max_above, max_below, by_y)
+                }
+            };
+            let [bx, by, bw, bh] = root_box;
+            let lo_y = by - 1.0 - max_below;
+            let hi_y = by + bh + 1.0 + max_above;
+            let x_max = bx + bw + 1.0;
+            let start = by_y.partition_point(|&(b, _)| b < lo_y);
+            let end = by_y.partition_point(|&(b, _)| b <= hi_y);
+            let mut idxs: Vec<u32> = Vec::with_capacity(end.saturating_sub(start));
+            for &(_, idx) in &by_y[start..end] {
+                if runs[idx as usize].x <= x_max {
+                    idxs.push(idx);
+                }
+            }
+            idxs.sort_unstable();
+            Some(idxs.into_iter().map(|i| runs[i as usize].clone()).collect())
+        } else {
+            None
+        };
+        let active_runs: &[crate::caret::TextRun] = filtered_runs.as_deref().unwrap_or(&runs);
         let mut measure = |run: &crate::caret::TextRun| {
             let r = fonts.get(run.font);
             let m = r.font().v_metrics(run.size);
@@ -1172,7 +1241,7 @@ impl State {
             }
             crate::caret::Measured { edges, ascent: m.ascent, descent: m.descent }
         };
-        let map = Rc::new(crate::caret::TextMap::build(&dom, root, root_box, &runs, &style, &mut measure));
+        let map = Rc::new(crate::caret::TextMap::build(&dom, root, root_box, active_runs, &style, &mut measure));
         if std::env::var_os("SLOP_DEBUG_CARET").is_some() {
             let inside = runs.iter().filter(|r| r.baseline >= root_box[1] && r.baseline <= root_box[1] + root_box[3]).count();
             eprintln!("[caret] root {root} box {root_box:?} runs {} inside {inside} matched {} viewport {:?} scroll {}", runs.len(), map.matched(), self.viewport.get(), self.layout_scroll.get());
@@ -2166,6 +2235,11 @@ struct State {
     /// The text runs of `hit_layout` (its display list is not kept), for
     /// the caret and the selection's boxes (`caret.rs`).
     text_runs: RefCell<Rc<Vec<crate::caret::TextRun>>>,
+    /// Cached baseline-sorted index into `text_runs` (`(version, max_above, max_below, sorted[(baseline, idx)])`)
+    /// so `text_map(root)` binary-searches runs intersecting `root_box` in O(log N + K).
+    text_runs_index: RefCell<Option<(u64, f32, f32, Rc<Vec<(f32, u32)>>)>>,
+    /// Cached `element_boxes(hit_layout, layout_scroll)` when `geometry_own` is false.
+    hit_boxes: RefCell<Option<(u64, u32, Rc<std::collections::HashMap<NodeId, [f32; 4]>>)>>,
     /// The last text map made: for this layout version and root element.
     text_map: RefCell<Option<(u64, NodeId, Rc<crate::caret::TextMap>)>>,
     /// `document.referrer`.
@@ -4678,6 +4752,8 @@ impl State {
         *self.overflow_extents.borrow_mut() = crate::overflow_extents(&layout);
         self.page_size.set(ScrollOffset::new(layout.width, layout.height));
         *self.text_runs.borrow_mut() = Rc::new(text_runs(std::mem::take(&mut layout.items), layout.scroll_x, cur_scroll));
+        *self.text_runs_index.borrow_mut() = None;
+        *self.hit_boxes.borrow_mut() = None;
         self.transformed_bounds.take();
         *self.hit_layout.borrow_mut() = Some(layout);
         self.geometry_own.set(true);
@@ -4848,6 +4924,8 @@ impl State {
             self.layout_struct_dirty.set(true);
             self.geometry.borrow_mut().clear();
             *self.hit_layout.borrow_mut() = None;
+            *self.hit_boxes.borrow_mut() = None;
+            *self.text_runs_index.borrow_mut() = None;
         }
     }
 
@@ -6863,6 +6941,8 @@ impl ScriptHost {
             geometry_own: Cell::new(false),
             hit_version: Cell::new(0),
             text_runs: RefCell::default(),
+            text_runs_index: RefCell::new(None),
+            hit_boxes: RefCell::new(None),
             text_map: RefCell::new(None),
             referrer: RefCell::default(),
             blob_scripts: RefCell::default(),
@@ -30554,6 +30634,67 @@ mod tests {
             })()
         "#);
         assert_eq!(named_ok.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn indexed_text_map_range_rects_and_canvas_arc_fast_path() {
+        let mut rows = String::new();
+        for i in 0..100 {
+            rows.push_str(&format!(
+                "<div class='row' id='r{i}' style='height:20px;line-height:20px'><span>Line {i}:</span> <b>alpha_{i}</b> beta</div>"
+            ));
+        }
+        let html = format!(
+            "<style>body{{margin:0}}.row{{height:20px;line-height:20px}}</style><canvas id='cv' width='64' height='64'></canvas>{rows}"
+        );
+        let mut h = host(&html);
+        let ok = h.eval_string(r#"
+            (() => {
+                // 1. Exercise indexed TextMap (>64 text runs) across top, middle, and bottom rows.
+                const sel = window.getSelection();
+                let baseTop = null;
+                for (const idx of [0, 17, 50, 88, 99]) {
+                    const row = document.getElementById('r' + idx);
+                    const range = document.createRange();
+                    range.selectNodeContents(row);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    const r = range.getBoundingClientRect();
+                    if (!(r.width > 40 && r.height >= 10)) return 'fail:rect-' + idx + ':' + r.width + 'x' + r.height;
+                    if (baseTop === null) baseTop = r.top;
+                    const expectedTop = baseTop + idx * 20;
+                    if (Math.abs(r.top - expectedTop) > 4) return 'fail:top-' + idx + ':' + r.top + 'vs' + expectedTop;
+                }
+                // 2. Exercise Canvas 2D arc/ellipse/arcTo fast-path validation (numeric, non-finite, negative, coerced).
+                const ctx = document.getElementById('cv').getContext('2d');
+                ctx.fillStyle = '#00ff00';
+                ctx.beginPath();
+                ctx.arc(32, 32, 16, 0, Math.PI * 2);
+                ctx.fill();
+                const px = ctx.getImageData(32, 32, 1, 1).data;
+                if (px[1] < 240 || px[3] < 240) return 'fail:arc-fill';
+                // Non-finite args must silently return BEFORE negative-radius IndexSizeError.
+                ctx.arc(NaN, 0, -5, 0, 1);
+                ctx.arc(0, Infinity, -5, 0, 1);
+                ctx.ellipse(0, 0, -1, NaN, 0, 0, 1);
+                ctx.arcTo(Infinity, 0, 1, 1, -1);
+                // String coercion still works.
+                ctx.arc('10', '10', '4', '0', '6.28');
+                // Negative finite radius throws IndexSizeError.
+                let threw = 0;
+                for (const fn of [
+                    () => ctx.arc(10, 10, -1, 0, 6.28),
+                    () => ctx.ellipse(10, 10, -1, 5, 0, 0, 6.28),
+                    () => ctx.arcTo(10, 10, 20, 20, -1),
+                ]) {
+                    try { fn(); } catch (e) { if (e && e.name === 'IndexSizeError') threw++; }
+                }
+                if (threw !== 3) return 'fail:neg-' + threw;
+                return 'ok';
+            })()
+        "#);
+        assert_eq!(ok.as_deref(), Some("ok"));
+        assert!(h.state.text_runs_index.borrow().is_some(), "expected >64 text runs to populate baseline-sorted text_runs_index");
     }
 }
 

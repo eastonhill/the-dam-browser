@@ -2063,21 +2063,28 @@ const CANVAS_PROTO_PATCH_JS: &str = r#"(function(canvasNative) {
   };
 
   // 7. Harden arc / ellipse / arcTo: non-finite args silently return BEFORE negative-radius IndexSizeError.
+  // Fast-path numeric arguments (`typeof === 'number'` + `x - x !== 0`) to avoid 10–14 builtin calls per arc.
   proto.arc = function arc(x, y, r, a0, a1, ccw) {
-    x = Number(x); y = Number(y); r = Number(r); a0 = Number(a0); a1 = Number(a1);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r) || !Number.isFinite(a0) || !Number.isFinite(a1)) return;
+    if (typeof x !== 'number' || typeof y !== 'number' || typeof r !== 'number' || typeof a0 !== 'number' || typeof a1 !== 'number') {
+      x = Number(x); y = Number(y); r = Number(r); a0 = Number(a0); a1 = Number(a1);
+    }
+    if (x - x !== 0 || y - y !== 0 || r - r !== 0 || a0 - a0 !== 0 || a1 - a1 !== 0) return;
     if (r < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
     canvasNative.arc(this._id, x, y, r, a0, a1, ccw ? 1 : 0);
   };
   proto.ellipse = function ellipse(x, y, rx, ry, rot, a0, a1, ccw) {
-    x = Number(x); y = Number(y); rx = Number(rx); ry = Number(ry); rot = Number(rot); a0 = Number(a0); a1 = Number(a1);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rot) || !Number.isFinite(a0) || !Number.isFinite(a1)) return;
+    if (typeof x !== 'number' || typeof y !== 'number' || typeof rx !== 'number' || typeof ry !== 'number' || typeof rot !== 'number' || typeof a0 !== 'number' || typeof a1 !== 'number') {
+      x = Number(x); y = Number(y); rx = Number(rx); ry = Number(ry); rot = Number(rot); a0 = Number(a0); a1 = Number(a1);
+    }
+    if (x - x !== 0 || y - y !== 0 || rx - rx !== 0 || ry - ry !== 0 || rot - rot !== 0 || a0 - a0 !== 0 || a1 - a1 !== 0) return;
     if (rx < 0 || ry < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
     canvasNative.ellipse(this._id, x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0);
   };
   proto.arcTo = function arcTo(x1, y1, x2, y2, r) {
-    x1 = Number(x1); y1 = Number(y1); x2 = Number(x2); y2 = Number(y2); r = Number(r);
-    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(r)) return;
+    if (typeof x1 !== 'number' || typeof y1 !== 'number' || typeof x2 !== 'number' || typeof y2 !== 'number' || typeof r !== 'number') {
+      x1 = Number(x1); y1 = Number(y1); x2 = Number(x2); y2 = Number(y2); r = Number(r);
+    }
+    if (x1 - x1 !== 0 || y1 - y1 !== 0 || x2 - x2 !== 0 || y2 - y2 !== 0 || r - r !== 0) return;
     if (r < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
     canvasNative.arcTo(this._id, x1, y1, x2, y2, r);
   };
@@ -2128,20 +2135,26 @@ const CANVAS_PROTO_PATCH_JS: &str = r#"(function(canvasNative) {
       if (p) this._ops.push(['roundRectXY', ...p]);
     };
     p2.arc = function arc(x, y, r, a0, a1, ccw) {
-      x = Number(x); y = Number(y); r = Number(r); a0 = Number(a0); a1 = Number(a1);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r) || !Number.isFinite(a0) || !Number.isFinite(a1)) return;
+      if (typeof x !== 'number' || typeof y !== 'number' || typeof r !== 'number' || typeof a0 !== 'number' || typeof a1 !== 'number') {
+        x = Number(x); y = Number(y); r = Number(r); a0 = Number(a0); a1 = Number(a1);
+      }
+      if (x - x !== 0 || y - y !== 0 || r - r !== 0 || a0 - a0 !== 0 || a1 - a1 !== 0) return;
       if (r < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
       this._ops.push(['arc', x, y, r, a0, a1, ccw ? 1 : 0]);
     };
     p2.ellipse = function ellipse(x, y, rx, ry, rot, a0, a1, ccw) {
-      x = Number(x); y = Number(y); rx = Number(rx); ry = Number(ry); rot = Number(rot); a0 = Number(a0); a1 = Number(a1);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rot) || !Number.isFinite(a0) || !Number.isFinite(a1)) return;
+      if (typeof x !== 'number' || typeof y !== 'number' || typeof rx !== 'number' || typeof ry !== 'number' || typeof rot !== 'number' || typeof a0 !== 'number' || typeof a1 !== 'number') {
+        x = Number(x); y = Number(y); rx = Number(rx); ry = Number(ry); rot = Number(rot); a0 = Number(a0); a1 = Number(a1);
+      }
+      if (x - x !== 0 || y - y !== 0 || rx - rx !== 0 || ry - ry !== 0 || rot - rot !== 0 || a0 - a0 !== 0 || a1 - a1 !== 0) return;
       if (rx < 0 || ry < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
       this._ops.push(['ellipse', x, y, rx, ry, rot, a0, a1, ccw ? 1 : 0]);
     };
     p2.arcTo = function arcTo(x1, y1, x2, y2, r) {
-      x1 = Number(x1); y1 = Number(y1); x2 = Number(x2); y2 = Number(y2); r = Number(r);
-      if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(r)) return;
+      if (typeof x1 !== 'number' || typeof y1 !== 'number' || typeof x2 !== 'number' || typeof y2 !== 'number' || typeof r !== 'number') {
+        x1 = Number(x1); y1 = Number(y1); x2 = Number(x2); y2 = Number(y2); r = Number(r);
+      }
+      if (x1 - x1 !== 0 || y1 - y1 !== 0 || x2 - x2 !== 0 || y2 - y2 !== 0 || r - r !== 0) return;
       if (r < 0) throw new DOMException('The radius provided is negative.', 'IndexSizeError');
       this._ops.push(['arcTo', x1, y1, x2, y2, r]);
     };

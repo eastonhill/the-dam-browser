@@ -172,10 +172,13 @@ impl TextMap {
         let mut line_of_run: Option<(f32, f32, f32)> = None; // top, bottom, the last run's left
         let mut lines: Vec<Line> = Vec::new();
         for run in runs {
+            if run.x > bx + bw + 1.0 {
+                continue;
+            }
             let m = measure(run);
             let (top, bottom) = (run.baseline - m.ascent, run.baseline + m.descent);
             let right = m.edges.last().copied().unwrap_or(run.x);
-            if bottom < by - 1.0 || top > by + bh + 1.0 || right < bx - 1.0 || run.x > bx + bw + 1.0 {
+            if bottom < by - 1.0 || top > by + bh + 1.0 || right < bx - 1.0 {
                 continue;
             }
             // A new line: little vertical overlap with the current one, or back
