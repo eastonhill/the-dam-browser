@@ -7029,6 +7029,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 entry.outbox.fetch_sub(1, Ordering::SeqCst);
                             } else {
                                 entry.active.store(false, Ordering::SeqCst);
+                                notify_script_wake();
                             }
                         } else {
                             reg.pending_pictures.insert(frame_id, img);
@@ -7039,6 +7040,8 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             entry.outbox.fetch_add(1, Ordering::SeqCst);
                             if entry.from_tx.send(crate::frames::FromFrame::Message { json, buffers, origin }).is_err() {
                                 entry.outbox.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                notify_script_wake();
                             }
                         }
                     }
@@ -7049,6 +7052,8 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             entry.outbox.fetch_add(1, Ordering::SeqCst);
                             if entry.from_tx.send(crate::frames::FromFrame::Navigate(parsed)).is_err() {
                                 entry.outbox.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                notify_script_wake();
                             }
                         }
                     }

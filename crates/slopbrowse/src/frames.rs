@@ -187,6 +187,8 @@ impl ParentLink {
         self.outbox.fetch_add(1, Ordering::SeqCst);
         if self.to.send(message).is_err() {
             self.outbox.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            crate::multiprocess::notify_script_wake();
         }
     }
 }

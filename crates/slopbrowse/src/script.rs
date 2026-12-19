@@ -1393,22 +1393,51 @@ fn css_split_rules(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether changing text inside `id` can affect CSS styles, sheets, form
+/// How changing text inside `id` can affect CSS styles, sheets, form
 /// validity pseudo-classes or inline SVG rendering.
-fn text_affects_styles(dom: &Document, id: NodeId) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextStyleEffect {
+    None,
+    Sheet,
+    Subtree(NodeId),
+}
+
+fn text_style_effect(dom: &Document, id: NodeId) -> TextStyleEffect {
     let mut cur = Some(id);
+    let mut subtree_root: Option<NodeId> = None;
+    let mut dir_stopped = false;
     while let Some(n) = cur {
         if let Some(e) = dom.element(n) {
+            if e.name == "style" {
+                return TextStyleEffect::Sheet;
+            }
             if e.namespace != Namespace::Html
-                || matches!(e.name.as_str(), "style" | "textarea" | "option" | "select" | "script" | "bdi")
-                || e.attr("dir").is_some_and(|d| d.eq_ignore_ascii_case("auto"))
+                || matches!(e.name.as_str(), "textarea" | "option" | "select" | "script")
             {
-                return true;
+                subtree_root = Some(n);
+            }
+            if !dir_stopped {
+                if e.is_html("bdi") || e.attr("dir").is_some_and(|d| d.eq_ignore_ascii_case("auto")) {
+                    subtree_root = Some(n);
+                    dir_stopped = true;
+                } else if e.namespace == Namespace::Html
+                    && (matches!(e.name.as_str(), "script" | "textarea")
+                        || e.attr("dir").is_some_and(|d| d.eq_ignore_ascii_case("ltr") || d.eq_ignore_ascii_case("rtl")))
+                {
+                    dir_stopped = true;
+                }
             }
         }
         cur = dom.parent(n);
     }
-    false
+    match subtree_root {
+        Some(root) => TextStyleEffect::Subtree(root),
+        None => TextStyleEffect::None,
+    }
+}
+
+fn text_affects_styles(dom: &Document, id: NodeId) -> bool {
+    text_style_effect(dom, id) != TextStyleEffect::None
 }
 
 /// Collect the nearest ancestor (including `start`) whose directionality is
@@ -2412,6 +2441,9 @@ struct State {
     media_wake: Cell<Option<Instant>>,
     /// The page has loaded ([`ScriptHost::loaded`]): requests run in the background.
     live: Cell<bool>,
+    /// Monotonic counter incremented on each top-level JS task (for per-task
+    /// Web Animations `document.timeline.currentTime` caching without 0 ms timers).
+    task_id: Cell<u32>,
     next_fetch: Cell<u32>,
     /// Background requests started and not yet handed to the page.
     fetches_pending: Cell<u32>,
@@ -3834,6 +3866,51 @@ impl State {
             self.touch_text_only();
             return;
         }
+        self.touch_subtrees_with_dom(Some(dom), &roots);
+    }
+
+    /// Incremental invalidation when text changes inside a style-affecting
+    /// non-`<style>` subtree (e.g. `dir="auto"`, `<bdi>`, `<svg>`, `<textarea>`,
+    /// `<option>`, `<select>`, `<script>`): restyles only `root` and any
+    /// affected `:has()` / `dir="auto"` ancestors instead of forcing a full
+    /// document restyle.
+    fn touch_text_style_subtree(&self, dom: &Document, id: NodeId, root: NodeId, changed: &[NodeId]) {
+        let doc_el = dom.document_element();
+        if root == Document::ROOT || Some(root) == doc_el {
+            self.touch();
+            return;
+        }
+        let existing_prepared = self.prepared.borrow().clone();
+        let prepared = existing_prepared.or_else(|| {
+            self.live.get().then(|| {
+                let (width, height) = self.viewport.get();
+                let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+                self.prepared_sheets(dom, &env)
+            })
+        });
+        let Some(p) = prepared else {
+            self.touch();
+            return;
+        };
+        let mut roots = vec![root];
+        if id != root && dom.element(id).is_some() {
+            roots.push(id);
+        }
+        let parent = dom.parent(id).unwrap_or(root);
+        let root_parent = dom.parent(root).unwrap_or(root);
+        if !p.collect_has_for_nodes(dom, parent, changed, &mut roots)
+            || !p.collect_has_for_tree(dom, root_parent, Some(root), &mut roots)
+        {
+            self.touch();
+            return;
+        }
+        collect_dir_auto_ancestors(dom, root, &mut roots);
+        if roots.iter().any(|&r| r == Document::ROOT || Some(r) == doc_el) {
+            self.touch();
+            return;
+        }
+        self.layout_struct_dirty.set(true);
+        self.ui_hints.borrow_mut().layout_needed = true;
         self.touch_subtrees_with_dom(Some(dom), &roots);
     }
 
@@ -7324,6 +7401,131 @@ impl State {
         Ok(out)
     }
 
+    /// Returns the element `NodeId`s in light-DOM pre-order under `scope_id`
+    /// (or the whole document when `None`) whose computed `view-transition-name`
+    /// is neither `none` nor empty, skipping unrendered `display: none` subtrees
+    /// (except `documentElement` / `scope_id` themselves). Avoids wrapping every
+    /// DOM node in JS and issuing tens of thousands of FFI `computedStyle` calls
+    /// (and `display: none` `gcs miss` storms) during `startViewTransition()`.
+    fn view_transition_candidates(&self, scope_id: Option<NodeId>) -> Option<Vec<NodeId>> {
+        {
+            let dom = self.dom.borrow();
+            if let Some(sid) = scope_id {
+                if !State::in_main_doc(&dom, sid) {
+                    return None;
+                }
+            }
+        }
+        // Bring `last_styles` up to date once without per-element misses.
+        if self.sheets_dirty.get() {
+            self.refresh_sheets();
+        }
+        {
+            let dom = self.dom.borrow();
+            let (width, height) = self.viewport.get();
+            let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+            let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|a| {
+                self.headless_anim_version.get() != self.main_version.get()
+                    || (a.is_active() && self.headless_anim_now.get() != a.now.to_bits())
+            });
+            let dirty = if anims_stale {
+                StyleDirty::Full
+            } else {
+                std::mem::replace(&mut *self.style_dirty.borrow_mut(), StyleDirty::Clean)
+            };
+            let need_compute = !matches!(dirty, StyleDirty::Clean) || self.last_styles.borrow().is_none();
+            if need_compute {
+                let prepared = self.prepared_sheets(&dom, &env);
+                let containers = self.container_sizes.borrow().clone();
+                let mut fonts = self.fonts.borrow_mut();
+                let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
+                let mut anims_guard = self.headless_animations.borrow_mut();
+                if let Some(anims) = anims_guard.as_mut() {
+                    if anims.now == 0.0 {
+                        anims.now = self.started.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
+                let updated = match (dirty, self.last_styles.borrow_mut().take()) {
+                    (StyleDirty::Subtrees(roots), Some(mut cached)) => {
+                        cached.extend_len(dom.nodes.len());
+                        let res = slop_css::selector::with_match_context(target, is_xml, || {
+                            with_page_style_env(fonts, || {
+                                prepared.restyle_subtrees_timed(&dom, &mut cached, &roots, &containers, anims_guard.as_mut())
+                            })
+                        });
+                        match res {
+                            Some(_) => cached,
+                            None => slop_css::selector::with_match_context(target, is_xml, || {
+                                with_page_style_env(fonts, || prepared.style(&dom, &containers, anims_guard.as_mut()))
+                            }),
+                        }
+                    }
+                    _ => slop_css::selector::with_match_context(target, is_xml, || {
+                        with_page_style_env(fonts, || prepared.style(&dom, &containers, anims_guard.as_mut()))
+                    }),
+                };
+                if let Some(anims) = anims_guard.as_ref() {
+                    self.headless_anim_version.set(self.main_version.get());
+                    self.headless_anim_now.set(anims.now.to_bits());
+                }
+                *self.last_styles.borrow_mut() = Some(updated);
+                self.styles.borrow_mut().clear();
+                self.miss_time.set(Duration::ZERO);
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut fallback_special = Vec::new();
+        {
+            let dom = self.dom.borrow();
+            let last_styles = self.last_styles.borrow();
+            let styles = last_styles.as_ref()?;
+            let doc_el = dom.document_element();
+            let start = scope_id.unwrap_or(Document::ROOT);
+            let mut stack = vec![start];
+            while let Some(n) = stack.pop() {
+                if n == Document::ROOT {
+                    for &c in dom.children(n).iter().rev() {
+                        stack.push(c);
+                    }
+                    continue;
+                }
+                if dom.element(n).is_none() {
+                    continue;
+                }
+                let is_special = Some(n) == doc_el || Some(n) == scope_id;
+                match styles.get(n).and_then(|s| s.as_ref()) {
+                    Some(s) => {
+                        if s.view_transition_name.as_deref().is_some_and(|v| !v.is_empty() && v != "none") {
+                            out.push(n);
+                        }
+                        if s.display != slop_style::Display::None {
+                            for &c in dom.children(n).iter().rev() {
+                                stack.push(c);
+                            }
+                        }
+                    }
+                    None => {
+                        if is_special {
+                            fallback_special.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        for n in fallback_special {
+            if self
+                .computed_style_in(n, None)
+                .and_then(|s| s.view_transition_name.as_deref().map(|v| !v.is_empty() && v != "none"))
+                .unwrap_or(false)
+            {
+                out.push(n);
+            }
+        }
+        Some(out)
+    }
+
     /// Runs a network request, counting the time as waiting.
     /// With SLOP_DEBUG_WAIT set, waits of 50 ms or more are printed with `what`.
     fn timed<T>(&self, what: &dyn std::fmt::Display, request: impl FnOnce() -> T) -> T {
@@ -7973,6 +8175,7 @@ impl ScriptHost {
             media_scan: Cell::new(true),
             media_wake: Cell::new(None),
             live: Cell::new(false),
+            task_id: Cell::new(0),
             next_fetch: Cell::new(0),
             fetches_pending: Cell::new(0),
             fetches_done: Arc::default(),
@@ -8306,6 +8509,7 @@ impl ScriptHost {
         if left.is_zero() {
             return false;
         }
+        self.state.task_id.set(self.state.task_id.get().wrapping_add(1));
         self.rt.clear_interrupt();
         self.rt.set_time_limit(Some(left.min(TASK_LIMIT) + extra));
         true
@@ -9559,17 +9763,21 @@ impl ScriptHost {
     pub fn next_timer(&self) -> Option<Instant> {
         let timers = self.state.timers.borrow().iter().map(|t| t.1).min();
         let scan = self.state.media_scan.get().then(Instant::now);
-        // Background requests: wake immediately when any answer/image/script/module is ready, else poll every 5 ms.
+        let live = self.state.live.get();
+        // Background requests: wake immediately when any answer/image/script/module is ready;
+        // in live windows completion threads call `notify_script_wake()`, so use a relaxed fallback poll.
         let fetches = if self.state.fetches_pending.get() > 0 {
             let ready = self.state.fetches_done.try_lock().is_ok_and(|v| !v.is_empty())
                 || self.state.images_done.try_lock().is_ok_and(|v| !v.is_empty())
                 || self.state.scripts_done.try_lock().is_ok_and(|v| !v.is_empty())
                 || self.state.modules_done.try_lock().is_ok_and(|v| !v.is_empty());
-            Some(if ready { Instant::now() } else { Instant::now() + Duration::from_millis(5) })
+            let poll = Duration::from_millis(if live { 50 } else { 5 });
+            Some(if ready { Instant::now() } else { Instant::now() + poll })
         } else {
             None
         };
-        // Workers: wake immediately when an outbox message is waiting, else poll periodically.
+        // Workers: wake immediately when an outbox message is waiting (worker sends
+        // call `notify_script_wake()`), else low-frequency safety poll in live windows.
         let workers = {
             let workers = self.state.workers.borrow();
             let has_out = workers.values().any(|w| w.outbox.load(std::sync::atomic::Ordering::SeqCst) > 0);
@@ -9578,18 +9786,24 @@ impl ScriptHost {
                 if has_out {
                     Instant::now()
                 } else if busy {
-                    Instant::now() + Duration::from_micros(500)
+                    Instant::now() + if live { Duration::from_millis(25) } else { Duration::from_micros(500) }
                 } else {
-                    Instant::now() + Duration::from_millis(200)
+                    Instant::now() + Duration::from_millis(if live { 250 } else { 200 })
                 }
             })
         };
-        // Frames, the same way.
+        // Frames, the same way (frame sends call `notify_script_wake()`).
         let frames = {
             let frames = self.state.frames.borrow();
             let has_out = frames.values().any(|f| f.outbox.load(std::sync::atomic::Ordering::SeqCst) > 0);
             let busy = has_out || frames.values().any(|f| f.active.load(std::sync::atomic::Ordering::SeqCst));
-            (!frames.is_empty()).then(|| if has_out { Instant::now() } else { Instant::now() + Duration::from_millis(if busy { 8 } else { 200 }) })
+            (!frames.is_empty()).then(|| {
+                if has_out {
+                    Instant::now()
+                } else {
+                    Instant::now() + Duration::from_millis(if busy { if live { 25 } else { 8 } } else if live { 250 } else { 200 })
+                }
+            })
         };
         // Dirty same-origin inline frames ready to repaint (respecting cooldown).
         let inline_paint = if self.state.frames_enabled.get() {
@@ -9621,27 +9835,29 @@ impl ScriptHost {
         } else {
             None
         };
-        // Sockets: immediately when something has arrived, else a few times a second.
+        // Sockets: immediately when something has arrived (websocket thread calls
+        // `notify_script_wake()`), else low-frequency safety poll in live windows.
         let sockets = {
             let sockets = self.state.sockets.borrow();
             let waiting = sockets.values().any(|s| {
                 s.outbox.load(std::sync::atomic::Ordering::SeqCst) > 0
                     || s.sent_bytes.load(std::sync::atomic::Ordering::SeqCst) > 0
             });
-            (!sockets.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(50) })
+            (!sockets.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(if live { 200 } else { 50 }) })
         };
-        // Streaming HTTP responses (fetch ReadableStream / EventSource).
+        // Streaming HTTP responses (fetch ReadableStream / EventSource): stream thread
+        // calls `notify_script_wake()` on arrival.
         let streams = {
             let streams = self.state.streams.borrow();
             let waiting = streams.values().any(|s| s.outbox.load(std::sync::atomic::Ordering::SeqCst) > 0);
-            (!streams.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(30) })
+            (!streams.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(if live { 200 } else { 30 }) })
         };
-        // Ports to other engines: immediately when something waits, else often
-        // enough that a conversation over one does not drag.
+        // Ports to other engines: immediately when something waits (`portPost` calls
+        // `notify_script_wake()`), else low-frequency safety poll in live windows.
         let ports = {
             let ports = self.state.ports.borrow();
             let waiting = !ports.is_empty() && PORTS.lock().is_ok_and(|q| ports.iter().any(|id| q.get(id).is_some_and(|q| !q.is_empty())));
-            (!ports.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(15) })
+            (!ports.is_empty()).then(|| if waiting { Instant::now() } else { Instant::now() + Duration::from_millis(if live { 200 } else { 15 }) })
         };
         let broadcasts = {
             let id = self.state.host_id;
@@ -9654,7 +9870,7 @@ impl ScriptHost {
                 if waiting {
                     Some(Instant::now())
                 } else if has_peers {
-                    Some(Instant::now() + Duration::from_millis(15))
+                    Some(Instant::now() + Duration::from_millis(if live { 200 } else { 15 }))
                 } else {
                     None
                 }
@@ -9680,13 +9896,21 @@ impl ScriptHost {
             .try_lock()
             .is_ok_and(|v| !v.is_empty())
             .then(Instant::now);
-        let anims_wake = self.state.headless_animations.borrow().as_ref().and_then(|a| {
-            if a.has_events() || self.state.headless_anim_version.get() != self.state.main_version.get() {
-                Some(Instant::now())
-            } else {
-                a.next_event_in().map(|d| Instant::now() + d.max(Duration::from_millis(1)).min(Duration::from_millis(50)))
-            }
-        });
+        // Headless CSS animations are only ticked by `run_timers_for` during
+        // initial load/headless runs; in live windows (`live == true`) the
+        // renderer owns CSS animations, so never spin on `headless_animations`
+        // if `getAnimations()` lazily materialized it.
+        let anims_wake = if self.state.live.get() {
+            None
+        } else {
+            self.state.headless_animations.borrow().as_ref().and_then(|a| {
+                if a.has_events() || self.state.headless_anim_version.get() != self.state.main_version.get() {
+                    Some(Instant::now())
+                } else {
+                    a.next_event_in().map(|d| Instant::now() + d.max(Duration::from_millis(1)).min(Duration::from_millis(50)))
+                }
+            })
+        };
         [timers, self.state.media_wake.get(), scan, fetches, workers, frames, inline_paint, sockets, streams, ports, broadcasts, snap, atomics, csp_v, anims_wake].into_iter().flatten().min()
     }
 
@@ -11359,10 +11583,8 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
         }
         return;
     }
-    let affects_styles = text_affects_styles(&dom, id);
-    if affects_styles {
-        st.bump_style_rev(&dom, id);
-    }
+    let style_effect = text_style_effect(&dom, id);
+    let affects_styles = style_effect != TextStyleEffect::None;
     let (same_text, text_only, leaf_el, changed_nodes) = match &mut dom.nodes[id].data {
         NodeData::Text(t) | NodeData::Comment(t) => {
             if *t == value {
@@ -11371,7 +11593,7 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
             let text_only = !affects_styles && !t.is_empty() && !value.is_empty();
             *t = value;
             let parent_el = dom.parent(id).filter(|&p| dom.element(p).is_some() && dom.children(p).len() == 1);
-            let changed = if !text_only && !affects_styles { vec![id] } else { Vec::new() };
+            let changed = if !text_only && style_effect != TextStyleEffect::Sheet { vec![id] } else { Vec::new() };
             (false, text_only, parent_el, changed)
         }
         NodeData::Document | NodeData::Doctype { .. } => return,
@@ -11406,13 +11628,13 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
                     st.bump_main_named_items();
                 }
             }
-            let mut changed = if !same_text && !text_only && !affects_styles {
+            let mut changed = if !same_text && !text_only && style_effect != TextStyleEffect::Sheet {
                 dom.children(id).to_vec()
             } else {
                 Vec::new()
             };
             dom.set_text_content(id, &value);
-            if !same_text && !text_only && !affects_styles {
+            if !same_text && !text_only && style_effect != TextStyleEffect::Sheet {
                 changed.extend_from_slice(dom.children(id));
             }
             st.bump_tree();
@@ -11420,7 +11642,7 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
             (same_text, text_only, leaf, changed)
         }
     };
-    if same_text && !affects_styles {
+    if same_text {
         st.touch_detached();
     } else if text_only {
         if let Some(el) = leaf_el {
@@ -11428,12 +11650,19 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
         } else {
             st.touch_text_only();
         }
-    } else if !affects_styles {
-        st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, false, true);
-    } else if dom.element(id).is_some_and(|e| e.name == "style") && dom.parent(id).is_none_or(|p| !text_affects_styles(&dom, p)) {
-        st.touch_sheet_text();
     } else {
-        st.touch();
+        match style_effect {
+            TextStyleEffect::None => {
+                st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, false, true);
+            }
+            TextStyleEffect::Sheet => {
+                st.bump_style_rev(&dom, id);
+                st.touch_sheet_text();
+            }
+            TextStyleEffect::Subtree(root) => {
+                st.touch_text_style_subtree(&dom, id, root, &changed_nodes);
+            }
+        }
     }
 }
 
@@ -12535,7 +12764,8 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let id = node(rt, &st, args, 0)?;
         let value = text(rt, args, 1);
         let mut dom = st.dom.borrow_mut();
-        let affects_styles = text_affects_styles(&dom, id);
+        let style_effect = text_style_effect(&dom, id);
+        let affects_styles = style_effect != TextStyleEffect::None;
         let is_comment = matches!(dom.nodes[id].data, NodeData::Comment(_));
         let text_only = match &mut dom.nodes[id].data {
             NodeData::Text(t) | NodeData::Comment(t) | NodeData::ProcessingInstruction { data: t, .. } => {
@@ -12548,11 +12778,11 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
             _ => return Ok(Value::Undefined),
         };
-        if affects_styles {
-            st.bump_style_rev(&dom, id);
-        }
         let connected = State::in_main_doc(&dom, id);
         if !connected || is_comment {
+            if style_effect == TextStyleEffect::Sheet {
+                st.bump_style_rev(&dom, id);
+            }
             st.touch_detached();
         } else if text_only {
             if let Some(p) = dom.parent(id).filter(|&p| dom.element(p).is_some() && dom.children(p).len() == 1) {
@@ -12560,12 +12790,23 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             } else {
                 st.touch_text_only();
             }
-        } else if !affects_styles
-            && let Some(p) = dom.parent(id)
-        {
-            st.touch_tree_change(&dom, p, None, Some(id), false, true, false, true);
         } else {
-            st.touch();
+            match style_effect {
+                TextStyleEffect::None => {
+                    if let Some(p) = dom.parent(id) {
+                        st.touch_tree_change(&dom, p, None, Some(id), false, true, false, true);
+                    } else {
+                        st.touch();
+                    }
+                }
+                TextStyleEffect::Sheet => {
+                    st.bump_style_rev(&dom, id);
+                    st.touch_sheet_text();
+                }
+                TextStyleEffect::Subtree(root) => {
+                    st.touch_text_style_subtree(&dom, id, root, &[id]);
+                }
+            }
         }
         Ok(Value::Undefined)
     });
@@ -12623,7 +12864,8 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut dom = st.dom.borrow_mut();
         let connected = State::in_main_doc(&dom, root);
         let mut changed = false;
-        let mut style_affected = false;
+        let mut sheet_affected = false;
+        let mut style_roots: Vec<(NodeId, NodeId)> = Vec::new();
         let mut stack = vec![root];
         let mut to_remove: Vec<NodeId> = Vec::new();
         while let Some(parent) = stack.pop() {
@@ -12700,8 +12942,14 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                                     to_remove.push(sib);
                                 }
                             }
-                            if text_affects_styles(&dom, c) {
-                                style_affected = true;
+                            match text_style_effect(&dom, c) {
+                                TextStyleEffect::Sheet => sheet_affected = true,
+                                TextStyleEffect::Subtree(sr) => {
+                                    if !style_roots.iter().any(|&(_, r)| r == sr) {
+                                        style_roots.push((parent, sr));
+                                    }
+                                }
+                                TextStyleEffect::None => {}
                             }
                             changed = true;
                         }
@@ -12711,20 +12959,38 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
             if !to_remove.is_empty() {
                 changed = true;
-                if text_affects_styles(&dom, to_remove[0]) {
-                    style_affected = true;
+                match text_style_effect(&dom, to_remove[0]) {
+                    TextStyleEffect::Sheet => {
+                        sheet_affected = true;
+                        st.bump_style_rev(&dom, parent);
+                    }
+                    TextStyleEffect::Subtree(sr) => {
+                        if !style_roots.iter().any(|&(_, r)| r == sr) {
+                            style_roots.push((parent, sr));
+                        }
+                    }
+                    TextStyleEffect::None => {}
                 }
                 for rem in to_remove.drain(..) {
                     dom.remove_child(rem);
                 }
-                st.bump_style_rev(&dom, parent);
             }
         }
         if changed {
-            if style_affected {
+            if sheet_affected {
                 st.bump_style_rev(&dom, root);
                 if connected {
-                    st.touch();
+                    st.bump_tree();
+                    st.touch_sheet_text();
+                } else {
+                    st.bump_tree_only();
+                }
+            } else if !style_roots.is_empty() {
+                if connected {
+                    st.bump_tree();
+                    for (p, sr) in style_roots {
+                        st.touch_text_style_subtree(&dom, p, sr, &[]);
+                    }
                 } else {
                     st.bump_tree_only();
                 }
@@ -15513,6 +15779,12 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         }
         Ok(Value::Undefined)
     });
+    native!("clearTimer", 1, |rt, st, args| {
+        let id = args.first().map_or(0.0, |v| rt.to_number(v)) as u32;
+        st.timers.borrow_mut().retain(|t| t.0 != id);
+        Ok(Value::Undefined)
+    });
+    native!("taskId", 0, |_rt, st, _args| Ok(Value::Number(f64::from(st.task_id.get()))));
     native!("url", 0, |_rt, st, _args| Ok(Value::str(&st.url.borrow().to_string())));
     native!("base", 0, |_rt, st, _args| Ok(Value::str(&st.base.borrow().to_string())));
     native!("userAgent", 0, |_rt, st, _args| Ok(Value::str(&st.client.user_agent)));
@@ -16614,6 +16886,52 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
     // view transition and its types ("\0"-separated), or none (null), for
     // `:active-view-transition` (viewtransition.js).
     native!("setActiveViewTransition", 2, |rt, st, args| {
+        fn selectors_use_active_vt(sels: &[slop_css::selector::Selector]) -> bool {
+            use slop_css::selector::PseudoClass;
+            sels.iter().any(|sel| {
+                sel.compounds.iter().any(|c| {
+                    c.pseudo_classes.iter().any(|p| match p {
+                        PseudoClass::ActiveViewTransition | PseudoClass::ActiveViewTransitionType(_) => true,
+                        PseudoClass::Not(list)
+                        | PseudoClass::Is(list)
+                        | PseudoClass::Where(list)
+                        | PseudoClass::Host(list)
+                        | PseudoClass::HostContext(list)
+                        | PseudoClass::ScopeRoot(list)
+                        | PseudoClass::NthOf(_, _, _, list) => selectors_use_active_vt(list),
+                        PseudoClass::ScopeLimit(a, b) => selectors_use_active_vt(a) || selectors_use_active_vt(b),
+                        PseudoClass::HasSlotted(Some(list)) => selectors_use_active_vt(list),
+                        PseudoClass::Has(list) => list.iter().any(|(_, s)| selectors_use_active_vt(std::slice::from_ref(s))),
+                        _ => false,
+                    })
+                })
+            })
+        }
+        fn rules_use_active_vt(rules: &[slop_css::Rule]) -> bool {
+            for r in rules {
+                match r {
+                    slop_css::Rule::Style(sr) => {
+                        if selectors_use_active_vt(&sr.selectors) {
+                            return true;
+                        }
+                    }
+                    slop_css::Rule::Media { rules, .. }
+                    | slop_css::Rule::Group(rules)
+                    | slop_css::Rule::Container { rules, .. } => {
+                        if rules_use_active_vt(rules) {
+                            return true;
+                        }
+                    }
+                    slop_css::Rule::Layer { rules: Some(rules), .. } => {
+                        if rules_use_active_vt(rules) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
         let id = node(rt, &st, args, 0)?;
         let types = match args.get(1) {
             Some(Value::Null | Value::Undefined) | None => None,
@@ -16627,7 +16945,13 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
         };
         if changed {
-            st.touch_style_full();
+            if st.sheets_dirty.get() {
+                st.refresh_sheets();
+            }
+            let has_vt_selector = st.sheets.borrow().iter().any(|s| rules_use_active_vt(&s.sheet.rules));
+            if has_vt_selector {
+                st.touch_style_full();
+            }
         }
         Ok(Value::Undefined)
     });
@@ -16658,6 +16982,21 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             }
         }
         Ok(Value::Undefined)
+    });
+    // viewTransitionCandidates(scopeId | null): return NodeIds in light-DOM
+    // pre-order with a non-`none` `view-transition-name`, or `null` to fall back.
+    native!("viewTransitionCandidates", 1, |rt, st, args| {
+        let scope_id = match args.first() {
+            Some(v) if !v.is_nullish() => Some(node(rt, &st, args, 0)?),
+            _ => None,
+        };
+        match st.view_transition_candidates(scope_id) {
+            Some(ids) => {
+                let vals = ids.into_iter().map(|id| Value::Number(id as f64)).collect();
+                Ok(rt.new_array(vals))
+            }
+            None => Ok(Value::Null),
+        }
     });
     // Fullscreen API: requestFullscreen(nodeId) -> bool, exitFullscreen([nodeId]).
     native!("requestFullscreen", 1, |rt, st, args| {
@@ -17826,6 +18165,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 queue.push_back((json, buffers));
             }
         }
+        crate::multiprocess::notify_script_wake();
         Ok(Value::Undefined)
     });
     native!("portListen", 1, |rt, st, args| {
@@ -31925,6 +32265,154 @@ mod tests {
             h.state.layouts.get(),
             layouts_remote_before,
             "pure 2D translate must also update renderer_hit_layout in place without a full layout"
+        );
+    }
+
+    #[test]
+    fn dir_auto_text_edit_stays_incremental_and_updates_direction() {
+        let css = "\
+            span:dir(ltr) { color: rgb(10, 20, 30); } \
+            span:dir(rtl) { color: rgb(200, 10, 20); } \
+            #other { color: rgb(1, 2, 3); }";
+        let html = format!(
+            "<style>{css}</style>\
+             <div id='other'>keep</div>\
+             <span id='auto' dir='auto'>Hello</span>\
+             <div dir='auto'><div dir='ltr'><span id='inner'>Hello</span></div></div>"
+        );
+        let mut h = host(&html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        // Prime full styles + geometry.
+        h.eval_string("document.body.getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // No-op textContent on dir="auto" must keep StyleDirty::Clean.
+        h.eval_string("document.getElementById('auto').textContent = 'Hello';");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // Changing textContent on dir="auto" to RTL must stay incremental (Subtrees), not Full.
+        h.eval_string("document.getElementById('auto').textContent = 'שלום';");
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Subtrees(_)),
+            "textContent on dir='auto' should trigger subtree restyle, not full restyle"
+        );
+        let c_rtl = h.eval_string("getComputedStyle(document.getElementById('auto')).color");
+        assert_eq!(c_rtl.as_deref(), Some("rgb(200, 10, 20)"));
+
+        // Re-clean and test CharacterData.data back to LTR.
+        h.eval_string("document.body.getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+        h.eval_string("document.getElementById('auto').firstChild.data = 'World';");
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Subtrees(_)),
+            "CharacterData.data on dir='auto' should trigger subtree restyle, not full restyle"
+        );
+        let c_ltr = h.eval_string("getComputedStyle(document.getElementById('auto')).color");
+        assert_eq!(c_ltr.as_deref(), Some("rgb(10, 20, 30)"));
+
+        // Text inside dir="ltr" nested in dir="auto" should not even dirty styles.
+        h.eval_string("document.body.getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+        h.eval_string("document.getElementById('inner').textContent = 'שלום';");
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean),
+            "text inside dir='ltr' boundary should not dirty styles"
+        );
+    }
+
+    #[test]
+    fn view_transition_capture_and_active_vt_avoid_full_restyle_and_gcs_misses() {
+        let mut hidden = String::new();
+        for i in 0..50 {
+            hidden.push_str(&format!("<div class='h' id='h{i}'><span>{i}</span></div>"));
+        }
+        let css = ".h { display: none; } .hero { width: 80px; height: 40px; view-transition-name: hero; }";
+        let html = format!("<style>{css}</style><div id='hero' class='hero'>hi</div><div class='h'>{hidden}</div>");
+        let mut h = host(&html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        h.eval_string("document.body.getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        let misses_before = h.state.style_misses.get().0;
+        let vt_ok = h.eval_string(r#"
+            (() => {
+                const vt = document.startViewTransition(() => {});
+                return typeof vt === 'object' && vt !== null;
+            })()
+        "#);
+        assert_eq!(vt_ok.as_deref(), Some("true"));
+        let misses_after = h.state.style_misses.get().0;
+        assert_eq!(
+            misses_after - misses_before,
+            0,
+            "startViewTransition captureScope with 50 display:none elements must incur 0 gcs misses"
+        );
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean),
+            "setActiveViewTransition without :active-view-transition rules must not trigger StyleDirty::Full"
+        );
+
+        // When a stylesheet DOES use :active-view-transition, it must still restyle and match.
+        let css_vt = ":root:active-view-transition { color: rgb(12, 34, 56); }";
+        let html_vt = format!("<style>{css_vt}</style><div id='a'>x</div>");
+        let mut h2 = host(&html_vt);
+        h2.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css_vt), None, None)]);
+        h2.eval_string("document.body.getBoundingClientRect().height");
+        let col = h2.eval_string(r#"
+            (() => {
+                document.startViewTransition(() => {});
+                return getComputedStyle(document.documentElement).color;
+            })()
+        "#);
+        assert_eq!(col.as_deref(), Some("rgb(12, 34, 56)"));
+    }
+
+    #[test]
+    fn live_get_animations_does_not_spin_and_clear_timer_removes_entry() {
+        let html = "<div id='a'>hello</div>";
+        let mut h = host(html);
+        h.loaded();
+        // Drain initial media scan / load paint timer.
+        h.media_tick();
+        h.state.timers.borrow_mut().clear();
+        // Calling getAnimations() in live mode followed by a DOM mutation must NOT
+        // make next_timer() return an immediate spin wakeup.
+        h.eval_string(r#"
+            (() => {
+                document.getAnimations();
+                document.getElementById('a').textContent = 'world';
+            })()
+        "#);
+        assert!(
+            h.next_timer().is_none_or(|t| t > Instant::now()),
+            "live mode getAnimations() must not spin next_timer()"
+        );
+
+        // clearTimeout must remove the timer entry from Rust state.timers.
+        h.eval_string(r#"
+            (() => {
+                const id = setTimeout(() => {}, 5000);
+                clearTimeout(id);
+            })()
+        "#);
+        assert!(
+            h.state.timers.borrow().is_empty(),
+            "clearTimeout must remove cancelled timer from state.timers"
+        );
+
+        // document.timeline.currentTime must stay frozen within one task without
+        // scheduling a 0 ms timelineResetTimer.
+        let same = h.eval_string(r#"
+            (() => {
+                const t1 = document.timeline.currentTime;
+                const t2 = document.timeline.currentTime;
+                return t1 === t2 && typeof t1 === 'number';
+            })()
+        "#);
+        assert_eq!(same.as_deref(), Some("true"));
+        assert!(
+            h.state.timers.borrow().is_empty(),
+            "reading document.timeline.currentTime must not schedule a 0 ms timer"
         );
     }
 }

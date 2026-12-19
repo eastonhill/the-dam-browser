@@ -3591,19 +3591,35 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
     }
     if (topLayerHook && !movingNode) topLayerHook.removing(id);
+    const rw = wrappers[id];
+    const idKind = rw && rw._kind !== undefined ? rw._kind : dom.kind(id);
     if (!movingNode && allFrameRealms.length) {
-      const rw = wrappers[id];
       if (rw && frameWindows.has(rw)) {
         const st = frameStates.get(rw);
         if (st && typeof fireUnloadTree === 'function') fireUnloadTree(frameWindows.get(rw), st);
         cleanupDeadRealmProtos(frameWindows.get(rw), rw);
-      } else if (dom.kind(id) === 1) {
-        for (const fid of dom.query(id, 'iframe,frame', false)) {
-          const fw = wrappers[fid];
-          if (fw && frameWindows.has(fw)) {
-            const st = frameStates.get(fw);
-            if (st && typeof fireUnloadTree === 'function') fireUnloadTree(frameWindows.get(fw), st);
-            cleanupDeadRealmProtos(frameWindows.get(fw), fw);
+      } else if (idKind === 1 && dom.childCount(id) > 0) {
+        if (allFrameRealms.length <= 32) {
+          let handled = null;
+          for (let i = 0; i < allFrameRealms.length; i++) {
+            const fw = allFrameRealms[i].frame;
+            if (!fw || !frameWindows.has(fw) || (handled && handled.has(fw))) continue;
+            if (isInclusiveDescendantId(fw._id, id)) {
+              if (!handled) handled = new Set();
+              handled.add(fw);
+              const st = frameStates.get(fw);
+              if (st && typeof fireUnloadTree === 'function') fireUnloadTree(frameWindows.get(fw), st);
+              cleanupDeadRealmProtos(frameWindows.get(fw), fw);
+            }
+          }
+        } else {
+          for (const fid of dom.query(id, 'iframe,frame', false)) {
+            const fw = wrappers[fid];
+            if (fw && frameWindows.has(fw)) {
+              const st = frameStates.get(fw);
+              if (st && typeof fireUnloadTree === 'function') fireUnloadTree(frameWindows.get(fw), st);
+              cleanupDeadRealmProtos(frameWindows.get(fw), fw);
+            }
           }
         }
       }
@@ -3612,10 +3628,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if ((liveRanges.size || hasActiveSelection) && !rangeRemoveDone) rangesBeforeRemove(id);
     scheduleGeometryCheck();
     freezeRegistries(id);
-    const removedImgFromPicture = dom.kind(id) === 1 && dom.name(id) === 'img' && dom.namespace(id) === HTML_NS
+    const idName = idKind === 1 ? (rw && rw._localName !== undefined ? rw._localName : dom.name(id)) : '';
+    const removedImgFromPicture = idName === 'img' && dom.namespace(id) === HTML_NS
       && dom.kind(parentId) === 1 && dom.name(parentId) === 'picture' && dom.namespace(parentId) === HTML_NS;
     if (removedImgFromPicture) ensureImageState(wrap(id));
-    if (!watching()) { dom.remove(id); if (hasShadow) maybeCheckSlots(parentId); if (dom.name(id) === 'base') baseChanged(); mediaChildrenChanged(parentId); if (removedImgFromPicture) queueImageUpdate(wrap(id)); return; }
+    if (!watching()) { dom.remove(id); if (hasShadow) maybeCheckSlots(parentId); if (idName === 'base') baseChanged(); mediaChildrenChanged(parentId); if (removedImgFromPicture) queueImageUpdate(wrap(id)); return; }
     const previousSibling = dom.sibling(id, -1), nextSibling = dom.sibling(id, 1);
     const connected = ceRegistry.size > 0 && inAnyDocument(id);
     if (moSubtrees) addTransientObservers(id, parentId);
@@ -3626,13 +3643,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (connected && !movingNode) ceDisconnectTree(id);
     if (hasFormAssociatedCE && !movingNode) {
       if (!connected) faceSyncTree(id);
-      if (dom.kind(id) === 1 && dom.namespace(id) === HTML_NS) {
-        const rmName = dom.name(id);
-        if (rmName === 'legend' && dom.kind(parentId) === 1 && dom.name(parentId) === 'fieldset') faceSyncTree(parentId);
-        else if (rmName === 'form' || dom.query(id, 'form[id]', false).length > 0) faceSyncTree(dom.rootOf(parentId));
+      if (idKind === 1 && dom.namespace(id) === HTML_NS) {
+        if (idName === 'legend' && dom.kind(parentId) === 1 && dom.name(parentId) === 'fieldset') faceSyncTree(parentId);
+        else if (idName === 'form' || (dom.childCount(id) > 0 && dom.query(id, 'form[id]', false).length > 0)) faceSyncTree(dom.rootOf(parentId));
       }
     }
-    if (dom.name(id) === 'base') baseChanged();
+    if (idName === 'base') baseChanged();
   }
   let suppressRemoveMutation = false;
   // Connected (DOM 4.2): the shadow-including root is a document, the
@@ -3871,6 +3887,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   let resetHandler = null;
   let ariaRefAttrMap = null;
   let elAriaRefStore = null;
+  const SPECIAL_CHANGE_ATTR_TAGS = new Set(['base', 'input', 'option', 'select', 'script', 'video', 'audio', 'track', 'link']);
+  const SPECIAL_QUIET_ATTR_TAGS = new Set(['input', 'img', 'source', 'iframe', 'object', 'embed', 'meta', 'details']);
   function changeAttr(el, name, value) {
     const n = typeof name === 'string' ? name : String(name);
     if (el._kind === 1 && (!domSlowNoDocs || (!(hasMO | hasTopLayer | hasTrustedTypes | hasScopedCE) && (!hasCeObservedAttrs || el._ce !== 'custom') && (value !== null || !attrNodes.has(el))))) {
@@ -3882,21 +3900,24 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         return;
       }
     }
-    if (ariaRefAttrMap && n.length > 5 && (n.charCodeAt(0) === 97 || n.charCodeAt(0) === 65)) {
-      const prop = ariaRefAttrMap.get(n.toLowerCase());
+    const lowerN = asciiLower(n);
+    const local = el._localName || el.localName;
+    const ns = el.namespaceURI;
+    if (ariaRefAttrMap && n.length > 5 && lowerN.charCodeAt(0) === 97) {
+      const prop = ariaRefAttrMap.get(lowerN);
       if (prop) {
         const st = elAriaRefStore.get(el);
         if (st) delete st[prop];
       }
     }
-    if (value !== null && el._kind === 1 && n.length === 5 && (n === 'style' || n.toLowerCase() === 'style')) {
+    if (value !== null && el._kind === 1 && lowerN === 'style') {
       if (host.cspAllowsInlineStyleAttr && !host.cspAllowsInlineStyleAttr(value, el._id)) return;
     }
-    const topLayerName = topLayerHook && (n.length === 4 || n.length === 7 || n.length === 10 || n.length === 13) && el.namespaceURI === HTML_NS && topLayerHook.names.has(n.toLowerCase()) ? n.toLowerCase() : null;
+    const topLayerName = topLayerHook && (n.length === 4 || n.length === 7 || n.length === 10 || n.length === 13) && ns === HTML_NS && topLayerHook.names.has(lowerN) ? lowerN : null;
     const topLayerOld = topLayerName ? dom.getAttr(el._id, topLayerName) : null;
-    const isInputTypeAttr = el._kind === 1 && el._localName === 'input' && n.length === 4 && (n === 'type' || n.toLowerCase() === 'type');
+    const isInputTypeAttr = el._kind === 1 && local === 'input' && lowerN === 'type';
     const prevInputType = isInputTypeAttr ? inputType(el) : null;
-    changeAttrQuietly(el, n, value);
+    changeAttrQuietly(el, n, value, lowerN, local, ns);
     if (topLayerName) topLayerHook.attr(el, topLayerName, topLayerOld, value);
     if (isInputTypeAttr) {
       const nextInputType = inputType(el);
@@ -3905,15 +3926,14 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     // A newly set `on...` attribute takes over from a handler set
     // through the property (HTML 8.1.8.1).
     if (resetHandler && value !== null && n.length >= 2) {
-      const c0 = n.charCodeAt(0), c1 = n.charCodeAt(1);
-      if ((c0 === 111 || c0 === 79) && (c1 === 110 || c1 === 78)) resetHandler(el, n.slice(2).toLowerCase());
+      if (lowerN.charCodeAt(0) === 111 && lowerN.charCodeAt(1) === 110) resetHandler(el, lowerN.slice(2));
     }
-    const local = el.localName;
-    if (local === 'base' && n.length === 4 && n.toLowerCase() === 'href') baseChanged();
-    if (local === 'input' && n.length === 8 && (n === 'multiple' || n.toLowerCase() === 'multiple') && inputType(el) === 'email' && onEmailMultipleChangeHook) {
+    if (!SPECIAL_CHANGE_ATTR_TAGS.has(local)) return;
+    if (local === 'base' && lowerN === 'href') baseChanged();
+    if (local === 'input' && lowerN === 'multiple' && inputType(el) === 'email' && onEmailMultipleChangeHook) {
       onEmailMultipleChangeHook(el);
     }
-    if (local === 'option' && (n === 'selected' || n.toLowerCase() === 'selected')) {
+    if (local === 'option' && lowerN === 'selected') {
       const ost = optionSelectedState.get(el);
       if (!ost || !ost.dirty) {
         const nowSel = value !== null;
@@ -3936,16 +3956,15 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         const sel = optionSelect(el);
         if (sel) selectDirtyIndex.delete(sel);
       }
-    } else if (local === 'select' && (n === 'multiple' || n === 'size' || /^(multiple|size)$/i.test(n))) {
+    } else if (local === 'select' && (lowerN === 'multiple' || lowerN === 'size')) {
       selectDirtyIndex.delete(el);
     }
-    if (local === 'script' && value !== null && (n === 'src' || n.toLowerCase() === 'src') && pendingScripts.has(el)) prepareOneScript(el);
+    if (local === 'script' && value !== null && lowerN === 'src' && pendingScripts.has(el)) prepareOneScript(el);
     // Setting a media element's src runs its load algorithm (HTML 4.8.11.2).
-    if (value !== null && (local === 'video' || local === 'audio') && (n === 'src' || n.toLowerCase() === 'src')) host.mediaLoad(el._id);
+    if (value !== null && (local === 'video' || local === 'audio') && lowerN === 'src') host.mediaLoad(el._id);
     if (local === 'track') textTracks.trackAttr(el, n);
-    if (local === 'link' && el.namespaceURI === HTML_NS) {
-      const ln = n.toLowerCase();
-      if (ln === 'disabled') {
+    if (local === 'link' && ns === HTML_NS) {
+      if (lowerN === 'disabled') {
         if (value !== null) {
           if (el._sheet) {
             el._sheet._owner = null;
@@ -3963,7 +3982,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             linkInserted(el);
           }
         }
-      } else if (ln === 'rel' || ln === 'href' || ln === 'type') {
+      } else if (lowerN === 'rel' || lowerN === 'href' || lowerN === 'type') {
         if (el.isConnected) {
           syncLinkSheetState(el);
           el._loadQueued = false;
@@ -3977,66 +3996,71 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       }
     }
   }
-  function changeAttrQuietly(el, name, value) {
+  function changeAttrQuietly(el, name, value, preLower, preLocal, preNs) {
     scheduleGeometryCheck();
     if (typeof name !== 'string') name = String(name);
-    const local = el._localName || el.localName;
-    if (local === 'input' && name.length === 4 && (name === 'type' || asciiLower(name) === 'type')) {
-      el._inputType = undefined;
-    }
-    if (local === 'img' && el.namespaceURI === HTML_NS) {
-      const an = asciiLower(name);
-      if (an === 'src' || an === 'srcset' || an === 'sizes' || an === 'crossorigin' || an === 'referrerpolicy') {
-        ensureImageState(el);
-        queueImageUpdate(el);
-      } else if (an === 'loading') {
-        const nextLazy = value !== null && String(value).trim().toLowerCase() === 'lazy';
-        if (!nextLazy) queueMicrotask(() => releaseLazyImage(el));
-      }
-    } else if (local === 'source' && el.namespaceURI === HTML_NS) {
-      const an = asciiLower(name);
-      if (an === 'srcset' || an === 'sizes' || an === 'media' || an === 'type') {
-        const pid = dom.parent(el._id);
-        if (pid != null && dom.kind(pid) === 1 && dom.name(pid) === 'picture' && dom.namespace(pid) === HTML_NS) {
-          pictureChildrenChanged(pid);
+    const id = el._id;
+    const local = preLocal !== undefined ? preLocal : (el._localName || el.localName);
+    const ns = preNs !== undefined ? preNs : el.namespaceURI;
+    const isHtml = ns === HTML_NS;
+    const lowerName = preLower !== undefined ? preLower : asciiLower(name);
+    let detailsOpenChanged = false;
+    let detailsNameChanged = false;
+    let detailsWasOpen = false;
+    const qname = isHtml && !el.ownerDocument._xml ? lowerName : name;
+    if (SPECIAL_QUIET_ATTR_TAGS.has(local)) {
+      if (local === 'input' && lowerName === 'type') {
+        el._inputType = undefined;
+      } else if (local === 'img' && isHtml) {
+        if (lowerName === 'src' || lowerName === 'srcset' || lowerName === 'sizes' || lowerName === 'crossorigin' || lowerName === 'referrerpolicy') {
+          ensureImageState(el);
+          queueImageUpdate(el);
+        } else if (lowerName === 'loading') {
+          const nextLazy = value !== null && String(value).trim().toLowerCase() === 'lazy';
+          if (!nextLazy) queueMicrotask(() => releaseLazyImage(el));
         }
-      }
-    }
-    const subdocAttr = (local === 'iframe' && (name === 'src' || name === 'srcdoc' || /^(src|srcdoc)$/i.test(name)) && (value !== null || /^srcdoc$/i.test(name)))
-      || (local === 'object' && value !== null && /^(data|type)$/i.test(name))
-      || (local === 'embed' && value !== null && /^(src|type)$/i.test(name));
-    if (subdocAttr) {
-      const st = frameStates.get(el);
-      if (st) st.loadedUrl = null;
-      if (el.isConnected || isFrameConnected(el)) global.setTimeout(() => startSubdocument(el), 0);
-    }
-    if (local === 'meta' && value !== null && /^(http-equiv|content)$/i.test(name)) {
-      if (el.isConnected || isFrameConnected(el)) global.setTimeout(() => maybeTriggerMetaRefresh(el), 0);
-    }
-    if (local === 'meta' && el.namespaceURI === HTML_NS && value !== null && /^(name|content)$/i.test(name)) {
-      if (el.isConnected || isFrameConnected(el)) {
-        const an = asciiLower(name);
-        const effName = an === 'name' ? String(value) : (el.getAttribute('name') || '');
-        const effContent = an === 'content' ? String(value) : (el.getAttribute('content') || '');
-        if (effName.trim().toLowerCase() === 'referrer' && effContent !== '') {
-          const doc = el.ownerDocument;
-          if (doc && host.setMetaReferrerPolicy) {
-            host.setMetaReferrerPolicy(el.isConnected ? 0 : doc._id, effContent);
+      } else if (local === 'source' && isHtml) {
+        if (lowerName === 'srcset' || lowerName === 'sizes' || lowerName === 'media' || lowerName === 'type') {
+          const pid = dom.parent(id);
+          if (pid != null && dom.kind(pid) === 1 && dom.name(pid) === 'picture' && dom.namespace(pid) === HTML_NS) {
+            pictureChildrenChanged(pid);
           }
         }
+      } else if (
+        (local === 'iframe' && (lowerName === 'src' || lowerName === 'srcdoc') && (value !== null || lowerName === 'srcdoc'))
+        || (local === 'object' && value !== null && (lowerName === 'data' || lowerName === 'type'))
+        || (local === 'embed' && value !== null && (lowerName === 'src' || lowerName === 'type'))
+      ) {
+        const st = frameStates.get(el);
+        if (st) st.loadedUrl = null;
+        if (el.isConnected || isFrameConnected(el)) global.setTimeout(() => startSubdocument(el), 0);
+      } else if (local === 'meta' && value !== null) {
+        if (lowerName === 'http-equiv' || lowerName === 'content') {
+          if (el.isConnected || isFrameConnected(el)) global.setTimeout(() => maybeTriggerMetaRefresh(el), 0);
+        }
+        if (isHtml && (lowerName === 'name' || lowerName === 'content')) {
+          if (el.isConnected || isFrameConnected(el)) {
+            const effName = lowerName === 'name' ? String(value) : (el.getAttribute('name') || '');
+            const effContent = lowerName === 'content' ? String(value) : (el.getAttribute('content') || '');
+            if (effName.trim().toLowerCase() === 'referrer' && effContent !== '') {
+              const doc = el.ownerDocument;
+              if (doc && host.setMetaReferrerPolicy) {
+                host.setMetaReferrerPolicy(el.isConnected ? 0 : doc._id, effContent);
+              }
+            }
+          }
+        }
+      } else if (local === 'details' && isHtml) {
+        detailsWasOpen = qname === 'open' ? dom.getAttrNS(id, null, 'open') !== null : false;
+        detailsOpenChanged = qname === 'open' && detailsWasOpen !== (value !== null);
+        detailsNameChanged = qname === 'name' && value !== null && value !== '' && dom.getAttrNS(id, null, 'open') !== null;
+        if (detailsOpenChanged) detailsToggled(el, detailsWasOpen);
       }
     }
-    const id = el._id;
-    const qname = el.namespaceURI === HTML_NS && !el.ownerDocument._xml ? asciiLower(name) : name;
-    if (qname === 'is' && el.namespaceURI === HTML_NS) freezeIsValue(id);
-    const isHtmlDetails = local === 'details' && el.namespaceURI === HTML_NS;
+    if (qname === 'is' && isHtml) freezeIsValue(id);
     if (qname === 'nonce') { el._nonce = value === null ? '' : value; hasExplicitNonces = 1; }
-    const detailsWasOpen = isHtmlDetails && qname === 'open' ? dom.getAttrNS(id, null, 'open') !== null : false;
-    const detailsOpenChanged = isHtmlDetails && qname === 'open' && detailsWasOpen !== (value !== null);
-    const detailsNameChanged = isHtmlDetails && qname === 'name' && value !== null && value !== '' && dom.getAttrNS(id, null, 'open') !== null;
-    if (detailsOpenChanged) detailsToggled(el, detailsWasOpen);
     if (value === null && attrNodes.has(el)) {
-      const t = dom.attrTriple(el._id, qname);
+      const t = dom.attrTriple(id, qname);
       if (t) detachAttrNode(el, t[0], t[1], t[2]);
     }
     if (!watching()) {
@@ -4049,23 +4073,23 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if ((name === 'id' || name === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
       return;
     }
-    if (el.namespaceURI === HTML_NS) name = name.toLowerCase();
-    const old = dom.getAttr(id, name);
+    const aname = isHtml ? lowerName : name;
+    const old = dom.getAttr(id, aname);
     if (value === null) {
       if (old === null) return;
-      dom.removeAttr(id, name);
-    } else dom.setAttr(id, name, value);
+      dom.removeAttr(id, aname);
+    } else dom.setAttr(id, aname, value);
     if (detailsOpenChanged && value !== null) detailsEnsureExclusivity(el, true);
     else if (detailsNameChanged) detailsEnsureExclusivity(el, false);
-    if (hasShadow && (name === 'slot' || (name === 'name' && local === 'slot'))) {
-      if (name === 'slot') maybeCheckSlots(dom.parent(id), true); else maybeCheckSlots(id, true);
+    if (hasShadow && (aname === 'slot' || (aname === 'name' && local === 'slot'))) {
+      if (aname === 'slot') maybeCheckSlots(dom.parent(id), true); else maybeCheckSlots(id, true);
     }
-    queueMutation(id, 'attributes', { attributeName: name, oldValue: old });
-    if ((name === 'id' || name === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
-    if (el._ce === 'custom') ceAttributeChanged(el, name, old, value, null);
-    if (hasFormAssociatedCE && el.namespaceURI === HTML_NS) {
-      if (local === 'fieldset' && name === 'disabled') faceSyncTree(id);
-      else if (local === 'form' && name === 'id') faceSyncTree(dom.rootOf(id));
+    queueMutation(id, 'attributes', { attributeName: aname, oldValue: old });
+    if ((aname === 'id' || aname === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
+    if (el._ce === 'custom') ceAttributeChanged(el, aname, old, value, null);
+    if (hasFormAssociatedCE && isHtml) {
+      if (local === 'fieldset' && aname === 'disabled') faceSyncTree(id);
+      else if (local === 'form' && aname === 'id') faceSyncTree(dom.rootOf(id));
     }
   }
   // Runs a selector query; `:scope` (which the selector engine does not
@@ -6012,15 +6036,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // (DOM "set an attribute value", "remove an attribute by namespace").
   function changeAttrNS(el, ns, qualified, local, value) {
     const first = ns === null ? dom.attrTriple(el._id, local) : null;
+    const elNs = el.namespaceURI;
     // In no namespace, and the first attribute of that name is this one:
     // the same as setAttribute, with its side effects.
-    if (ns === null && (!first || first[0] === null) && (el.namespaceURI !== HTML_NS || local === asciiLower(local))) {
+    if (ns === null && (!first || first[0] === null) && (elNs !== HTML_NS || local === asciiLower(local))) {
       if (value === null && !first) return;
       changeAttr(el, local, value);
       if (value === null && first) detachAttrNode(el, null, local, first[2]);
       return;
     }
-    if (ns === null && local === 'is' && el.namespaceURI === HTML_NS) freezeIsValue(el._id);
+    if (ns === null && local === 'is' && elNs === HTML_NS) freezeIsValue(el._id);
     const old = dom.getAttrNS(el._id, ns, local);
     if (value === null) {
       if (old === null) return;
@@ -8214,7 +8239,28 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   Object.defineProperty(DOMRect.prototype, Symbol.toStringTag, { value: 'DOMRect', configurable: true });
 
   // ---- Element names (DOM §1.6 / §4.9) ----
+  const lowerCache = new Map();
   const asciiLower = s => {
+    if (s.length <= 64) {
+      let l = lowerCache.get(s);
+      if (l !== undefined) return l;
+      l = s;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 65 && c <= 90) {
+          let out = s.slice(0, i) + String.fromCharCode(c + 32);
+          for (let j = i + 1; j < s.length; j++) {
+            const cj = s.charCodeAt(j);
+            out += (cj >= 65 && cj <= 90) ? String.fromCharCode(cj + 32) : s[j];
+          }
+          l = out;
+          break;
+        }
+      }
+      if (lowerCache.size >= 2048) lowerCache.clear();
+      lowerCache.set(s, l);
+      return l;
+    }
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
       if (c >= 65 && c <= 90) {
@@ -15868,16 +15914,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   const timelineDocMap = new WeakMap();
 
   let timelineFrameTime = null;
-  let timelineResetTimer = null;
+  let timelineFrameTask = -1;
   function currentTimelineNow() {
-    if (timelineFrameTime !== null) return timelineFrameTime;
+    const tid = host.taskId();
+    if (timelineFrameTime !== null && timelineFrameTask === tid) return timelineFrameTime;
+    timelineFrameTask = tid;
     timelineFrameTime = host.now();
-    if (timelineResetTimer === null) {
-      timelineResetTimer = schedule(() => {
-        timelineResetTimer = null;
-        timelineFrameTime = null;
-      }, 0, [], false);
-    }
     return timelineFrameTime;
   }
 
@@ -15947,6 +15989,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   }
 
   function flushAnimationFrame(ts) {
+    if (animations.size === 0) return;
     // 1. Run pending play/pause tasks for animations with an active timeline.
     const snapshot = Array.from(animations);
     for (const a of snapshot) {
@@ -18624,7 +18667,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   }
   global.setTimeout = (callback, delay, ...args) => schedule(callback, delay, args, false);
   global.setInterval = (callback, delay, ...args) => schedule(callback, delay, args, true);
-  global.clearTimeout = global.clearInterval = id => { timers.delete(id); };
+  global.clearTimeout = global.clearInterval = id => {
+    const numId = Number(id);
+    if (timers.delete(numId)) host.clearTimer(numId);
+  };
   let lastRafStart = 0;
   let rafQueue = [];
   let rafTimerId = null;
@@ -18642,10 +18688,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (framesResized) mediaChanged();
     const ts = host.now();
     lastRafStart = ts;
-    if (timelineResetTimer !== null) {
-      timers.delete(timelineResetTimer);
-      timelineResetTimer = null;
-    }
+    timelineFrameTask = host.taskId();
     timelineFrameTime = ts;
     flushAnimationFrame(ts);
     // HTML §8.1.6.3 "Update the rendering" step 10: reveal (fire `pagereveal` before rAF callbacks).
@@ -18675,10 +18718,6 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (rafCancelled.delete(item.id)) continue;
       item.cb(ts);
     }
-    timelineResetTimer = schedule(() => {
-      timelineResetTimer = null;
-      timelineFrameTime = null;
-    }, 0, [], false);
     // HTML "Update the rendering" steps 13-14: ResizeObserver then IntersectionObserver.
     if (geometryObservers.size) {
       if (host.takeGeoDirty()) geometryDirty = true;
@@ -18750,10 +18789,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (arguments.length < 1) throw new TypeError("Failed to execute 'cancelIdleCallback' on 'Window': 1 argument required, but only 0 present.");
     const numId = id >>> 0;
     const t = idleTimers.get(numId);
-    if (t !== undefined) { timers.delete(t); idleTimers.delete(numId); }
+    if (t !== undefined) {
+      if (timers.delete(t)) host.clearTimer(t);
+      idleTimers.delete(numId);
+    }
   };
   global.setImmediate = (callback, ...args) => schedule(callback, 0, args, false);
-  global.clearImmediate = id => { timers.delete(id); };
+  global.clearImmediate = id => {
+    const numId = Number(id);
+    if (timers.delete(numId)) host.clearTimer(numId);
+  };
   global.queueMicrotask = function queueMicrotask(callback) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': 1 argument required, but only 0 present.");
     if (typeof callback !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'VoidFunction'.");
@@ -37687,7 +37732,13 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     // Capture rendered elements with a view-transition-name in `doc` or `scopeEl`.
     captureScope: (doc, scopeEl, matchElementName) => {
       const out = [];
-      const list = scopeEl ? [scopeEl, ...scopeEl.querySelectorAll('*')] : Array.from(doc.querySelectorAll('*'));
+      let list;
+      if (doc === documentObject && host.viewTransitionCandidates) {
+        const ids = host.viewTransitionCandidates(scopeEl ? scopeEl._id : null);
+        list = ids !== null ? ids.map(id => wrap(id)) : (scopeEl ? [scopeEl, ...scopeEl.querySelectorAll('*')] : Array.from(doc.querySelectorAll('*')));
+      } else {
+        list = scopeEl ? [scopeEl, ...scopeEl.querySelectorAll('*')] : Array.from(doc.querySelectorAll('*'));
+      }
       for (const el of list) {
         if (scopeEl && el !== scopeEl) {
           // Skip descendants of another element that has its own active scoped view transition.
@@ -43448,13 +43499,15 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // and a promise rejected with nobody listening.
   global.__uncaught = (e, file, line, col) => reportErrorTo(global, e, file, line, col);
   const unhandledPromises = new WeakMap();
+  let unhandledPromiseCount = 0;
   function wrapPromiseThenForRejectionHandled(PromiseCtor) {
     if (!PromiseCtor || !PromiseCtor.prototype || typeof PromiseCtor.prototype.then !== 'function') return;
     const origThen = PromiseCtor.prototype.then;
     const wrappedThen = function then(onFulfilled, onRejected) {
-      if (this && typeof this === 'object' && unhandledPromises.has(this)) {
+      if (unhandledPromiseCount !== 0 && this && typeof this === 'object' && unhandledPromises.has(this)) {
         const info = unhandledPromises.get(this);
         unhandledPromises.delete(this);
+        unhandledPromiseCount--;
         const promise = this;
         global.setTimeout(() => {
           const targetWin = info.targetWin;
@@ -43475,6 +43528,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     const targetWin = pRealm ? pRealm.win : global;
     if (!isWinFullyActive(targetWin)) return;
     if (promise && typeof promise === 'object') {
+      if (!unhandledPromises.has(promise)) unhandledPromiseCount++;
       unhandledPromises.set(promise, { reason, targetWin });
     }
     const EventCtor = targetWin.PromiseRejectionEvent || PromiseRejectionEvent;

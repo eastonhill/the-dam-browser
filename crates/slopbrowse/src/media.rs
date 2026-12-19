@@ -3447,8 +3447,14 @@ impl Element {
         }
         if self.growing() {
             self.mse_tick(now);
-            // Appends and removals come from scripts (and a download) at any time.
-            want(now + POLL);
+            // Stream downloads arrive from a background thread and need fast
+            // polling; paused pure-MSE elements are poked synchronously on every
+            // JS SourceBuffer mutation, so poll lightly when idle.
+            if self.stream.is_some() || !self.paused || self.clock.running() || self.seeking {
+                want(now + POLL);
+            } else {
+                want(now + Duration::from_millis(250));
+            }
         }
         // Autoplay (4.8.11.8): once enough data is there.
         if attrs.autoplay && self.can_autoplay && self.paused && self.ready_state >= HAVE_ENOUGH_DATA && self.error.is_none() {
