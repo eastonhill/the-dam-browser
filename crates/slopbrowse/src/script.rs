@@ -6894,6 +6894,7 @@ impl State {
         prev_indices: &[i32],
         prev_intersectings: &[bool],
         only_changed: bool,
+        skip_disconnected_initial: bool,
     ) -> Result<Vec<f64>, ()> {
         #[derive(Clone, Copy)]
         enum AncClip {
@@ -7144,8 +7145,12 @@ impl State {
         let mut chain: Vec<NodeId> = Vec::with_capacity(32);
 
         for (i, &opt_tid) in target_ids.iter().enumerate() {
+            let connected = opt_tid.is_some_and(|tid| State::in_main_doc(&self.dom.borrow(), tid));
+            if !connected && prev_indices[i] == -1 && skip_disconnected_initial {
+                continue;
+            }
             let target_rect = match opt_tid {
-                Some(tid) if State::in_main_doc(&self.dom.borrow(), tid) => {
+                Some(tid) if connected => {
                     get_obs_rect(tid, &mut elem_scroll_dirty, &mut rect_cache, &mut style_cache, &mut anc_clip_cache)
                 }
                 _ => None,
@@ -19497,7 +19502,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Value::Number(cx_right.into()), Value::Number(cy_bottom.into()),
         ]))
     });
-    native!("intersectBatch", 11, |rt, st, args| {
+    native!("intersectBatch", 12, |rt, st, args| {
         let root_id = args.first().and_then(Value::as_number).map(|n| n as NodeId);
         let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
             args.get(1).and_then(Value::as_number),
@@ -19524,6 +19529,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let Some(pi_val) = args.get(8) else { return Ok(Value::Undefined) };
         let Some(pis_val) = args.get(9) else { return Ok(Value::Undefined) };
         let only_changed = args.get(10).is_some_and(|v| rt.to_bool(v));
+        let skip_disconnected_initial = args.get(11).is_some_and(|v| rt.to_bool(v));
 
         let n = rt.array_length(tids_val) as u32;
         if n == 0 {
@@ -19555,6 +19561,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             &prev_indices,
             &prev_intersectings,
             only_changed,
+            skip_disconnected_initial,
         ) {
             Ok(out) if out.is_empty() => Ok(Value::Null),
             Ok(out) => Ok(rt.new_array(out.into_iter().map(Value::Number).collect())),

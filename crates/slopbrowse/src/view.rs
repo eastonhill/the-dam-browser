@@ -1362,6 +1362,42 @@ pub fn expand_partial_damage_for_backdrops(
     Some(cur)
 }
 
+/// Whether any `position: sticky` subtree's painted bounds at `scroll_y`
+/// overlap `rect` (in device pixels). Used to keep GPU video scroll-blit
+/// conservative when a video is inside or overlapped by a sticky container.
+pub fn has_sticky_overlapping(
+    page: &LayoutResult,
+    scaled: &mut ScaledImages,
+    scroll_y: f32,
+    scale: f32,
+    vp_w_px: i32,
+    vp_h_px: i32,
+    rect: (i32, i32, i32, i32),
+) -> bool {
+    let idx = scaled.get_or_build_display_index(page);
+    if idx.stickies.is_empty() {
+        return false;
+    }
+    let vp_w_css = vp_w_px as f32 / scale;
+    let vp_h_css = vp_h_px as f32 / scale;
+    let (rx0, ry0, rx1, ry1) = (rect.0, rect.1, rect.0 + rect.2, rect.1 + rect.3);
+    for s in &idx.stickies {
+        let (sdx, sdy) = slop_layout::sticky_offset(
+            s.box_rect, s.cb_rect, s.top, s.bottom, s.left, s.right, s.rtl,
+            0.0, scroll_y, vp_w_css, vp_h_css,
+        );
+        let [bx0, by0, bx1, by1] = s.paint_bounds;
+        let sx0 = ((bx0 + sdx) * scale).floor() as i32 - 2;
+        let sy0 = ((by0 + sdy - scroll_y) * scale).floor() as i32 - 2;
+        let sx1 = ((bx1 + sdx) * scale).ceil() as i32 + 2;
+        let sy1 = ((by1 + sdy - scroll_y) * scale).ceil() as i32 + 2;
+        if rx0.max(sx0) < rx1.min(sx1) && ry0.max(sy0) < ry1.min(sy1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Plan a viewport scroll-blit from `old_scroll_y` to `new_scroll_y` (whose
 /// integer device pixel delta is `dy_px != 0`). Returns a list of pairwise-
 /// disjoint device-pixel dirty rectangles to repaint after shifting the

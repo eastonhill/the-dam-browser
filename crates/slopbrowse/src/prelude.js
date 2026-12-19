@@ -27076,7 +27076,12 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         }
         return d;
       };
-      const roList = Array.from(geometryObservers).filter(o => o instanceof ResizeObserver);
+      const roList = [];
+      const otherList = [];
+      for (const o of geometryObservers) {
+        if (o instanceof ResizeObserver) roList.push(o);
+        else otherList.push(o);
+      }
       if (roList.length) {
         let depth = 0;
         let iters = 0, hasSkipped = false;
@@ -27109,7 +27114,6 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           scheduleGeometryCheck(true);
         }
       }
-      const otherList = Array.from(geometryObservers).filter(o => !(o instanceof ResizeObserver));
       if (otherList.length) {
         const pending = [];
         for (const o of otherList) {
@@ -27786,11 +27790,24 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         throw new DOMException("Failed to construct 'IntersectionObserver': To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100.", 'NotSupportedError');
       }
       if (delay < 0) delay = 0;
+      const hasMargin = margin[0].value !== 0 || margin[1].value !== 0 || margin[2].value !== 0 || margin[3].value !== 0;
+      const hasSm = scrollMarginList[0].value !== 0 || scrollMarginList[1].value !== 0 || scrollMarginList[2].value !== 0 || scrollMarginList[3].value !== 0;
+      const smArg = hasSm
+        ? [
+            scrollMarginList[0].value, scrollMarginList[0].percent,
+            scrollMarginList[1].value, scrollMarginList[1].percent,
+            scrollMarginList[2].value, scrollMarginList[2].percent,
+            scrollMarginList[3].value, scrollMarginList[3].percent,
+          ]
+        : null;
       ioState.set(this, {
         root: rootOpt,
         margin,
+        hasMargin,
         rootMargin,
         scrollMarginList,
+        hasSm,
+        smArg,
         scrollMargin,
         thresholds,
         delay,
@@ -27808,7 +27825,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     observe(target) {
       idOf(target);
       if (this._targets.has(target)) return;
-      this._targets.set(target, { index: -1, intersecting: false, visible: false, lastNotify: -Infinity, deferred: false });
+      const svgChild = target.namespaceURI === SVG_NS && target.localName !== 'svg';
+      this._targets.set(target, { index: -1, intersecting: false, visible: false, lastNotify: -Infinity, deferred: false, svgChild });
       geometryObservers.add(this);
       hasGeo = 1;
       syncDomSlow();
@@ -27846,7 +27864,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const st = ioState.get(this);
       const rootEl = st.root;
       const sm = st.scrollMarginList;
-      const hasSm = sm.some(m => m.value !== 0);
+      const hasSm = st.hasSm;
       if (rootEl && rootEl.nodeType === 1) {
         if (!isConnectedToBrowsingContext(rootEl)) return { rect: null, bounds: [0, 0, 0, 0], doc: rootEl.ownerDocument, isDoc: false };
         const doc = rootEl.ownerDocument;
@@ -27863,16 +27881,16 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           base = ov.clip ? obsPaddingRect(rootEl, br) : br;
           scrollable = ov.scroll;
         }
-        const bounds = expandRectByMargin(base, st.margin);
+        const bounds = st.hasMargin ? expandRectByMargin(base, st.margin) : base;
         const rect = scrollable && hasSm ? expandRectByMargin(bounds, sm) : bounds;
         return { rect, bounds, doc, isDoc: false };
       }
       const rootDoc = (rootEl && rootEl.nodeType === 9) ? rootEl : documentObject;
-      if (!isConnectedToBrowsingContext(rootDoc)) return { rect: null, bounds: [0, 0, 0, 0], doc: rootDoc, isDoc: true };
+      if (rootDoc !== documentObject && !isConnectedToBrowsingContext(rootDoc)) return { rect: null, bounds: [0, 0, 0, 0], doc: rootDoc, isDoc: true };
       const vp = docViewportOf(rootDoc);
       const crossImplicit = !rootEl && !!(host.inFrame && host.inFrame());
       const base = [0, 0, vp[0], vp[1]];
-      const bounds = crossImplicit ? base : expandRectByMargin(base, st.margin);
+      const bounds = (!crossImplicit && st.hasMargin) ? expandRectByMargin(base, st.margin) : base;
       const rect = hasSm ? expandRectByMargin(bounds, sm) : bounds;
       return { rect, bounds: crossImplicit ? null : bounds, doc: rootDoc, isDoc: true };
     }
@@ -27883,11 +27901,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const rootDoc = rootInfo.doc;
       const rootEl = st.root;
       const rootIsElem = !!(rootEl && rootEl.nodeType === 1);
-      const rootConnected = !rootEl || isConnectedToBrowsingContext(rootEl);
+      const rootConnected = !rootEl || (rootEl === documentObject) || isConnectedToBrowsingContext(rootEl);
       const thresholds = st.thresholds;
       const tLen = thresholds.length;
       const scrollMargin = st.scrollMarginList;
-      const hasNonZeroScrollMargin = scrollMargin.some(m => m.value !== 0);
+      const hasNonZeroScrollMargin = st.hasSm;
       const trackVisibility = st.trackVisibility;
       const delay = st.delay;
       const now = host.now();
@@ -27907,68 +27925,56 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         this._targets.size > 0
       ) {
         let eligible = true;
-        for (const [target] of this._targets) {
-          if (
-            target.ownerDocument !== documentObject ||
-            (target.namespaceURI === 'http://www.w3.org/2000/svg' && target.localName !== 'svg')
-          ) {
+        const targets = [];
+        const lasts = [];
+        const tids = [];
+        const prevIdx = [];
+        const prevInt = [];
+        const skipDisconnectedInitial = !rootEl || !rootConnected;
+        for (const [target, last] of this._targets) {
+          const od = target._ownerDoc;
+          if (last.svgChild || (od !== undefined ? od !== documentObject : target.ownerDocument !== documentObject)) {
             eligible = false;
             break;
           }
+          if (delay > 0 && last.index !== -1) {
+            const elapsed = now - last.lastNotify;
+            if (elapsed < delay) {
+              last.deferred = true;
+              const rem = Math.max(1, Math.ceil(delay - elapsed) + 2);
+              if (!st.delayTimer || now + rem < st.delayDue) {
+                if (st.delayTimer) global.clearTimeout(st.delayTimer);
+                st.delayDue = now + rem;
+                st.delayTimer = schedule(() => {
+                  st.delayTimer = 0;
+                  st.delayDue = Infinity;
+                  geometryDirty = true;
+                  runGeometryObservers();
+                }, rem, [], false);
+              }
+              continue;
+            }
+          }
+          last.deferred = false;
+          targets.push(target);
+          lasts.push(last);
+          tids.push(target._id);
+          prevIdx.push(last.index);
+          prevInt.push(last.intersecting);
         }
         if (eligible) {
-          const targets = [];
-          const lasts = [];
-          const tids = [];
-          const prevIdx = [];
-          const prevInt = [];
-          for (const [target, last] of this._targets) {
-            const targetConnected = isConnectedToBrowsingContext(target);
-            if (!targetConnected && last.index === -1 && (!rootEl || !rootConnected)) continue;
-            if (delay > 0 && last.index !== -1) {
-              const elapsed = now - last.lastNotify;
-              if (elapsed < delay) {
-                last.deferred = true;
-                const rem = Math.max(1, Math.ceil(delay - elapsed) + 2);
-                if (!st.delayTimer || now + rem < st.delayDue) {
-                  if (st.delayTimer) global.clearTimeout(st.delayTimer);
-                  st.delayDue = now + rem;
-                  st.delayTimer = schedule(() => {
-                    st.delayTimer = 0;
-                    st.delayDue = Infinity;
-                    geometryDirty = true;
-                    runGeometryObservers();
-                  }, rem, [], false);
-                }
-                continue;
-              }
-            }
-            last.deferred = false;
-            targets.push(target);
-            lasts.push(last);
-            tids.push(targetConnected ? target._id : -1);
-            prevIdx.push(last.index);
-            prevInt.push(last.intersecting);
-          }
           if (!tids.length) return this.takeRecords();
           if (dirtySheets.size) flushDirtySheets();
-          const smArg = hasNonZeroScrollMargin
-            ? [
-                scrollMargin[0].value, scrollMargin[0].percent,
-                scrollMargin[1].value, scrollMargin[1].percent,
-                scrollMargin[2].value, scrollMargin[2].percent,
-                scrollMargin[3].value, scrollMargin[3].percent,
-              ]
-            : null;
           const res = host.intersectBatch(
             rootIsElem ? rootEl._id : null,
             rr[0], rr[1], rr[2], rr[3],
-            smArg,
+            st.smArg,
             tids,
             thresholds,
             prevIdx,
             prevInt,
-            !trackVisibility
+            !trackVisibility,
+            skipDisconnectedInitial
           );
           if (res !== undefined) {
             if (res && res.length) {

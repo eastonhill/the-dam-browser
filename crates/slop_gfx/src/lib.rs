@@ -2,6 +2,7 @@
 //! loading, font families and fallback.
 
 mod fonts;
+mod yuv_simd;
 
 pub use fonts::{FamilyId, FontFileBroker, FontKey, FontLibrary, set_font_file_broker, system_font_dirs};
 use slop_font::{ColorGlyph, Font, GlyphBitmap};
@@ -576,6 +577,11 @@ impl Canvas {
                         i += 1;
                     }
                     if alpha == 255 {
+                        #[cfg(target_arch = "x86_64")]
+                        if i < len {
+                            let c0 = (sx_start + i) >> 1;
+                            i += yuv_simd::yuv420_row_unscaled_opaque(&yr[i..], &ur[c0..], &vr[c0..], &mut dst_row[i..]);
+                        }
                         while i + 1 < len {
                             let c = (sx_start + i) >> 1;
                             let u = i32::from(ur[c]) - 128;
@@ -631,17 +637,8 @@ impl Canvas {
             return;
         }
 
-        let max_fx = ((src_w - 1) as u64) * 256;
         let max_fy = ((src_h - 1) as u64) * 256;
-        let x_lut: Vec<(usize, usize, i32, usize)> = (sx_start..sx_start + len)
-            .map(|dx| {
-                let fx = ((dx as u64 * (src_w as u64) * 256) / (full_w as u64)).min(max_fx) as usize;
-                let sx0 = fx >> 8;
-                let sx1 = (sx0 + 1).min(src_w - 1);
-                let xf = (fx & 0xff) as i32;
-                (sx0, sx1, xf, sx0 >> 1)
-            })
-            .collect();
+        let x_lut = yuv_simd::ScaledXLut::new(sx_start, len, src_w, full_w, false);
         let c_min_row = (src_w + 1) >> 1;
         let uv_len = u_plane.len().min(v_plane.len());
         for py in y0..y1 {
@@ -660,7 +657,15 @@ impl Canvas {
                 let ur = &u_plane[crow..];
                 let vr = &v_plane[crow..];
                 if alpha == 255 {
-                    for (dst, &(sx0, sx1, xf, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                    #[cfg(target_arch = "x86_64")]
+                    let mut i = yuv_simd::yuv420_row_scaled_opaque(yr0, yr1, ur, vr, &x_lut, yf, dst_row);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mut i = 0usize;
+                    while i < len {
+                        let sx0 = x_lut.sx0[i] as usize;
+                        let sx1 = x_lut.sx1[i] as usize;
+                        let xf = i32::from(x_lut.xf_weights[i * 2 + 1]);
+                        let cx = x_lut.cx[i] as usize;
                         let y00 = i32::from(yr0[sx0]);
                         let y01 = i32::from(yr0[sx1]);
                         let y10 = i32::from(yr1[sx0]);
@@ -671,10 +676,15 @@ impl Canvas {
                         let y = (y_sample - 16) * 298;
                         let u = i32::from(ur[cx]) - 128;
                         let v = i32::from(vr[cx]) - 128;
-                        *dst = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        i += 1;
                     }
                 } else {
-                    for (dst, &(sx0, sx1, xf, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                    for i in 0..len {
+                        let sx0 = x_lut.sx0[i] as usize;
+                        let sx1 = x_lut.sx1[i] as usize;
+                        let xf = i32::from(x_lut.xf_weights[i * 2 + 1]);
+                        let cx = x_lut.cx[i] as usize;
                         let y00 = i32::from(yr0[sx0]);
                         let y01 = i32::from(yr0[sx1]);
                         let y10 = i32::from(yr1[sx0]);
@@ -685,16 +695,18 @@ impl Canvas {
                         let y = (y_sample - 16) * 298;
                         let u = i32::from(ur[cx]) - 128;
                         let v = i32::from(vr[cx]) - 128;
-                        *dst = yuv_blend(*dst, y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
+                        dst_row[i] = yuv_blend(dst_row[i], y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
                     }
                 }
             } else {
-                for (dst, &(sx0, _, _, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                for i in 0..len {
+                    let sx0 = x_lut.sx0[i] as usize;
+                    let cx = x_lut.cx[i] as usize;
                     let y = (i32::from(y_plane.get(yrow0 + sx0).copied().unwrap_or(16)) - 16) * 298;
                     let u = i32::from(u_plane.get(crow + cx).copied().unwrap_or(128)) - 128;
                     let v = i32::from(v_plane.get(crow + cx).copied().unwrap_or(128)) - 128;
                     let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
-                    *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
+                    dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
                 }
             }
         }
@@ -758,6 +770,11 @@ impl Canvas {
                         i += 1;
                     }
                     if alpha == 255 {
+                        #[cfg(target_arch = "x86_64")]
+                        if i < len {
+                            let uv0 = ((sx_start + i) >> 1) * 2;
+                            i += yuv_simd::nv12_row_unscaled_opaque(&yr[i..], &uvr[uv0..], &mut dst_row[i..]);
+                        }
                         while i + 1 < len {
                             let uvx = ((sx_start + i) >> 1) * 2;
                             let u = i32::from(uvr[uvx]) - 128;
@@ -814,17 +831,8 @@ impl Canvas {
             return;
         }
 
-        let max_fx = ((src_w - 1) as u64) * 256;
         let max_fy = ((src_h - 1) as u64) * 256;
-        let x_lut: Vec<(usize, usize, i32, usize)> = (sx_start..sx_start + len)
-            .map(|dx| {
-                let fx = ((dx as u64 * (src_w as u64) * 256) / (full_w as u64)).min(max_fx) as usize;
-                let sx0 = fx >> 8;
-                let sx1 = (sx0 + 1).min(src_w - 1);
-                let xf = (fx & 0xff) as i32;
-                (sx0, sx1, xf, (sx0 >> 1) * 2)
-            })
-            .collect();
+        let x_lut = yuv_simd::ScaledXLut::new(sx_start, len, src_w, full_w, true);
         let uv_min_row = (src_w + 1) & !1;
         for py in y0..y1 {
             let dy = (py as i32 - full_y) as usize;
@@ -841,7 +849,15 @@ impl Canvas {
                 let yr1 = &y_plane[yrow1..yrow1 + src_w];
                 let uvr = &uv_plane[crow..];
                 if alpha == 255 {
-                    for (dst, &(sx0, sx1, xf, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                    #[cfg(target_arch = "x86_64")]
+                    let mut i = yuv_simd::nv12_row_scaled_opaque(yr0, yr1, uvr, &x_lut, yf, dst_row);
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mut i = 0usize;
+                    while i < len {
+                        let sx0 = x_lut.sx0[i] as usize;
+                        let sx1 = x_lut.sx1[i] as usize;
+                        let xf = i32::from(x_lut.xf_weights[i * 2 + 1]);
+                        let uvx = x_lut.cx[i] as usize;
                         let y00 = i32::from(yr0[sx0]);
                         let y01 = i32::from(yr0[sx1]);
                         let y10 = i32::from(yr1[sx0]);
@@ -852,10 +868,15 @@ impl Canvas {
                         let y = (y_sample - 16) * 298;
                         let u = i32::from(uvr[uvx]) - 128;
                         let v = i32::from(uvr[uvx + 1]) - 128;
-                        *dst = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        i += 1;
                     }
                 } else {
-                    for (dst, &(sx0, sx1, xf, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                    for i in 0..len {
+                        let sx0 = x_lut.sx0[i] as usize;
+                        let sx1 = x_lut.sx1[i] as usize;
+                        let xf = i32::from(x_lut.xf_weights[i * 2 + 1]);
+                        let uvx = x_lut.cx[i] as usize;
                         let y00 = i32::from(yr0[sx0]);
                         let y01 = i32::from(yr0[sx1]);
                         let y10 = i32::from(yr1[sx0]);
@@ -866,16 +887,18 @@ impl Canvas {
                         let y = (y_sample - 16) * 298;
                         let u = i32::from(uvr[uvx]) - 128;
                         let v = i32::from(uvr[uvx + 1]) - 128;
-                        *dst = yuv_blend(*dst, y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
+                        dst_row[i] = yuv_blend(dst_row[i], y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
                     }
                 }
             } else {
-                for (dst, &(sx0, _, _, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                for i in 0..len {
+                    let sx0 = x_lut.sx0[i] as usize;
+                    let uvx = x_lut.cx[i] as usize;
                     let y = (i32::from(y_plane.get(yrow0 + sx0).copied().unwrap_or(16)) - 16) * 298;
                     let u = i32::from(uv_plane.get(crow + uvx).copied().unwrap_or(128)) - 128;
                     let v = i32::from(uv_plane.get(crow + uvx + 1).copied().unwrap_or(128)) - 128;
                     let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
-                    *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
+                    dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
                 }
             }
         }

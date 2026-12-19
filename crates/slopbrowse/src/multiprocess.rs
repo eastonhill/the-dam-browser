@@ -2192,6 +2192,9 @@ struct VideoOverlayState {
     /// Videos with an intact hole in the last whole paint: their new
     /// pictures go to the browser, and the page is not painted again.
     shown: HashMap<NodeId, [f32; 4]>,
+    /// Exact video layer holes last sent to the browser, kept in step across
+    /// scroll-blits so GPU-composited video overlays shift without full repaints.
+    layers: Vec<(NodeId, (i32, i32, i32, i32), [f32; 4])>,
     /// Something requiring backdrop pixels (e.g. `backdrop-filter`) overlapped
     /// a video's hole at this DOM version: paint it here until DOM changes.
     software_dom_version: HashMap<NodeId, u64>,
@@ -2205,6 +2208,102 @@ impl VideoOverlayState {
     /// layer list. A newly punched hole without its layer would be blank.
     fn needs_layer_update(&self, scaled: &view::ScaledImages) -> bool {
         scaled.holes.iter().any(|(node, _, full)| self.shown.get(node) != Some(full))
+    }
+
+    fn remove_node(&mut self, node: NodeId) {
+        self.shown.remove(&node);
+        self.layers.retain(|&(n, _, _)| n != node);
+    }
+
+    fn clear_shown(&mut self) {
+        self.shown.clear();
+        self.layers.clear();
+    }
+
+    /// Attempt to shift active GPU video overlay layers by `-dy_px` during a
+    /// viewport scroll-blit. Returns `Some(shifted)` when every video on the
+    /// page can be updated purely by shifting existing layers (with `shifted`
+    /// containing the new layer list when `!self.layers.is_empty()`), or `None`
+    /// when a full paint is needed (e.g., fixed/sticky video, a viewport-edge-
+    /// clipped video growing back into view, or a hidden/offscreen video
+    /// scrolling into the viewport).
+    #[allow(clippy::too_many_arguments)]
+    fn plan_scroll_blit_layers(
+        &self,
+        layout: &slop_layout::LayoutResult,
+        scaled: &mut view::ScaledImages,
+        images: &HashMap<NodeId, view::Picture>,
+        dom_version: u64,
+        dy_px: i32,
+        old_scroll_y: f32,
+        new_scroll_y: f32,
+        page_scale: f32,
+        vw_px: i32,
+        vh_px: i32,
+    ) -> Option<Option<Vec<(NodeId, (i32, i32, i32, i32), [f32; 4])>>> {
+        if !self.enabled {
+            return Some(None);
+        }
+        // If any GPU-eligible video that is NOT currently shown enters (or sits
+        // inside) the new viewport, fall back to a full paint so its hole and
+        // layer are registered cleanly.
+        let vp_h_css = vh_px as f32 / page_scale;
+        for (&vnode, pic) in images {
+            if self.shown.contains_key(&vnode) || video_planes(pic).is_none() {
+                continue;
+            }
+            if self.software_dom_version.get(&vnode) == Some(&dom_version) {
+                continue;
+            }
+            if layout.fixed_boxes.iter().any(|b| b.node == vnode && b.w > 0.0 && b.h > 0.0) {
+                return None;
+            }
+            if layout.boxes.iter().any(|b| {
+                b.node == vnode
+                    && b.w > 0.0
+                    && b.h > 0.0
+                    && (b.y + b.h - new_scroll_y) > -2.0
+                    && (b.y - new_scroll_y) < vp_h_css + 2.0
+            }) {
+                return None;
+            }
+        }
+        if self.layers.is_empty() {
+            return Some(None);
+        }
+        if !self.shown.is_empty()
+            && layout.fixed_boxes.iter().any(|b| self.shown.contains_key(&b.node))
+        {
+            return None;
+        }
+        let mut shifted = Vec::with_capacity(self.layers.len());
+        for &(node, rect, full) in &self.layers {
+            if !scaled.punch.contains(&node) {
+                return None;
+            }
+            // If a video was clipped at a viewport edge and we scroll in the
+            // direction that would reveal more of it, fall back to full paint so
+            // any ancestor overflow clip is respected accurately.
+            if (dy_px < 0 && rect.1 <= 0) || (dy_px > 0 && rect.1 + rect.3 >= vh_px) {
+                return None;
+            }
+            if view::has_sticky_overlapping(layout, scaled, old_scroll_y, page_scale, vw_px, vh_px, rect) {
+                return None;
+            }
+            let ny0 = rect.1 - dy_px;
+            let ny1 = rect.1 + rect.3 - dy_px;
+            let cy0 = ny0.max(0);
+            let cy1 = ny1.min(vh_px);
+            if cy1 > cy0 {
+                let nrect = (rect.0, cy0, rect.2, cy1 - cy0);
+                if view::has_sticky_overlapping(layout, scaled, new_scroll_y, page_scale, vw_px, vh_px, nrect) {
+                    return None;
+                }
+                let nfull = [full[0], full[1] - dy_px as f32, full[2], full[3]];
+                shifted.push((node, nrect, nfull));
+            }
+        }
+        Some(Some(shifted))
     }
 }
 
@@ -3822,9 +3921,7 @@ impl RendererState {
             && self.painted_layout_rev == layout.revision
             && self.painted_scale_bits == page_scale.to_bits()
             && self.painted_size == (w, h)
-            && self.find_query.is_empty()
-            && self.scaled.punch.is_empty()
-            && self.video.shown.is_empty();
+            && self.find_query.is_empty();
 
         // Pure offscreen inner scroll or sub-device-pixel scroll no-op: nothing
         // on screen changed, so skip repainting and SHM presentation.
@@ -3864,7 +3961,18 @@ impl RendererState {
                 blit_extra.push(pd);
                 blit_extra.push((pd.0, pd.1 - dy_px, pd.2, pd.3));
             }
-            if let Some(dirty_rects) = view::plan_scroll_blit(
+            if let Some(shifted_video_layers) = self.video.plan_scroll_blit_layers(
+                layout,
+                &mut self.scaled,
+                &page.images,
+                page.dom_version,
+                dy_px,
+                old_scroll_y,
+                paint_scroll_y,
+                page_scale,
+                w as i32,
+                h as i32,
+            ) && let Some(dirty_rects) = view::plan_scroll_blit(
                 layout,
                 &mut self.scaled,
                 old_scroll_y,
@@ -3886,12 +3994,30 @@ impl RendererState {
                 }
                 self.scaled.clear_placed();
                 self.scaled.holes.clear();
+                let mut backdrop_hit_video = false;
                 for rect in dirty_rects {
                     self.canvas.set_limit(Some(rect));
                     view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, paint_scroll_y, page_scale, 0);
+                    if let Some(ref shifted) = shifted_video_layers
+                        && !self.scaled.backdrop_over_holes.is_empty()
+                        && shifted.iter().any(|(_, r, _)| {
+                            self.scaled.backdrop_over_holes.iter().any(|b| {
+                                r.0.max(b.0) < (r.0 + r.2).min(b.0 + b.2) && r.1.max(b.1) < (r.1 + r.3).min(b.1 + b.3)
+                            })
+                        })
+                    {
+                        backdrop_hit_video = true;
+                        break;
+                    }
                 }
                 self.canvas.set_limit(None);
-                did_scroll_blit = true;
+                if !backdrop_hit_video {
+                    if let Some(shifted) = shifted_video_layers {
+                        self.scaled.punch.retain(|n| shifted.iter().any(|&(sn, _, _)| sn == *n));
+                        layers = Some(shifted);
+                    }
+                    did_scroll_blit = true;
+                }
             }
         }
 
@@ -4024,7 +4150,7 @@ impl RendererState {
             self.canvas.set_limit(None);
         }
         self.has_painted = true;
-        if self.find_query.is_empty() && self.scaled.punch.is_empty() && self.video.shown.is_empty() {
+        if self.find_query.is_empty() {
             self.painted_scroll_y_px = Some(scroll_y_px);
             self.painted_layout_rev = layout.revision;
             self.painted_scale_bits = page_scale.to_bits();
@@ -4046,14 +4172,17 @@ impl RendererState {
         // then the frame they show over.
         if let Some(holes) = layers {
             let mut shown = HashMap::new();
-            let mut list = Vec::new();
+            let mut saved_layers = Vec::with_capacity(holes.len());
+            let mut list = Vec::with_capacity(holes.len());
             for (node, rect, full) in holes {
                 if shown.contains_key(&node) || self.send_video_picture(node) {
                     shown.insert(node, full);
+                    saved_layers.push((node, rect, full));
                     list.push(slop_ipc::VideoLayer { node: node as u64, rect: [rect.0, rect.1, rect.2, rect.3], full });
                 }
             }
             self.video.shown = shown;
+            self.video.layers = saved_layers;
             self.send_event(&RendererToBrowser::VideoLayers { navigation_id: self.navigation_id, layers: list });
         }
         // Report active OOPIF viewport rectangles so the browser process can
@@ -4280,7 +4409,7 @@ impl RendererState {
         self.paint_damage = None;
         self.painted_scroll_y_px = None;
         self.scrolled_elements.clear();
-        self.video.shown.clear();
+        self.video.clear_shown();
         self.video.software_dom_version.clear();
         self.video.rings.clear();
         let url = match Url::parse(&url_str) {
@@ -7565,7 +7694,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             let Some(pic) = pic else {
                                 page.images.remove(&node);
                                 state.scaled.forget_node(node);
-                                state.video.shown.remove(&node);
+                                state.video.remove_node(node);
                                 state.video.software_dom_version.remove(&node);
                                 state.video.rings.remove(&node);
                                 // Publish a fresh layer list as well as a bitmap
@@ -7597,7 +7726,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         let painted_here = !state.video_damage.is_empty();
                         for node in to_browser {
                             if !state.send_video_picture(node) {
-                                state.video.shown.remove(&node);
+                                state.video.remove_node(node);
                                 state.full_paint = true;
                                 state.needs_paint = true;
                             }
@@ -10537,6 +10666,45 @@ mod tests {
         assert!(!video.needs_layer_update(&scaled));
         scaled.holes[0].2[0] = 760.0;
         assert!(video.needs_layer_update(&scaled));
+    }
+
+    #[test]
+    fn gpu_video_overlay_scroll_blit_shifts_clips_and_guards_edge_growth() {
+        let mut video = VideoOverlayState { enabled: true, ..Default::default() };
+        let mut scaled = view::ScaledImages::default();
+        let dom = slop_html::parse("<!doctype html><div style='height:2000px'></div>");
+        let env = MediaEnv { width: 1100.0, height: 726.0, device_pixel_ratio: 1.0 };
+        let styles = slop_style::style_document(&dom, &[], &env);
+        let mut fonts = slop_gfx::FontLibrary::new();
+        let layout = slop_layout::layout(&dom, &styles, &mut fonts, 1100.0);
+        let images: HashMap<NodeId, view::Picture> = HashMap::new();
+        let full = [24.0, 80.0, 640.0, 360.0];
+        let rect = (24, 80, 640, 360);
+        video.shown.insert(42, full);
+        video.layers.push((42, rect, full));
+        scaled.punch.insert(42);
+
+        // Scroll down 120px: video shifts to y=-40..320, clipped to y=0..320 (h=320).
+        let shifted = video
+            .plan_scroll_blit_layers(&layout, &mut scaled, &images, 1, 120, 0.0, 120.0, 1.0, 1100, 726)
+            .expect("normal scroll-down with GPU video must allow scroll-blit")
+            .expect("active GPU video must emit shifted layers");
+        assert_eq!(shifted, vec![(42, (24, 0, 640, 320), [24.0, -40.0, 640.0, 360.0])]);
+
+        // Scroll down 500px: video exits top of viewport -> empty layer list, still scroll-blits.
+        let exited = video
+            .plan_scroll_blit_layers(&layout, &mut scaled, &images, 1, 500, 0.0, 500.0, 1.0, 1100, 726)
+            .expect("exiting top of viewport must allow scroll-blit")
+            .expect("exiting video must emit empty layer list");
+        assert!(exited.is_empty());
+
+        // Once clipped at y=0, scrolling UP must fall back to full paint so ancestor clips are exact.
+        video.layers[0] = (42, (24, 0, 640, 320), [24.0, -40.0, 640.0, 360.0]);
+        assert!(
+            video
+                .plan_scroll_blit_layers(&layout, &mut scaled, &images, 1, -40, 120.0, 80.0, 1.0, 1100, 726)
+                .is_none()
+        );
     }
 
     /// Two ends of one IPC channel in this process.
