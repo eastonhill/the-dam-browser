@@ -267,18 +267,21 @@ impl Layout {
     /// glyph appears in the first-glyph coverage of any default active GSUB or
     /// GPOS lookup, plus `complex_gpos_mask` for bytes touched by non-`SinglePos`/
     /// non-`PairPos` GPOS lookups or ignored by any active GPOS lookup.
-    pub(crate) fn ascii_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128]) -> (u128, u128, u128) {
+    pub(crate) fn latin1_masks(&self, d: &[u8], ascii_glyphs: &[u16; 128], latin1_hi_glyphs: &[u16; 96]) -> (u128, u128, u128, u128, u128) {
         let mut gsub_mask = 0u128;
+        let mut l1_gsub_mask = 0u128;
         for lookup in self.gsub.active() {
             let chained = lookup.kind == 6;
             if !matches!(lookup.kind, 1..=6) {
                 gsub_mask = u128::MAX;
+                l1_gsub_mask = u128::MAX;
                 break;
             }
             for &t in &lookup.subtables {
                 let Some(cov) = first_input_coverage(d, lookup.kind, chained, t) else {
                     if matches!(lookup.kind, 5 | 6) && rd_u16(d, t).is_none_or(|f| !matches!(f, 1..=3)) {
                         gsub_mask = u128::MAX;
+                        l1_gsub_mask = u128::MAX;
                     }
                     continue;
                 };
@@ -288,16 +291,28 @@ impl Layout {
                         gsub_mask |= 1u128 << b;
                     }
                 }
+                for cp in 0xA1u8..=0xFF {
+                    if cp == 0xAD {
+                        continue;
+                    }
+                    let idx = (cp - 0xA0) as usize;
+                    let g = latin1_hi_glyphs[idx];
+                    if g != 0 && (l1_gsub_mask & (1u128 << idx)) == 0 && coverage(d, cov, g).is_some() {
+                        l1_gsub_mask |= 1u128 << idx;
+                    }
+                }
             }
         }
         let mut gpos_mask = 0u128;
         let mut complex_gpos_mask = 0u128;
+        let mut l1_gpos_mask = 0u128;
         for lookup in self.gpos.active() {
             let chained = lookup.kind == 8;
             let simple_kind = matches!(lookup.kind, 1 | 2);
             if !matches!(lookup.kind, 1 | 2 | 4 | 5 | 6 | 7 | 8) {
                 gpos_mask = u128::MAX;
                 complex_gpos_mask = u128::MAX;
+                l1_gpos_mask = u128::MAX;
                 break;
             }
             // If a lookup's flag skips an ASCII printable glyph (e.g. a mark),
@@ -316,6 +331,7 @@ impl Layout {
                     if matches!(lookup.kind, 7 | 8) && rd_u16(d, t).is_none_or(|f| !matches!(f, 1..=3)) {
                         gpos_mask = u128::MAX;
                         complex_gpos_mask = u128::MAX;
+                        l1_gpos_mask = u128::MAX;
                     }
                     continue;
                 };
@@ -328,9 +344,19 @@ impl Layout {
                         }
                     }
                 }
+                for cp in 0xA1u8..=0xFF {
+                    if cp == 0xAD {
+                        continue;
+                    }
+                    let idx = (cp - 0xA0) as usize;
+                    let g = latin1_hi_glyphs[idx];
+                    if g != 0 && (l1_gpos_mask & (1u128 << idx)) == 0 && coverage(d, cov, g).is_some() {
+                        l1_gpos_mask |= 1u128 << idx;
+                    }
+                }
             }
         }
-        (gsub_mask, gpos_mask, complex_gpos_mask)
+        (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask)
     }
 
     /// Build the default-instance ASCII `SinglePos` + `PairPos` + legacy `kern`
@@ -1970,6 +1996,89 @@ impl Font {
         }
         let mut w = 0.0f32;
         for p in &positions {
+            w += p.x_advance as f32 * scale;
+        }
+        Some(w)
+    }
+
+    /// Fast zero-allocation width measurement for printable ASCII and simple
+    /// non-ASCII words (Latin-1 `åäöéü·`, Latin Extended, smart quotes, etc.)
+    /// when all glyphs exist in the primary face at the default variation
+    /// instance, with no spaces, combining marks, Arabic joining, or ignored
+    /// characters. Returns `None` if full shaping or font fallback is needed.
+    pub fn measure_simple_width(&self, text: &str, px_size: f32) -> Option<f32> {
+        if text.is_ascii() {
+            return self.measure_ascii_width(text, px_size);
+        }
+        if !self.coords.is_empty() {
+            return None;
+        }
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        let mut glyphs = [Glyph { glyph: 0, cluster: 0, mask: 0 }; 64];
+        let mut positions = [Position::default(); 64];
+        let mut n = 0usize;
+        let mut ascii_mask = 0u128;
+        let mut l1_mask = 0u128;
+        let mut has_non_latin1 = false;
+        for (cluster, c) in text.char_indices() {
+            if n >= 64 {
+                return None;
+            }
+            let u = c as u32;
+            let (g, adv) = if u < 128 {
+                if !(0x21..=0x7E).contains(&u) {
+                    return None;
+                }
+                let g = self.ascii_glyphs[u as usize];
+                if g == 0 {
+                    return None;
+                }
+                ascii_mask |= 1u128 << u;
+                (g, self.ascii_advances[u as usize])
+            } else if (0xA1..=0xFF).contains(&u) && u != 0xAD {
+                let idx = (u - 0xA0) as usize;
+                let g = self.latin1_hi_glyphs[idx];
+                if g == 0 {
+                    return None;
+                }
+                l1_mask |= 1u128 << idx;
+                (g, self.latin1_hi_advances[idx])
+            } else {
+                if matches!(classify(c), Class::Ignored | Class::Space)
+                    || is_combining_mark(c)
+                    || (u >= 0x0600 && arabic::script(c).is_some())
+                {
+                    return None;
+                }
+                let g = self.glyph_index_uncached(c);
+                if g == 0 {
+                    return None;
+                }
+                has_non_latin1 = true;
+                (g, self.advance_width(g))
+            };
+            glyphs[n] = Glyph { glyph: g, cluster, mask: 0 };
+            positions[n].x_advance = adv as i32;
+            n += 1;
+        }
+        let need_gsub = (ascii_mask & self.ascii_gsub_mask) != 0
+            || (l1_mask & self.latin1_hi_gsub_mask) != 0
+            || (has_non_latin1 && self.layout.has_substitutions());
+        if need_gsub {
+            return None;
+        }
+        let need_gpos = (ascii_mask & self.ascii_gpos_mask) != 0
+            || (l1_mask & self.latin1_hi_gpos_mask) != 0
+            || self.layout.kern.is_some()
+            || (has_non_latin1 && self.layout.has_kerning());
+        let scale = px_size / self.units_per_em as f32;
+        if need_gpos {
+            self.layout.position_with_features(&self.data, &self.coords, &glyphs[..n], &mut positions[..n], None, false, &[]);
+        }
+        let mut w = 0.0f32;
+        for p in &positions[..n] {
             w += p.x_advance as f32 * scale;
         }
         Some(w)

@@ -151,13 +151,20 @@ pub struct Font {
     /// Lock-free per-glyph advance cache (f32 bits, NaN = uncomputed) when
     /// `coords` is non-empty, avoiding repeated `HVAR`/`gvar` decoding.
     var_advances: std::sync::Arc<Vec<std::sync::atomic::AtomicU32>>,
-    /// Precomputed ASCII glyph IDs and default-instance advances (in font units).
+    /// Precomputed ASCII (`0x00..=0x7F`) and Latin-1 Supplement (`0xA0..=0xFF`)
+    /// glyph IDs and default-instance advances (in font units).
     ascii_glyphs: [u16; 128],
     ascii_advances: [u16; 128],
+    latin1_hi_glyphs: [u16; 96],
+    latin1_hi_advances: [u16; 96],
     /// Bitmasks over ASCII bytes `0x21..=0x7E` whose glyph can trigger default
     /// active GSUB / GPOS lookups.
     ascii_gsub_mask: u128,
     ascii_gpos_mask: u128,
+    /// Bitmasks over Latin-1 Supplement `0xA1..=0xFF` (bit `cp - 0xA0`, excluding
+    /// `0xAD` soft hyphen) whose glyph can trigger default active GSUB / GPOS lookups.
+    latin1_hi_gsub_mask: u128,
+    latin1_hi_gpos_mask: u128,
     /// Subset of `ascii_gpos_mask` that requires full GPOS evaluation (e.g.
     /// mark attachment, contextual GPOS, ignored ASCII glyphs, or two-glyph
     /// `PairPos` with non-zero second value record). Bytes NOT in this mask
@@ -310,8 +317,12 @@ impl Font {
             var_advances: std::sync::Arc::new(Vec::new()),
             ascii_glyphs: [0; 128],
             ascii_advances: [0; 128],
+            latin1_hi_glyphs: [0; 96],
+            latin1_hi_advances: [0; 96],
             ascii_gsub_mask: u128::MAX,
             ascii_gpos_mask: u128::MAX,
+            latin1_hi_gsub_mask: u128::MAX,
+            latin1_hi_gpos_mask: u128::MAX,
             ascii_complex_gpos_mask: u128::MAX,
             ascii_kern: std::sync::Arc::new(std::sync::OnceLock::new()),
             color,
@@ -321,10 +332,19 @@ impl Font {
             font.ascii_glyphs[b as usize] = g;
             font.ascii_advances[b as usize] = font.advance_width(g);
         }
-        let (gsub_mask, gpos_mask, complex_gpos_mask) = font.layout.ascii_masks(&font.data, &font.ascii_glyphs);
+        for cp in 0xA0u8..=0xFF {
+            let idx = (cp - 0xA0) as usize;
+            let g = font.glyph_index_uncached(cp as char);
+            font.latin1_hi_glyphs[idx] = g;
+            font.latin1_hi_advances[idx] = font.advance_width(g);
+        }
+        let (gsub_mask, gpos_mask, complex_gpos_mask, l1_gsub_mask, l1_gpos_mask) =
+            font.layout.latin1_masks(&font.data, &font.ascii_glyphs, &font.latin1_hi_glyphs);
         font.ascii_gsub_mask = gsub_mask;
         font.ascii_gpos_mask = gpos_mask;
         font.ascii_complex_gpos_mask = complex_gpos_mask;
+        font.latin1_hi_gsub_mask = l1_gsub_mask;
+        font.latin1_hi_gpos_mask = l1_gpos_mask;
         Ok(font)
     }
 
@@ -700,6 +720,9 @@ impl Font {
         let cp = c as u32;
         if cp < 128 {
             return self.ascii_glyphs[cp as usize];
+        }
+        if (0xA0..=0xFF).contains(&cp) {
+            return self.latin1_hi_glyphs[(cp - 0xA0) as usize];
         }
         self.glyph_index_uncached(c)
     }
@@ -1402,6 +1425,36 @@ mod tests {
             }
             assert!(font.measure_ascii_width("a b", 13.0).is_none());
             assert!(font.measure_ascii_width("åäö", 13.0).is_none());
+            for &word in &[
+                "Långt",
+                "nyhetsflöde",
+                "öar",
+                "textmängd",
+                "Väntar",
+                "åäöÅÄÖ",
+                "café",
+                "naïve",
+                "über",
+                "·",
+                "«bonjour»",
+                "“hello”",
+                "fi-ö",
+                "AVÅ",
+            ] {
+                for &px in &[12.0f32, 13.0, 18.0] {
+                    let shaped_w: f32 = font.shape(word, px).iter().map(|g| g.x_advance).sum();
+                    if let Some(fast_w) = font.measure_simple_width(word, px) {
+                        assert_eq!(
+                            fast_w.to_bits(),
+                            shaped_w.to_bits(),
+                            "measure_simple_width mismatch: font={path} word={word:?} px={px}: fast={fast_w} shaped={shaped_w}"
+                        );
+                    }
+                }
+            }
+            assert!(font.measure_simple_width("a b", 13.0).is_none());
+            assert!(font.measure_simple_width("e\u{0301}", 13.0).is_none());
+            assert!(font.measure_simple_width("a\u{00AD}b", 13.0).is_none());
             tested += 1;
         }
         let _ = tested;

@@ -4876,3 +4876,40 @@ fn display_item_stays_compact_and_post_phase_fast_paths_preserve_geometry() {
     let c3 = r.boxes.iter().find(|b| b.node == node_of(&doc, "c3")).unwrap().border_box();
     assert!(c3[0] > c0[0] && c3[1] > c0[1], "table grid slots must remain ordered: c0={c0:?} c3={c3:?}");
 }
+
+#[test]
+fn latin_text_fast_paths_and_grid_fast_paths_preserve_geometry() {
+    // 1. Simple LTR Latin text (åäö, smart quotes, middle dot, hyphen before non-ASCII letter)
+    //    must wrap identically to the general path and match on multi-line blocks.
+    let (doc, r) = render(
+        "<style>\
+         body{margin:0;font-size:14px}\
+         .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:410px}\
+         .card{display:flex;flex-direction:column;overflow:hidden;border:1px solid #333;border-radius:8px;padding:8px}\
+         .split{display:grid;grid-template-columns:1fr 1fr;height:200px;width:400px;gap:10px}\
+         .pane{display:flex;flex-direction:column;overflow:hidden}\
+         .hdr{height:24px}\
+         .scroll{flex:1;overflow:auto}\
+         .tall{height:600px}\
+         </style>\
+         <div class=grid>\
+           <div id=c0 class=card><h2>Rubrik: Långt nyhetsflöde med lazy-öar · #1</h2><p>Ingress med textmängd och “citat”.</p><div style='height:40px'>extra</div></div>\
+           <div id=c1 class=card><h2>Kort rubrik med åäö</h2><p>Väntar på hydrering.</p></div>\
+         </div>\
+         <div class=split>\
+           <div id=p0 class=pane><div class=hdr>H</div><div id=s0 class=scroll><div class=tall></div></div></div>\
+           <div id=p1 class=pane><div class=hdr>H</div><div id=s1 class=scroll><div class=tall></div></div></div>\
+         </div>",
+        500.0,
+    );
+    let c0 = r.boxes.iter().find(|b| b.node == node_of(&doc, "c0")).unwrap().border_box();
+    let c1 = r.boxes.iter().find(|b| b.node == node_of(&doc, "c1")).unwrap().border_box();
+    assert!((c0[2] - 200.0).abs() < 0.5 && (c1[2] - 200.0).abs() < 0.5, "minmax(0,1fr) cols should be 200px: c0={c0:?} c1={c1:?}");
+    assert!((c0[3] - c1[3]).abs() < 0.5, "stretched flex-column sibling card must match row height via set_height: c0={c0:?} c1={c1:?}");
+    let p0 = r.boxes.iter().find(|b| b.node == node_of(&doc, "p0")).unwrap().border_box();
+    let s0_n = node_of(&doc, "s0");
+    let s0 = r.boxes.iter().find(|b| b.node == s0_n).unwrap().border_box();
+    assert!((p0[2] - 195.0).abs() < 0.5 && (p0[3] - 200.0).abs() < 0.5, "pre-sized 1fr split pane should be 195x200: p0={p0:?}");
+    assert!((s0[3] - 176.0).abs() < 0.5, "flex:1 overflow:auto child should fill 200-24=176px: s0={s0:?}");
+    assert_eq!(r.scrollers.get(&s0_n), Some(&ScrollOffset::new(0.0, 424.0)), "scroller max_y should be 600-176=424");
+}

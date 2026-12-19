@@ -5942,8 +5942,11 @@ fn serve_renderer_scripts(
             let mut deferred_lazy: Vec<(NodeId, Url)> = Vec::new();
             if resources_dirty & script::UI_RES_IMAGES != 0 {
                 // Prune detached nodes (including inside detached subtrees) from
-                // `seen_images` so SPA navigations never leak up to MAX_IMAGES.
-                seen_images.retain(|(n, _)| *n < dom.nodes.len() && crate::is_node_connected(&dom, *n));
+                // `seen_images` when approaching MAX_IMAGES so SPA navigations
+                // never exhaust the cap or pay parent walks on every scroll tick.
+                if seen_images.len() >= crate::MAX_IMAGES / 2 {
+                    seen_images.retain(|(n, _)| *n < dom.nodes.len() && crate::is_node_connected(&dom, *n));
+                }
                 let mut to_fetch: Vec<(NodeId, Url)> = Vec::new();
                 for (node, img_url) in images_to_fetch_with_csp(&dom, &doc_url, &base, &mut loaded.image_sources, &csp) {
                     loaded.image_sources.insert(node, img_url.clone());

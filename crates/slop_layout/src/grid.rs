@@ -1350,9 +1350,75 @@ fn clamp_grid_height(st: &ComputedStyle, raw_h: f32, area_w: f32, area_h: f32) -
     h
 }
 
+/// Whether a definite-axis track list has no intrinsic sizing functions at all
+/// (`Len` min and `Len`/`Fr` max), so `size_tracks` under `Space::Definite`
+/// never inspects item contributions.
+fn tracks_need_no_contributions(tracks: &[Track]) -> bool {
+    tracks
+        .iter()
+        .all(|t| matches!(t.min, TrackSize::Len(_)) && matches!(t.max, TrackSize::Len(_) | TrackSize::Fr(_)))
+}
+
+/// Whether a definite-axis track list only reads `Contribution::minimum`
+/// (e.g. `1fr 1fr` = `minmax(auto, 1fr)`), never `min` or `max`.
+fn tracks_need_only_minimum(tracks: &[Track]) -> bool {
+    tracks
+        .iter()
+        .all(|t| matches!(t.min, TrackSize::Len(_) | TrackSize::Auto | TrackSize::Fr(_)) && matches!(t.max, TrackSize::Len(_) | TrackSize::Fr(_)))
+}
+
+/// Whether a `flex-direction: column` grid item's child layout is invariant
+/// when the item is stretched taller (`h >= cur_h`), so `set_height` can grow
+/// its own border/background/clip box without rewinding and re-laying out the grid.
+fn flex_column_stretch_invariant(item: &BlockBox, cur_h: f32) -> bool {
+    let st = &item.style;
+    if !st.flex_column
+        || st.flex_wrap
+        || st.flex_reverse
+        || st.justify_content != Justify::Start
+        || st.row_gap.has_percentage()
+        || st.overflow_y >= 3
+        || st.container_type != 0
+        || st.clip_shape.is_some()
+        || !st.mask.is_empty()
+        || st.border_image.is_some()
+        || st.outline.is_some()
+        || st.transform.is_some()
+        || st.transform_3d.is_some()
+        || st.combined_transform_ops.is_some()
+        || st.filter.is_some()
+        || st.backdrop_filter.is_some()
+        || st.opacity < 1.0
+        || st.mix_blend_mode != slop_style::BlendMode::Normal
+        || st.gaps.is_some()
+        || !matches!(st.column_rule_style, "none" | "hidden")
+        || st.border_radius.iter().chain(&st.border_radius_v).any(|r| r.has_percentage() || r.resolve(0.0) * 2.0 > cur_h)
+    {
+        return false;
+    }
+    match &item.content {
+        Content::Blocks(children) => children.iter().all(|k| {
+            let ks = &k.style;
+            !ks.is_out_of_flow()
+                && ks.flex_grow == 0.0
+                && !ks.margin[0].is_auto()
+                && !ks.margin[2].is_auto()
+                && !matches!(&ks.flex_basis, Size::Len(l) if l.has_percentage())
+                && !matches!(&ks.height, Size::Len(l) if l.has_percentage())
+                && !matches!(&ks.max_height, Size::Len(l) if l.has_percentage())
+                && !ks.min_height.has_percentage()
+        }),
+        _ => false,
+    }
+}
+
 impl<'b> Engine<'_, 'b> {
     /// What each item asks of the columns it spans.
-    fn column_contributions(&mut self, cells: &[Cell<'b>], lines: &[Vec<(String, usize)>; 2], gaps: [f32; 2], cw: f32, rows: Option<(&[Track], Option<f32>, f32)>) -> Vec<Contribution> {
+    /// When `min_only` is true (definite-axis tracks whose `size_tracks` call
+    /// only inspects `Contribution::minimum`, e.g. `1fr 1fr`), items whose
+    /// minimum contribution is determined without content (`!min_width_auto`
+    /// or `overflow_sc_x`) skip `self.intrinsic(c.item)`.
+    fn column_contributions(&mut self, cells: &[Cell<'b>], lines: &[Vec<(String, usize)>; 2], gaps: [f32; 2], cw: f32, rows: Option<(&[Track], Option<f32>, f32)>, min_only: bool) -> Vec<Contribution> {
         let mut contributions = Vec::with_capacity(cells.len());
         for c in cells {
             // A subgrid's items size the parent's columns, as if they were
@@ -1388,7 +1454,7 @@ impl<'b> Engine<'_, 'b> {
                     out
                 } else {
                     let p = grid_placement(&children, st, [(None, 0.0); 2], own[0], own[1], [info[0].as_ref(), info[1].as_ref()]);
-                    self.column_contributions(&p.cells, &p.lines, own, cw, Some((&p.rows, None, own[1])))
+                    self.column_contributions(&p.cells, &p.lines, own, cw, Some((&p.rows, None, own[1])), false)
                 };
                 for k in inner {
                     let edge = if k.start == 0 { left } else { d } + if k.start + k.span >= c.col_span { right } else { d };
@@ -1404,6 +1470,30 @@ impl<'b> Engine<'_, 'b> {
                 }
                 contributions.extend(edge_contributions(c.col, c.col_span, (left, right), d));
                 continue;
+            }
+            // When the caller only consults `Contribution::minimum` (e.g. `1fr 1fr`
+            // under a definite container width), a non-table, non-replaced item
+            // with explicit `min-width` or `overflow-x: hidden/auto/scroll/clip`
+            // has a content-independent minimum contribution — skip `intrinsic()`.
+            if min_only {
+                let st = &c.item.style;
+                let auto_pref = (st.width.is_auto() && !st.width_fit && (st.width_intrinsic == 0 || st.width_intrinsic == 5))
+                    || matches!(&st.width, Size::Len(l) if l.has_percentage());
+                let is_rep = matches!(&c.item.content, Content::Inline(items) if matches!(items.as_slice(), [crate::boxes::Item::Replaced(_)]));
+                if !is_rep
+                    && !matches!(c.item.kind, Kind::Table { .. })
+                    && st.orthogonal == 0
+                    && (st.min_width_intrinsic == 0 || st.min_width_intrinsic == 5)
+                    && auto_pref
+                    && (!st.min_width_auto || st.overflow_sc_x)
+                {
+                    let hb0 = st.padding[1].resolve(0.0) + st.padding[3].resolve(0.0) + st.border_width[1] + st.border_width[3];
+                    let mh0 = margin(&st.margin[1], 0.0) + margin(&st.margin[3], 0.0);
+                    let min_w = if !st.min_width_auto { st.min_width.resolve(0.0) } else { 0.0 };
+                    let m = mh0 + if st.border_box { min_w.max(hb0) } else { min_w + hb0 };
+                    contributions.push(Contribution::new(c.col, c.col_span, m, m));
+                    continue;
+                }
             }
             // If this item is a row-only subgrid, provide its spanned row count
             // so `grid_intrinsic` places its children into the right number of
@@ -1536,7 +1626,7 @@ impl<'b> Engine<'_, 'b> {
         }
         let p = grid_placement(&items, s, [(max_w, min_w), (None, 0.0)], col_gap, 0.0, [sub_cols, sub_rows]);
         let collapsed: Vec<bool> = (0..p.cols.len()).map(|i| p.fit_cols.contains(&i) && !p.cells.iter().any(|c| c.col <= i && i < c.col + c.col_span)).collect();
-        let max = self.column_contributions(&p.cells, &p.lines, [col_gap, 0.0], 0.0, Some((&p.rows, None, s.row_gap.resolve(0.0))));
+        let max = self.column_contributions(&p.cells, &p.lines, [col_gap, 0.0], 0.0, Some((&p.rows, None, s.row_gap.resolve(0.0))), false);
         let min: Vec<Contribution> = max.iter().map(|c| Contribution { max: c.min, ..*c }).collect();
         (intrinsic_width(&p.cols, &min, &collapsed, col_gap, Space::MinContent), intrinsic_width(&p.cols, &max, &collapsed, col_gap, Space::MaxContent))
     }
@@ -1609,7 +1699,7 @@ impl<'b> Engine<'_, 'b> {
             }
         }
         let lines = [col_lines.names.clone(), Vec::new()];
-        let max = self.column_contributions(&cells, &lines, [col_gap, 0.0], 0.0, None);
+        let max = self.column_contributions(&cells, &lines, [col_gap, 0.0], 0.0, None, false);
         let min: Vec<Contribution> = max.iter().map(|c| Contribution { max: c.min, ..*c }).collect();
         (intrinsic_width(&cols, &min, &collapsed, col_gap, Space::MinContent), intrinsic_width(&cols, &max, &collapsed, col_gap, Space::MaxContent))
     }
@@ -1780,7 +1870,12 @@ impl<'b> Engine<'_, 'b> {
             }
         }
         let lines = [col_lines.names.clone(), Vec::new()];
-        let contributions = if sub.is_some_and(|ax| ax.tracks.is_some()) { Vec::new() } else { self.column_contributions(&cells, &lines, [col_gap, row_gap], cw, None) };
+        let contributions = if sub.is_some_and(|ax| ax.tracks.is_some()) || tracks_need_no_contributions(&cols) {
+            Vec::new()
+        } else {
+            let min_only = tracks_need_only_minimum(&cols);
+            self.column_contributions(&cells, &lines, [col_gap, row_gap], cw, None, min_only)
+        };
         let stretch = s.justify_content_stretch;
         let (sizes, xs) = match sub {
             Some(ax) if ax.tracks.is_some() => shared_tracks(ax, col_gap),
@@ -2948,7 +3043,12 @@ impl<'b> Engine<'_, 'b> {
         let (col_sizes, xs) = match &sub_cols {
             Some(ax) if ax.tracks.is_some() => shared_tracks(ax, col_gap),
             _ => {
-                let contributions = self.column_contributions(&cells, &placed_lines, [col_gap, row_gap], cw, Some((&rows, avail_h, row_gap)));
+                let contributions = if tracks_need_no_contributions(&cols) {
+                    Vec::new()
+                } else {
+                    let min_only = tracks_need_only_minimum(&cols);
+                    self.column_contributions(&cells, &placed_lines, [col_gap, row_gap], cw, Some((&rows, avail_h, row_gap)), min_only)
+                };
                 // `justify-content: normal` stretches auto tracks; any other value
                 // leaves them at their size and distributes the free space instead.
                 let stretch_cols = s.justify_content_stretch;
@@ -3061,13 +3161,136 @@ impl<'b> Engine<'_, 'b> {
             }
             placed
         };
-        // When any child is a row subgrid, pass-1 always rewinds and re-lays out
-        // with shared row tracks, so pass-0 is a pure throwaway measure pass.
+        // auto-fit rows that no item is in collapse, as columns do.
+        let collapsed_rows: Vec<bool> = if fit_rows.is_empty() {
+            Vec::new()
+        } else {
+            (0..rows.len()).map(|i| fit_rows.contains(&i) && !cells.iter().any(|c| c.row <= i && i < c.row + c.row_span)).collect()
+        };
+        let clamp_grid_h = |st: &ComputedStyle, raw_h: f32, area_w: f32, area_h: f32| -> f32 {
+            let vb = st.padding[0].resolve(area_w) + st.padding[2].resolve(area_w) + st.border_width[0] + st.border_width[2];
+            let stretch_h = (area_h - margin(&st.margin[0], area_w) - margin(&st.margin[2], area_w)).max(vb);
+            let mut h = raw_h.max(vb);
+            if st.max_height_intrinsic == 5 {
+                h = h.min(stretch_h);
+            } else if let Size::Len(mh) = &st.max_height {
+                let m = mh.resolve(area_h);
+                let cap = if st.border_box { m.max(vb) } else { m + vb };
+                h = h.min(cap);
+            }
+            if st.min_height_intrinsic == 5 {
+                h = h.max(stretch_h);
+            } else if !st.min_height_auto {
+                let m = st.min_height.resolve(area_h);
+                let floor = if st.border_box { m.max(vb) } else { m + vb };
+                h = h.max(floor);
+            }
+            h
+        };
+        // When the grid has a definite height, no row subgrids, no baseline
+        // alignment, and its row tracks are either all non-intrinsic (fixed/fr)
+        // or a single stretched `auto` row whose items all have bounded
+        // content-independent row minimums (`<= avail_h`), the final row sizes
+        // are known upfront — lay items out directly at their final heights in
+        // a single pass without Pass-1 + rewind + Pass-2.
         let subgrid_pass0 = subs.iter().any(|sub| sub[1]);
+        let has_any_baseline = cells.iter().any(|c| {
+            let st = &c.item.style;
+            matches!(resolve_grid_align(st).0, Align::Baseline | Align::LastBaseline)
+                && !st.margin[0].is_auto()
+                && !st.margin[2].is_auto()
+        });
+        let pre_sized_rows: Option<Vec<f32>> = if let Some(ah) = avail_h
+            && sub_rows.is_none()
+            && !subgrid_pass0
+            && !has_any_baseline
+            && !rows.is_empty()
+        {
+            if tracks_need_no_contributions(&rows)
+                && cells.iter().all(|c| {
+                    let spanned = c.row..c.row + c.row_span;
+                    let fixed_r = spanned.clone().all(|k| rows.get(k).is_some_and(|t| matches!(t.min, TrackSize::Len(_))))
+                        || spanned.clone().all(|k| rows.get(k).is_some_and(|t| matches!(t.max, TrackSize::Len(_))));
+                    fixed_r || !c.item.style.min_height_auto || c.item.style.overflow_sc_y
+                })
+            {
+                Some(size_tracks(&rows, Some(ah), row_gap, &[], &collapsed_rows, s.align_content == ContentAlign::Stretch))
+            } else if rows.len() == 1
+                && rows[0] == Track::AUTO
+                && s.align_content == ContentAlign::Stretch
+                && !collapsed_rows.first().copied().unwrap_or(false)
+                && cells.iter().all(|c| {
+                    let st = &c.item.style;
+                    let auto_pref_h = (st.height.is_auto() && !st.height_fit) || matches!(&st.height, Size::Len(l) if l.has_percentage());
+                    if matches!(c.item.kind, Kind::Table { .. })
+                        || st.orthogonal != 0
+                        || st.min_height_intrinsic != 0
+                        || !auto_pref_h
+                        || (st.min_height_auto && !st.overflow_sc_y)
+                    {
+                        return false;
+                    }
+                    let area_w = extent(&col_sizes, &xs, c.col, c.col_span);
+                    let mt = if trim_bs && c.row == 0 { 0.0 } else { margin(&st.margin[0], area_w) };
+                    let mb = if trim_be && c.row + c.row_span >= total_rows { 0.0 } else { margin(&st.margin[2], area_w) };
+                    let vb = st.padding[0].resolve(area_w) + st.padding[2].resolve(area_w) + st.border_width[0] + st.border_width[2];
+                    let mh = if !st.min_height_auto { st.min_height.resolve(0.0) } else { 0.0 };
+                    let at_min = mt + mb + if st.border_box { mh.max(vb) } else { mh + vb };
+                    at_min <= ah + 1e-4
+                })
+            {
+                Some(vec![ah.max(0.0)])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pre_ys = pre_sized_rows
+            .as_ref()
+            .map(|rs| offsets(rs, row_gap, &collapsed_rows, avail_h, content_justify(s.align_content), s.align_content_safe));
+        let pre_forced: Option<Vec<(Option<f32>, Option<f32>)>> = match (&pre_sized_rows, &pre_ys) {
+            (Some(rs), Some(pys)) => Some(
+                cells
+                    .iter()
+                    .map(|c| {
+                        let st = &c.item.style;
+                        let area_w = extent(&col_sizes, &xs, c.col, c.col_span);
+                        let area_h = extent(rs, pys, c.row, c.row_span);
+                        let mt = if trim_bs && c.row == 0 { 0.0 } else { margin(&st.margin[0], area_w) };
+                        let mb = if trim_be && c.row + c.row_span >= total_rows { 0.0 } else { margin(&st.margin[2], area_w) };
+                        let (align, _, a_normal) = resolve_grid_align(st);
+                        let is_rep = matches!(&c.item.content, Content::Inline(items) if matches!(items.as_slice(), [crate::boxes::Item::Replaced(_)]));
+                        let has_ratio = st.aspect_ratio.is_some() || is_rep;
+                        let stretched = st.height_intrinsic == 5
+                            || (align == Align::Stretch
+                                && st.height.is_auto()
+                                && !(a_normal && has_ratio)
+                                && !st.margin[0].is_auto()
+                                && !st.margin[2].is_auto());
+                        if let Size::Len(l) = &st.height {
+                            if l.has_percentage() {
+                                let vb = st.padding[0].resolve(area_w) + st.padding[2].resolve(area_w) + st.border_width[0] + st.border_width[2];
+                                let raw_h = l.resolve(area_h);
+                                let raw_h = if st.border_box { raw_h.max(vb) } else { raw_h + vb };
+                                return (Some(clamp_grid_h(st, raw_h, area_w, area_h)), Some(area_h));
+                            }
+                        }
+                        if stretched {
+                            let h = clamp_grid_h(st, area_h - mt - mb, area_w, area_h);
+                            (Some(h), Some(area_h))
+                        } else {
+                            (None, Some(area_h))
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
         if subgrid_pass0 {
             self.measuring += 1;
         }
-        let mut placed = place(self, None);
+        let mut placed = place(self, pre_forced.as_deref());
         if subgrid_pass0 {
             self.measuring -= 1;
         }
@@ -3172,7 +3395,13 @@ impl<'b> Engine<'_, 'b> {
             }
         };
 
-        // Row sizes come from the heights the items turned out to have.
+        // Row sizes come from the heights the items turned out to have (unless
+        // already known upfront via `pre_sized_rows`).
+        let mut eff_row_gap = row_gap;
+        let mut intrinsic_total_h: Option<f32> = None;
+        let (row_sizes, ys) = if let (Some(rs), Some(pys)) = (pre_sized_rows, pre_ys) {
+            (rs, pys)
+        } else {
         let mut heights: Vec<Contribution> = Vec::with_capacity(cells.len());
         for ((c, p), sub) in cells.iter().zip(&placed).zip(&subs) {
             // A subgrid's items size the parent's rows (CSS Grid 2 §9.4).
@@ -3204,15 +3433,7 @@ impl<'b> Engine<'_, 'b> {
             row_minimum(&mut k, c.item, p.mt + p.mb, area_w);
             heights.push(k);
         }
-        // auto-fit rows that no item is in collapse, as columns do.
-        let collapsed_rows: Vec<bool> = if fit_rows.is_empty() {
-            Vec::new()
-        } else {
-            (0..rows.len()).map(|i| fit_rows.contains(&i) && !cells.iter().any(|c| c.row <= i && i < c.row + c.row_span)).collect()
-        };
-        let mut eff_row_gap = row_gap;
-        let mut intrinsic_total_h: Option<f32> = None;
-        let (row_sizes, ys) = match &sub_rows {
+        match &sub_rows {
             Some(ax) if ax.tracks.is_some() => shared_tracks(ax, eff_row_gap),
             _ => {
                 if sub_rows.is_some() {
@@ -3242,6 +3463,7 @@ impl<'b> Engine<'_, 'b> {
                 let ys = offsets(&row_sizes, eff_row_gap, &collapsed_rows, ys_avail, content_justify(s.align_content), s.align_content_safe);
                 (row_sizes, ys)
             }
+        }
         };
         // Row subgrids get the rows they share, and are laid out again in them.
         for (c, sub) in cells.iter().zip(&subs) {
@@ -3270,27 +3492,9 @@ impl<'b> Engine<'_, 'b> {
 
         // A stretched item's height counts as definite (CSS Grid 1, 11.8):
         // when its children size against it (`height: 100%`), lay the items
-        // out again at their stretched heights.
-        let clamp_grid_h = |st: &ComputedStyle, raw_h: f32, area_w: f32, area_h: f32| -> f32 {
-            let vb = st.padding[0].resolve(area_w) + st.padding[2].resolve(area_w) + st.border_width[0] + st.border_width[2];
-            let stretch_h = (area_h - margin(&st.margin[0], area_w) - margin(&st.margin[2], area_w)).max(vb);
-            let mut h = raw_h.max(vb);
-            if st.max_height_intrinsic == 5 {
-                h = h.min(stretch_h);
-            } else if let Size::Len(mh) = &st.max_height {
-                let m = mh.resolve(area_h);
-                let cap = if st.border_box { m.max(vb) } else { m + vb };
-                h = h.min(cap);
-            }
-            if st.min_height_intrinsic == 5 {
-                h = h.max(stretch_h);
-            } else if !st.min_height_auto {
-                let m = st.min_height.resolve(area_h);
-                let floor = if st.border_box { m.max(vb) } else { m + vb };
-                h = h.max(floor);
-            }
-            h
-        };
+        // out again at their stretched heights (already done in pass 1 when
+        // `pre_forced` was used).
+        if pre_forced.is_none() {
         let forced: Vec<(Option<f32>, Option<f32>)> = cells
             .iter()
             .zip(&placed)
@@ -3332,11 +3536,16 @@ impl<'b> Engine<'_, 'b> {
                             || r.style.min_height_intrinsic == 5
                             || r.style.max_height_intrinsic == 5
                     )));
+                let h = clamp_grid_h(st, area_h - p.mt - p.mb, area_w, area_h);
+                let is_stretch_invariant_flex = matches!(c.item.kind, Kind::Flex)
+                    && h >= p.r.height - 0.5
+                    && flex_column_stretch_invariant(c.item, p.r.height);
                 let wants = c.item.node.is_some_and(|n| self.buttons.contains(&n))
                     // An orthogonal item stretched in its inline axis lays its lines out again
                     // (a subgrid keeps the tracks it was given).
                     || (st.orthogonal != 0 && !is_subgrid(c.item, 0) && !is_subgrid(c.item, 1))
-                    || matches!(c.item.kind, Kind::Grid | Kind::Flex)
+                    || matches!(c.item.kind, Kind::Grid)
+                    || (matches!(c.item.kind, Kind::Flex) && !is_stretch_invariant_flex)
                     || has_pct_child
                     || (st.aspect_ratio.is_some() && !a_normal)
                     // A replaced item stretched by `align-self: stretch`.
@@ -3358,7 +3567,6 @@ impl<'b> Engine<'_, 'b> {
                     let fh = if stretched { Some(clamp_grid_h(st, area_h - p.mt - p.mb, area_w, area_h)) } else { None };
                     return (fh, Some(area_h));
                 }
-                let h = clamp_grid_h(st, area_h - p.mt - p.mb, area_w, area_h);
                 // Over fixed rows the automatic minimum height is zero
                 // (CSS Grid 1, 6.6): a stretched item is the area's height
                 // even when its content is taller.
@@ -3383,6 +3591,7 @@ impl<'b> Engine<'_, 'b> {
         if forced.iter().any(|(fh, ch)| fh.is_some() || ch.is_some()) {
             self.rewind(begin);
             placed = place(self, Some(&forced));
+        }
         }
 
         // Defer direct absolutely positioned children AFTER any pass-2 rewind so

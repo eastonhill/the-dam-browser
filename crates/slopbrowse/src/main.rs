@@ -3541,23 +3541,60 @@ fn is_in_hidden_subtree(dom: &slop_html::Document, node: slop_html::NodeId) -> b
         .any(|n| dom.element(n).is_some_and(|e| e.attr("hidden").is_some()))
 }
 
+/// Fast check that a plain `<img>` already recorded in `have` still resolves to
+/// the exact same URL, avoiding `is_in_hidden_subtree`, `String` allocation,
+/// `base.join` URL parsing, and CSP checks on every scroll/lazy-reveal tick.
+fn raw_img_matches_existing(dom: &slop_html::Document, node: slop_html::NodeId, base: &Url, existing: &Url) -> bool {
+    let Some(e) = dom.element(node) else { return false };
+    if !e.is_html("img") || e.attr("srcset").is_some() || e.attr("data-srcset").is_some() {
+        return false;
+    }
+    if dom.parent(node).is_some_and(|p| dom.element(p).is_some_and(|pe| pe.is_html("picture"))) {
+        return false;
+    }
+    let placeholder = |s: &str| s.is_empty() || s.starts_with("data:image/gif") || (s.starts_with("data:image/svg+xml") && s.len() < 300);
+    let raw = e
+        .attr("src")
+        .map(str::trim)
+        .filter(|s| !placeholder(s))
+        .or_else(|| e.attr("data-src").or(e.attr("data-lazy-src")).or(e.attr("data-original")).map(str::trim))
+        .or_else(|| e.attr("src").map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = raw else { return false };
+    if raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.contains("/.")
+        && !raw.contains('?')
+        && !raw.contains('#')
+        && !raw.bytes().any(|b| b <= b' ' || b >= 0x7f || b == b'\\')
+    {
+        return existing.query().is_none()
+            && existing.fragment().is_none()
+            && existing.host() == base.host()
+            && existing.port() == base.port()
+            && existing.path() == raw;
+    }
+    false
+}
+
 fn images_to_fetch_with_csp(dom: &slop_html::Document, doc_url: &Url, base: &Url, have: &mut HashMap<slop_html::NodeId, Url>, csp: &csp::Csp) -> Vec<(slop_html::NodeId, Url)> {
     if base.host().is_some_and(adblock::is_images_disabled) {
         return Vec::new();
     }
-    // Evict detached nodes (including inside detached subtrees) so long-lived
-    // SPAs (like YouTube/Reddit) don't permanently exhaust `MAX_IMAGES`.
-    have.retain(|&n, _| n < dom.nodes.len() && is_node_connected(dom, n));
-    // Also evict nodes inside `hidden` SPA subtrees (e.g. cached previous
+    // Evict detached nodes and `hidden` SPA subtrees (e.g. cached previous
     // YouTube routes like `<ytd-browse hidden>`) when approaching `MAX_IMAGES`
-    // so new visible channel banners and avatars are never starved.
+    // so long-lived SPAs never exhaust the cap or pay parent walks on every tick.
     if have.len() >= MAX_IMAGES / 2 {
-        have.retain(|&n, _| !is_in_hidden_subtree(dom, n));
+        have.retain(|&n, _| n < dom.nodes.len() && is_node_connected(dom, n) && !is_in_hidden_subtree(dom, n));
     }
     let mut image_nodes: Vec<(slop_html::NodeId, Url)> = Vec::new();
     for n in image_elements(dom) {
         if have.len() + image_nodes.len() >= MAX_IMAGES {
             break;
+        }
+        if let Some(existing) = have.get(&n) {
+            if raw_img_matches_existing(dom, n, base, existing) {
+                continue;
+            }
         }
         if is_in_hidden_subtree(dom, n) {
             continue;
