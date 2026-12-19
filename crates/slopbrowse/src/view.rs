@@ -305,6 +305,30 @@ impl Picture {
     }
 }
 
+/// Persistent or per-call cache for inline `<svg>` CSS rules derived from the
+/// page's stylesheets. Borrowing the `OnceCell` stored on `Page` avoids
+/// rebuilding `slop_svg::PageRules` from large stylesheets on every paint frame.
+pub enum SvgRulesCache<'a> {
+    Owned(std::cell::OnceCell<slop_svg::PageRules>),
+    Borrowed(&'a std::cell::OnceCell<slop_svg::PageRules>),
+}
+
+impl Default for SvgRulesCache<'_> {
+    fn default() -> Self {
+        SvgRulesCache::Owned(std::cell::OnceCell::new())
+    }
+}
+
+impl SvgRulesCache<'_> {
+    #[inline]
+    pub fn get_or_init(&self, f: impl FnOnce() -> slop_svg::PageRules) -> &slop_svg::PageRules {
+        match self {
+            SvgRulesCache::Owned(c) => c.get_or_init(f),
+            SvgRulesCache::Borrowed(c) => c.get_or_init(f),
+        }
+    }
+}
+
 /// The decoded images a page shows.
 #[derive(Default)]
 pub struct PageImages<'a> {
@@ -317,7 +341,7 @@ pub struct PageImages<'a> {
     pub dom: Option<&'a slop_html::Document>,
     pub sheets: Vec<&'a slop_css::Stylesheet>,
     /// The SVG rules of `sheets`, gathered at the first inline `<svg>` drawn.
-    pub svg_rules: std::cell::OnceCell<slop_svg::PageRules>,
+    pub svg_rules: SvgRulesCache<'a>,
     /// The page's computed styles, for `var()` in inline SVG.
     pub styles: Option<&'a slop_style::StyleMap>,
     /// Live inner-container scroll offsets for zero-relayout `PushScroll` painting.

@@ -640,7 +640,7 @@ fn is_numeric_attr(name: &str) -> bool {
     )
 }
 
-fn eval_motion_transform(doc: &Document, anim: NodeId, ids: &HashMap<String, NodeId>, f: f32, iter: u32) -> Option<String> {
+fn eval_motion_transform(doc: &Document, anim: NodeId, ids: &HashMap<&str, NodeId>, f: f32, iter: u32) -> Option<String> {
     let mut segs: Vec<geom::Seg> = Vec::new();
     // 1. <mpath> child
     for &c in doc.children(anim) {
@@ -780,7 +780,7 @@ fn finite_duration(v: Option<&str>) -> bool {
 pub(crate) fn smil_values_at(
     doc: &Document,
     root: NodeId,
-    ids: &HashMap<String, NodeId>,
+    ids: &HashMap<&str, NodeId>,
     time: Option<f32>,
 ) -> (HashMap<NodeId, Vec<(&'static str, String)>>, HashMap<NodeId, HashMap<String, String>>) {
     let Some(t) = time else {
@@ -1204,7 +1204,7 @@ pub(crate) fn settled_view_box(doc: &Document, root: NodeId) -> Option<[f32; 4]>
 }
 
 /// Settled end-state SMIL values when rendering a static SVG without a document time.
-fn smil_settled(doc: &Document, root: NodeId, ids: &HashMap<String, NodeId>) -> HashMap<NodeId, Vec<(&'static str, String)>> {
+fn smil_settled(doc: &Document, root: NodeId, ids: &HashMap<&str, NodeId>) -> HashMap<NodeId, Vec<(&'static str, String)>> {
     let mut out: HashMap<NodeId, Vec<(&'static str, String)>> = HashMap::new();
     for n in doc.descendants(root) {
         let Some(e) = doc.element(n) else { continue };
@@ -1316,7 +1316,7 @@ mod tests {
         let mut ids = HashMap::new();
         for n in doc.descendants(Document::ROOT) {
             if let Some(id) = attr(&doc, n, "id") {
-                ids.insert(id.to_string(), n);
+                ids.insert(id, n);
             }
         }
         let (_, attrs_mid) = smil_values_at(&doc, root, &ids, Some(2.0));

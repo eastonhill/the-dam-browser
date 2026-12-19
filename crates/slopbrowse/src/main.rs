@@ -174,9 +174,18 @@ pub struct Page {
     pub dom_version: u64,
     /// Active custom highlights registered in `CSS.highlights` (CSS Highlight API 1).
     pub custom_highlights: Vec<slop_style::CustomHighlight>,
+    /// Cached inline-SVG CSS rules for `self.sheets`; cleared whenever `self.sheets` changes.
+    pub svg_rules: std::cell::OnceCell<slop_svg::PageRules>,
+    /// Cached result of `slop_style::uses_container_units(&self.sheets)`.
+    pub uses_cq_sheets: std::cell::Cell<Option<bool>>,
 }
 
 impl Page {
+    /// Clear sheet-derived caches after replacing `self.sheets`.
+    pub(crate) fn invalidate_sheet_caches(&mut self) {
+        self.svg_rules = std::cell::OnceCell::new();
+        self.uses_cq_sheets.set(None);
+    }
     /// Approximate decoded memory footprint of this page (for bfcache budgeting).
     fn approx_bytes(&self) -> usize {
         let mut seen = std::collections::HashSet::new();
@@ -200,7 +209,7 @@ impl Page {
     fn from_html(url: Url, html: &str) -> Page {
         let dom = slop_html::parse(html);
         let sheets = inline_sheets(&dom);
-        Page { base: url.clone(), url, title: dom.title(), dom, sheets, images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: Vec::new(), timeline: Default::default(), dom_version: 0, custom_highlights: Vec::new() }
+        Page { base: url.clone(), url, title: dom.title(), dom, sheets, images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: Vec::new(), timeline: Default::default(), dom_version: 0, custom_highlights: Vec::new(), svg_rules: std::cell::OnceCell::new(), uses_cq_sheets: std::cell::Cell::new(None) }
     }
 
     /// Style the page with its prepared sheets, at the timeline's current
@@ -363,7 +372,14 @@ impl Page {
         // Query containers: `@container` rules and `cq*` units need their
         // laid-out sizes. Iterate up to 4 passes so nested containers converge,
         // incrementally restyling only the containers whose size actually changed.
-        if styles.iter().flatten().any(|s| s.container) && (slop_style::uses_container_units(&self.sheets) || self.style_attributes_use_container_units()) {
+        let sheets_use_cq = || {
+            self.uses_cq_sheets.get().unwrap_or_else(|| {
+                let v = slop_style::uses_container_units(&self.sheets);
+                self.uses_cq_sheets.set(Some(v));
+                v
+            })
+        };
+        if styles.iter().flatten().any(|s| s.container) && (sheets_use_cq() || self.style_attributes_use_container_units()) {
             for _ in 0..4 {
                 let mut next = HashMap::new();
                 for b in layout.boxes.iter().chain(&layout.fixed_boxes) {
@@ -640,7 +656,7 @@ impl Page {
         // Inline SVG is styled by the page's sheets: those for the screen.
         let env = MediaEnv { width: 1100.0, height: 756.0, device_pixel_ratio: 1.0 };
         let sheets = self.sheets.iter().filter(|s| s.media.as_deref().is_none_or(|m| slop_css::media::evaluate_text(m, &env))).map(|s| s.sheet.as_ref()).collect();
-        view::PageImages { preview: None, nodes: Some(&self.images), urls: Some(&self.backgrounds), dom: Some(&self.dom), sheets, svg_rules: Default::default(), styles: None, element_scroll: None }
+        view::PageImages { preview: None, nodes: Some(&self.images), urls: Some(&self.backgrounds), dom: Some(&self.dom), sheets, svg_rules: view::SvgRulesCache::Borrowed(&self.svg_rules), styles: None, element_scroll: None }
     }
 
     fn link_target(&self, node: slop_html::NodeId) -> Option<Result<Url, String>> {
@@ -1460,6 +1476,7 @@ fn watch(args: &[String]) -> i32 {
             page.dom = next.1;
             if let Some(sheets) = next.2 {
                 page.sheets = sheets;
+                page.invalidate_sheet_caches();
             }
             let layout = page.render(&mut fonts, 1280.0, 720.0, 1.0, None);
             if geometry_tx.send((page.dom_version, script::element_boxes(&layout, 0.0))).is_err() {
@@ -4514,7 +4531,7 @@ fn load(client: &Arc<Client>, url: &Url, how: LoadOptions) -> Result<Loaded, Str
                 timing("preview sent");
                 let pictures = images_to_fetch_with_csp(preview_dom, &url, &base, &mut image_sources, &csp);
                 let preview_fonts = font_prefetch.wait_timeout(Duration::from_millis(50)).unwrap_or_default();
-                preview(Page { url: url.clone(), base: base.clone(), title: preview_dom.title(), dom: preview_dom.clone(), sheets: first_sheets.clone(), images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: preview_fonts, timeline: Default::default(), dom_version: 0, custom_highlights: Vec::new() }, pictures, &options);
+                preview(Page { url: url.clone(), base: base.clone(), title: preview_dom.title(), dom: preview_dom.clone(), sheets: first_sheets.clone(), images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: preview_fonts, timeline: Default::default(), dom_version: 0, custom_highlights: Vec::new(), svg_rules: std::cell::OnceCell::new(), uses_cq_sheets: std::cell::Cell::new(None) }, pictures, &options);
             }
         };
         let on_preview: Option<&mut dyn FnMut(&slop_html::Document)> = if original && how.preview.is_some() { Some(&mut preview_cb) } else { None };
@@ -4608,7 +4625,7 @@ fn load(client: &Arc<Client>, url: &Url, how: LoadOptions) -> Result<Loaded, Str
     }
     let dom_version = host.as_ref().map_or(0, script::ScriptHost::dom_version);
     let custom_highlights = host.as_mut().map_or_else(Vec::new, script::ScriptHost::custom_highlights);
-    let page = Page { url, base, title: dom.title(), dom, sheets, images, backgrounds, web_fonts, timeline: Default::default(), dom_version, custom_highlights };
+    let page = Page { url, base, title: dom.title(), dom, sheets, images, backgrounds, web_fonts, timeline: Default::default(), dom_version, custom_highlights, svg_rules: std::cell::OnceCell::new(), uses_cq_sheets: std::cell::Cell::new(None) };
     let phases = phases.into_inner().1;
     Ok(Loaded { page, host, image_sources, options, sheet_key, sheet_counts, sheet_urls, sheet_files, pending_images, download: None, phases, csp, scripts_emptied })
 }
@@ -8990,12 +9007,14 @@ impl App {
                         timeline: Default::default(),
                         dom_version: loaded.page.dom_version,
                         custom_highlights: std::mem::take(&mut loaded.page.custom_highlights),
+                        svg_rules: std::cell::OnceCell::new(),
+                        uses_cq_sheets: std::cell::Cell::new(None),
                     };
                     let live = host.as_ref().is_some_and(|h| h.is_live());
                     // What comes after the page is shown starts after the window has
                     // it, so that nothing arrives for the preview instead.
                     let already_fonts: Vec<(String, bool, bool)> = shown.web_fonts.iter().map(|f| (f.family.clone(), f.bold, f.italic)).collect();
-                    let later = Page { images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: Vec::new(), dom: shown.dom.clone(), sheets: shown.sheets.clone(), url: shown.url.clone(), base: shown.base.clone(), title: None, timeline: Default::default(), dom_version: shown.dom_version, custom_highlights: Vec::new() };
+                    let later = Page { images: HashMap::new(), backgrounds: HashMap::new(), web_fonts: Vec::new(), dom: shown.dom.clone(), sheets: shown.sheets.clone(), url: shown.url.clone(), base: shown.base.clone(), title: None, timeline: Default::default(), dom_version: shown.dom_version, custom_highlights: Vec::new(), svg_rules: std::cell::OnceCell::new(), uses_cq_sheets: std::cell::Cell::new(None) };
                     let phases = std::mem::take(&mut loaded.phases);
                     let csp_for_later = loaded.csp.clone();
                     if proxy.send_event(UserEvent::Loaded { navigation, result: Ok(shown), live, phases }).is_ok() {
@@ -13678,6 +13697,7 @@ impl App {
                             prune_detached_images(page, &mut self.scaled);
                             if let Some(sheets) = sheets {
                                 page.sheets = sheets;
+                                page.invalidate_sheet_caches();
                                 self.sheets_version += 1;
                                 self.prepared_sheets = None;
                             }

@@ -428,6 +428,7 @@ fn serve(
                 if let Some(sheets) = refresh(&page.dom) {
                     h.set_sheets(sheets.clone());
                     page.sheets = sheets;
+                    page.invalidate_sheet_caches();
                 }
                 // Fetch any <img> elements scripts inserted or updated after load.
                 let new_images = crate::fetch_images(client, &page.dom, &page.url, &page.base, options, image_sources, csp);

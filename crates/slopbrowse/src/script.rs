@@ -5596,7 +5596,7 @@ impl State {
                 urls: None,
                 dom: Some(doc),
                 sheets: sheet_refs.iter().map(|s| s.as_ref()).collect(),
-                svg_rules: std::cell::OnceCell::new(),
+                svg_rules: crate::view::SvgRulesCache::default(),
                 styles: Some(&style_map),
                 element_scroll: None,
             };

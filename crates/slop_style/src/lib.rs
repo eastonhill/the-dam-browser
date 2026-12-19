@@ -5628,12 +5628,17 @@ fn bloom_bit(h: u64) -> u16 {
 struct AncestorFeatures {
     ids: Vec<u16>,
     attr_eqs: Vec<u16>,
-    classes: Vec<u16>,
+    classes: Vec<(usize, u16)>,
     attrs: Vec<u16>,
     tags: Vec<u16>,
 }
 
-fn collect_compound_ancestor_features(c: &slop_css::selector::Compound, depth: u8, out: &mut AncestorFeatures) {
+fn collect_compound_ancestor_features(
+    c: &slop_css::selector::Compound,
+    depth: u8,
+    anc_class_freq: Option<&values::FastMap<String, usize>>,
+    out: &mut AncestorFeatures,
+) {
     for i in &c.ids {
         out.ids.push(bloom_bit(feature(b'#', i)));
     }
@@ -5649,7 +5654,8 @@ fn collect_compound_ancestor_features(c: &slop_css::selector::Compound, depth: u
         }
     }
     for cls in &c.classes {
-        out.classes.push(bloom_bit(feature(b'.', cls)));
+        let freq = anc_class_freq.and_then(|m| m.get(cls.as_str()).copied()).unwrap_or(usize::MAX);
+        out.classes.push((freq, bloom_bit(feature(b'.', cls))));
     }
     if let Some(t) = &c.tag {
         if t.as_str() != "*" {
@@ -5662,18 +5668,23 @@ fn collect_compound_ancestor_features(c: &slop_css::selector::Compound, depth: u
                 && list.len() == 1
             {
                 let s = &list[0];
-                collect_compound_ancestor_features(s.subject(), depth + 1, out);
-                collect_selector_ancestor_features(s, depth + 1, out);
+                collect_compound_ancestor_features(s.subject(), depth + 1, anc_class_freq, out);
+                collect_selector_ancestor_features(s, depth + 1, anc_class_freq, out);
             }
         }
     }
 }
 
-fn collect_selector_ancestor_features(sel: &Selector, depth: u8, out: &mut AncestorFeatures) {
+fn collect_selector_ancestor_features(
+    sel: &Selector,
+    depth: u8,
+    anc_class_freq: Option<&values::FastMap<String, usize>>,
+    out: &mut AncestorFeatures,
+) {
     let n = sel.compounds.len();
     for j in (0..n.saturating_sub(1)).rev() {
         if matches!(sel.combinators[j], slop_css::selector::Combinator::Child | slop_css::selector::Combinator::Descendant) {
-            collect_compound_ancestor_features(&sel.compounds[j], depth, out);
+            collect_compound_ancestor_features(&sel.compounds[j], depth, anc_class_freq, out);
         }
     }
     if depth < 8 {
@@ -5682,13 +5693,13 @@ fn collect_selector_ancestor_features(sel: &Selector, depth: u8, out: &mut Ances
             if let slop_css::selector::PseudoClass::Is(list) | slop_css::selector::PseudoClass::Where(list) = p
                 && list.len() == 1
             {
-                collect_selector_ancestor_features(&list[0], depth + 1, out);
+                collect_selector_ancestor_features(&list[0], depth + 1, anc_class_freq, out);
             }
         }
     }
 }
 
-fn ancestor_need_mask(sel: &Selector) -> NeedMask {
+fn ancestor_need_mask(sel: &Selector, anc_class_freq: Option<&values::FastMap<String, usize>>) -> NeedMask {
     let mut f = AncestorFeatures {
         ids: Vec::new(),
         attr_eqs: Vec::new(),
@@ -5696,10 +5707,22 @@ fn ancestor_need_mask(sel: &Selector) -> NeedMask {
         attrs: Vec::new(),
         tags: Vec::new(),
     };
-    collect_selector_ancestor_features(sel, 0, &mut f);
+    collect_selector_ancestor_features(sel, 0, anc_class_freq, &mut f);
+    if f.classes.len() > 1 && anc_class_freq.is_some() {
+        // Place the rarest ancestor classes first so `has_mask` rejects on
+        // slot 0 instead of testing common container classes first.
+        f.classes.sort_by_key(|&(freq, _)| freq);
+    }
     let mut out = EMPTY_NEED_MASK;
     let mut len = 0usize;
-    for b in f.ids.into_iter().chain(f.attr_eqs).chain(f.classes).chain(f.attrs).chain(f.tags) {
+    for b in f
+        .ids
+        .into_iter()
+        .chain(f.attr_eqs)
+        .chain(f.classes.into_iter().map(|(_, b)| b))
+        .chain(f.attrs)
+        .chain(f.tags)
+    {
         if out[..len].contains(&b) {
             continue;
         }
@@ -5710,6 +5733,49 @@ fn ancestor_need_mask(sel: &Selector) -> NeedMask {
         }
     }
     out
+}
+
+/// Compact 16-byte rule index + inline ancestor Bloom mask stored contiguously
+/// in `RuleBucket` lists so non-matching ancestor rules are rejected in L1
+/// before touching `candidates`, sorting, or dereferencing `rules[i]`.
+#[derive(Clone, Copy)]
+struct BucketEntry {
+    rule: u32,
+    need: NeedMask,
+}
+
+#[inline]
+fn push_filtered(entries: &[BucketEntry], anc: &AncestorFilter, out: &mut Vec<usize>) {
+    for entry in entries {
+        if anc.has_mask(entry.need) {
+            out.push(entry.rule as usize);
+        }
+    }
+}
+
+#[inline]
+fn bump_freq(map: &mut values::FastMap<String, usize>, key: &str) {
+    if let Some(n) = map.get_mut(key) {
+        *n += 1;
+    } else {
+        map.insert(key.to_string(), 1);
+    }
+}
+
+#[inline]
+fn push_bucket(map: &mut values::FastMap<String, Vec<BucketEntry>>, key: &str, entry: BucketEntry) {
+    if let Some(v) = map.get_mut(key) {
+        v.push(entry);
+    } else {
+        map.insert(key.to_string(), vec![entry]);
+    }
+}
+
+#[inline]
+fn insert_str_set(set: &mut std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>, s: &str) {
+    if !set.contains(s) {
+        set.insert(s.to_string());
+    }
 }
 
 /// A 4096-bit counting Bloom filter of the ids, classes and tags of the
@@ -5724,7 +5790,7 @@ struct AncestorFilter {
     pushed_bits: Vec<u16>,
     /// Active document-scope universal rules whose required ancestor id/class
     /// is currently on the ancestor stack.
-    active_universal: Vec<usize>,
+    active_universal: Vec<BucketEntry>,
     /// The open elements, outermost first, with start offsets into `pushed_bits`
     /// and `active_universal`.
     stack: Vec<(NodeId, usize, usize)>,
@@ -5819,12 +5885,18 @@ impl AncestorFilter {
 
     #[inline]
     fn has_mask(&self, need: NeedMask) -> bool {
-        for b in need {
+        let b0 = need[0];
+        if b0 == EMPTY_NEED_BIT {
+            return true;
+        }
+        if (self.bits[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+            return false;
+        }
+        for &b in &need[1..] {
             if b == EMPTY_NEED_BIT {
-                break;
+                return true;
             }
-            let idx = b as usize;
-            if (self.bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+            if (self.bits[(b >> 6) as usize] & (1u64 << (b & 63))) == 0 {
                 return false;
             }
         }
@@ -5860,18 +5932,18 @@ impl AncestorFilter {
 /// each element only tests rules that could possibly match it.
 #[derive(Default)]
 struct RuleBucket {
-    by_id: values::FastMap<String, Vec<usize>>,
-    by_class: values::FastMap<String, Vec<usize>>,
-    by_tag: values::FastMap<String, Vec<usize>>,
+    by_id: values::FastMap<String, Vec<BucketEntry>>,
+    by_class: values::FastMap<String, Vec<BucketEntry>>,
+    by_tag: values::FastMap<String, Vec<BucketEntry>>,
     /// By an attribute name (lower case) the subject needs: `[data-theme=dark]`.
-    by_attr: values::FastMap<String, Vec<usize>>,
+    by_attr: values::FastMap<String, Vec<BucketEntry>>,
     /// Rules whose subject is `:root`: only tested on the root element.
-    root: Vec<usize>,
+    root: Vec<BucketEntry>,
     /// Universal subject rules (e.g. `.foo > *`) indexed by a required ancestor
     /// id or class, activated via `AncestorFilter::active_universal`.
-    universal_by_anc_id: values::FastMap<String, Vec<usize>>,
-    universal_by_anc_class: values::FastMap<String, Vec<usize>>,
-    universal: Vec<usize>,
+    universal_by_anc_id: values::FastMap<String, Vec<BucketEntry>>,
+    universal_by_anc_class: values::FastMap<String, Vec<BucketEntry>>,
+    universal: Vec<BucketEntry>,
 }
 
 /// Frequencies of candidate keys across rules, so a rule with multiple
@@ -5931,7 +6003,15 @@ fn for_each_required_subject_compound<'a>(c: &'a slop_css::selector::Compound, d
 }
 
 impl KeyFreq {
-    fn count(&mut self, r: &FlatRule, quirks: bool) {
+    fn count(&mut self, r: &FlatRule, quirks: bool, count_anc_classes: bool) {
+        if count_anc_classes && !quirks {
+            let mut anc_ids = Vec::new();
+            let mut anc_classes = Vec::new();
+            collect_required_ancestor_id_classes(r.selector, 0, &mut anc_ids, &mut anc_classes);
+            for cls in anc_classes {
+                bump_freq(&mut self.anc_class, cls);
+            }
+        }
         let subject = r.selector.subject();
         let mut has_id = false;
         for_each_required_subject_compound(subject, 0, &mut |c| {
@@ -5942,41 +6022,35 @@ impl KeyFreq {
         if has_id {
             return;
         }
-        let mut has_subject_key = false;
         for_each_required_subject_compound(subject, 0, &mut |c| {
             for cls in &c.classes {
-                has_subject_key = true;
-                let key = if quirks { cls.to_ascii_lowercase() } else { cls.clone() };
-                *self.class.entry(key).or_insert(0) += 1;
+                if quirks && cls.bytes().any(|b| b.is_ascii_uppercase()) {
+                    bump_freq(&mut self.class, &cls.to_ascii_lowercase());
+                } else {
+                    bump_freq(&mut self.class, cls);
+                }
             }
             if let Some(tag) = &c.tag {
                 if tag.as_str() != "*" {
-                    has_subject_key = true;
-                    *self.tag.entry(tag.clone()).or_insert(0) += 1;
+                    bump_freq(&mut self.tag, tag);
                 }
             }
             for a in &c.attrs {
                 if a.namespace == slop_css::selector::AttrNamespace::None {
-                    has_subject_key = true;
-                    *self.attr.entry(a.name.to_ascii_lowercase()).or_insert(0) += 1;
+                    if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                        bump_freq(&mut self.attr, &a.name.to_ascii_lowercase());
+                    } else {
+                        bump_freq(&mut self.attr, &a.name);
+                    }
                 }
             }
         });
-        if !has_subject_key && !quirks {
-            let mut anc_ids = Vec::new();
-            let mut anc_classes = Vec::new();
-            collect_required_ancestor_id_classes(r.selector, 0, &mut anc_ids, &mut anc_classes);
-            if anc_ids.is_empty() {
-                for cls in anc_classes {
-                    *self.anc_class.entry(cls.to_string()).or_insert(0) += 1;
-                }
-            }
-        }
     }
 }
 
 impl RuleBucket {
-    fn insert(&mut self, i: usize, r: &FlatRule, freq: &KeyFreq, quirks: bool) {
+    fn insert(&mut self, i: usize, need: NeedMask, r: &FlatRule, freq: &KeyFreq, quirks: bool) {
+        let entry = BucketEntry { rule: i as u32, need };
         let subject = r.selector.subject();
         let mut first_id: Option<&str> = None;
         for_each_required_subject_compound(subject, 0, &mut |c| {
@@ -5985,20 +6059,27 @@ impl RuleBucket {
             }
         });
         if let Some(id) = first_id {
-            let key = if quirks { id.to_ascii_lowercase() } else { id.to_string() };
-            self.by_id.entry(key).or_default().push(i);
+            if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                push_bucket(&mut self.by_id, &id.to_ascii_lowercase(), entry);
+            } else {
+                push_bucket(&mut self.by_id, id, entry);
+            }
             return;
         }
         enum Pick<'a> {
-            Class(String),
+            Class(std::borrow::Cow<'a, str>),
             Tag(&'a str),
-            Attr(String),
+            Attr(std::borrow::Cow<'a, str>),
         }
         let mut best: Option<(usize, Pick<'_>)> = None;
         for_each_required_subject_compound(subject, 0, &mut |c| {
             for cls in &c.classes {
-                let key = if quirks { cls.to_ascii_lowercase() } else { cls.clone() };
-                let n = freq.class.get(key.as_str()).copied().unwrap_or(usize::MAX);
+                let key = if quirks && cls.bytes().any(|b| b.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(cls.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(cls.as_str())
+                };
+                let n = freq.class.get(key.as_ref()).copied().unwrap_or(usize::MAX);
                 if best.as_ref().is_none_or(|(b, _)| n < *b) {
                     best = Some((n, Pick::Class(key)));
                 }
@@ -6013,8 +6094,12 @@ impl RuleBucket {
             }
             for a in &c.attrs {
                 if a.namespace == slop_css::selector::AttrNamespace::None {
-                    let lower = a.name.to_ascii_lowercase();
-                    let n = freq.attr.get(lower.as_str()).copied().unwrap_or(usize::MAX);
+                    let lower = if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                        std::borrow::Cow::Owned(a.name.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(a.name.as_str())
+                    };
+                    let n = freq.attr.get(lower.as_ref()).copied().unwrap_or(usize::MAX);
                     if best.as_ref().is_none_or(|(b, _)| n < *b) {
                         best = Some((n, Pick::Attr(lower)));
                     }
@@ -6022,31 +6107,33 @@ impl RuleBucket {
             }
         });
         match best {
-            Some((_, Pick::Class(c))) => self.by_class.entry(c).or_default().push(i),
-            Some((_, Pick::Tag(t))) => self.by_tag.entry(t.to_string()).or_default().push(i),
-            Some((_, Pick::Attr(a))) => self.by_attr.entry(a).or_default().push(i),
-            None if subject.pseudo_classes.contains(&slop_css::selector::PseudoClass::Root) => self.root.push(i),
+            Some((_, Pick::Class(c))) => push_bucket(&mut self.by_class, c.as_ref(), entry),
+            Some((_, Pick::Tag(t))) => push_bucket(&mut self.by_tag, t, entry),
+            Some((_, Pick::Attr(a))) => push_bucket(&mut self.by_attr, a.as_ref(), entry),
+            None if subject.pseudo_classes.contains(&slop_css::selector::PseudoClass::Root) => self.root.push(entry),
             None => {
                 if !quirks && r.author && r.scope.is_none() {
                     let mut anc_ids = Vec::new();
                     let mut anc_classes = Vec::new();
                     collect_required_ancestor_id_classes(r.selector, 0, &mut anc_ids, &mut anc_classes);
                     if let Some(&id) = anc_ids.first() {
-                        self.universal_by_anc_id.entry(id.to_string()).or_default().push(i);
+                        push_bucket(&mut self.universal_by_anc_id, id, entry);
                         return;
                     }
                     if let Some(&cls) = anc_classes.iter().min_by_key(|&&c| freq.anc_class.get(c).copied().unwrap_or(usize::MAX)) {
-                        self.universal_by_anc_class.entry(cls.to_string()).or_default().push(i);
+                        push_bucket(&mut self.universal_by_anc_class, cls, entry);
                         return;
                     }
                 }
-                self.universal.push(i);
+                self.universal.push(entry);
             }
         }
     }
 
-    fn extend_candidates(&self, e: &slop_html::ElementData, is_root: bool, tag: &str, quirks: bool, out: &mut Vec<usize>) {
-        out.extend_from_slice(&self.universal);
+    fn extend_candidates(&self, e: &slop_html::ElementData, is_root: bool, tag: &str, quirks: bool, anc: &AncestorFilter, out: &mut Vec<usize>) {
+        if !self.universal.is_empty() {
+            push_filtered(&self.universal, anc, out);
+        }
         if !self.by_id.is_empty()
             && let Some(id) = e.attr("id")
         {
@@ -6056,7 +6143,7 @@ impl RuleBucket {
                 std::borrow::Cow::Borrowed(id)
             };
             if let Some(v) = self.by_id.get(key.as_ref()) {
-                out.extend(v);
+                push_filtered(v, anc, out);
             }
         }
         if !self.by_class.is_empty()
@@ -6069,25 +6156,25 @@ impl RuleBucket {
                     std::borrow::Cow::Borrowed(c)
                 };
                 if let Some(v) = self.by_class.get(key.as_ref()) {
-                    out.extend(v);
+                    push_filtered(v, anc, out);
                 }
             }
         }
         if !self.by_tag.is_empty()
             && let Some(v) = self.by_tag.get(tag)
         {
-            out.extend(v);
+            push_filtered(v, anc, out);
         }
         if !self.by_attr.is_empty() {
             for a in &e.attrs {
                 let name = if a.name.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(a.name.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(a.name.as_str()) };
                 if let Some(v) = self.by_attr.get(name.as_ref()) {
-                    out.extend(v);
+                    push_filtered(v, anc, out);
                 }
             }
         }
-        if is_root {
-            out.extend(&self.root);
+        if is_root && !self.root.is_empty() {
+            push_filtered(&self.root, anc, out);
         }
     }
 }
@@ -6113,7 +6200,7 @@ struct RuleIndex {
 }
 
 impl RuleIndex {
-    fn build(rules: &[FlatRule], scope_alias: values::FastMap<NodeId, NodeId>, quirks: bool) -> Self {
+    fn build(rules: &[FlatRule], scope_alias: values::FastMap<NodeId, NodeId>, quirks: bool) -> (Self, Vec<NeedMask>) {
         let mut doc_freq = KeyFreq::default();
         let mut ua_freq = KeyFreq::default();
         for r in rules {
@@ -6122,11 +6209,24 @@ impl RuleIndex {
                 continue;
             }
             if !r.author {
-                ua_freq.count(r, quirks);
+                ua_freq.count(r, quirks, false);
             } else if r.scope.is_none() {
-                doc_freq.count(r, quirks);
+                doc_freq.count(r, quirks, true);
             }
         }
+        // 4096-bit Bloom bit-indices of what each rule needs among the element's ancestors,
+        // ordered rarest-ancestor-class-first for doc author rules.
+        let need_masks: Vec<NeedMask> = if quirks {
+            vec![EMPTY_NEED_MASK; rules.len()]
+        } else {
+            rules
+                .iter()
+                .map(|r| {
+                    let freq = if r.author && r.scope.is_none() { Some(&doc_freq.anc_class) } else { None };
+                    ancestor_need_mask(r.selector, freq)
+                })
+                .collect()
+        };
         let empty_freq = KeyFreq::default();
         let mut index = RuleIndex { scope_alias, ..RuleIndex::default() };
         for (i, r) in rules.iter().enumerate() {
@@ -6136,7 +6236,7 @@ impl RuleIndex {
                 continue;
             }
             if !r.author {
-                index.ua.insert(i, r, &ua_freq, quirks);
+                index.ua.insert(i, need_masks[i], r, &ua_freq, quirks);
                 continue;
             }
             if !subject.part_names.is_empty() {
@@ -6168,33 +6268,33 @@ impl RuleIndex {
                 }
             }
             match r.scope {
-                None => index.doc.insert(i, r, &doc_freq, quirks),
-                Some(s) => index.by_scope.entry(s).or_default().insert(i, r, &empty_freq, quirks),
+                None => index.doc.insert(i, need_masks[i], r, &doc_freq, quirks),
+                Some(s) => index.by_scope.entry(s).or_default().insert(i, need_masks[i], r, &empty_freq, quirks),
             }
         }
-        index
+        (index, need_masks)
     }
 
     /// The rules that may match `el` in `scope` (with shadow root `hosted`),
     /// in source order, into `out`.
-    fn candidates_for(&self, doc: &Document, el: NodeId, scope: Option<NodeId>, hosted: Option<NodeId>, anc_universal: &[usize], out: &mut Vec<usize>) {
+    fn candidates_for(&self, doc: &Document, el: NodeId, scope: Option<NodeId>, hosted: Option<NodeId>, anc: &AncestorFilter, out: &mut Vec<usize>) {
         let e = doc.element(el).unwrap();
         let is_root = doc.parent(el) == Some(Document::ROOT);
         let quirks = doc.quirks_mode;
         let tag = if e.name.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(e.name.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(e.name.as_str()) };
         out.clear();
-        self.ua.extend_candidates(e, is_root, tag.as_ref(), quirks, out);
+        self.ua.extend_candidates(e, is_root, tag.as_ref(), quirks, anc, out);
         match scope {
             None => {
-                self.doc.extend_candidates(e, is_root, tag.as_ref(), quirks, out);
-                if !anc_universal.is_empty() {
-                    out.extend_from_slice(anc_universal);
+                self.doc.extend_candidates(e, is_root, tag.as_ref(), quirks, anc, out);
+                if !anc.active_universal.is_empty() {
+                    push_filtered(&anc.active_universal, anc, out);
                 }
             }
             Some(s) => {
                 let alias = self.scope_alias.get(&s).copied().unwrap_or(s);
                 if let Some(bucket) = self.by_scope.get(&alias) {
-                    bucket.extend_candidates(e, is_root, tag.as_ref(), quirks, out);
+                    bucket.extend_candidates(e, is_root, tag.as_ref(), quirks, anc, out);
                 }
                 if e.attr("part").is_some() {
                     // `:host::part(...)` rules inside the shadow tree's own stylesheet.
@@ -6259,15 +6359,17 @@ impl RuleIndex {
                 slot_cur = fp;
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
     }
 
     #[cfg(test)]
     fn candidates(&self, doc: &Document, el: NodeId, out: &mut Vec<usize>) {
         let mut anc = AncestorFilter::default();
         anc.seed_ancestors(doc, el, &self.doc);
-        self.candidates_for(doc, el, None, doc.shadow_root(el), &anc.active_universal, out);
+        self.candidates_for(doc, el, None, doc.shadow_root(el), &anc, out);
     }
 }
 
@@ -9071,10 +9173,12 @@ impl PreparedSheets {
     pub fn style_elements(&self, doc: &Document, targets: &[NodeId]) -> StyleMap {
         let path = ancestor_path(doc, targets);
         let containers = cached_cq_containers(doc);
+        let run = || style_prepared(&self.prepared, doc, &self.env, &containers, Some(&path), None, false);
+        let run = || if !self.prepared.meta.has_entries.is_empty() { slop_css::selector::with_has_cache(doc, run) } else { run() };
         if self.prepared.meta.uses_sibling_info && targets.len() > 32 {
-            slop_css::selector::with_sibling_cache(doc, || style_prepared(&self.prepared, doc, &self.env, &containers, Some(&path), None, false))
+            slop_css::selector::with_sibling_cache(doc, run)
         } else {
-            style_prepared(&self.prepared, doc, &self.env, &containers, Some(&path), None, false)
+            run()
         }
     }
 
@@ -9102,7 +9206,12 @@ impl PreparedSheets {
                 .filter_map(|n| map.nodes.get(n).and_then(|s| s.clone()).map(|s| (n, s)))
                 .collect();
         }
-        style_element_path_prepared(&self.prepared, doc, &self.env, containers, &path, target, &cached)
+        let run = || style_element_path_prepared(&self.prepared, doc, &self.env, containers, &path, target, &cached);
+        if !self.prepared.meta.has_entries.is_empty() {
+            slop_css::selector::with_has_cache(doc, run)
+        } else {
+            run()
+        }
     }
 
     /// As [`style_document`], with the prepared sheets.
@@ -11220,13 +11329,17 @@ fn collect_structural<'a>(sel: &'a Selector, in_ancestor: bool, out: &mut Vec<(&
 fn collect_sib_lhs_compound<'a>(c: &'a slop_css::selector::Compound, meta: &mut SelectorMeta<'a>) {
     use slop_css::selector::PseudoClass;
     for id in &c.ids {
-        meta.sib_lhs_ids.insert(id.clone());
+        insert_str_set(&mut meta.sib_lhs_ids, id);
     }
     for class in &c.classes {
-        meta.sib_lhs_classes.insert(class.clone());
+        insert_str_set(&mut meta.sib_lhs_classes, class);
     }
     for a in &c.attrs {
-        meta.sib_lhs_attrs.insert(a.name.to_ascii_lowercase());
+        if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
+            insert_str_set(&mut meta.sib_lhs_attrs, &a.name.to_ascii_lowercase());
+        } else {
+            insert_str_set(&mut meta.sib_lhs_attrs, &a.name);
+        }
     }
     for p in &c.pseudo_classes {
         match p {
@@ -11306,23 +11419,27 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
                 .get(idx..)
                 .is_some_and(|cs| cs.iter().any(|comb| matches!(comb, Combinator::Descendant | Combinator::Child)));
         for id in &c.ids {
-            meta.used_ids.insert(id.clone());
+            insert_str_set(&mut meta.used_ids, id);
             if is_anc {
-                meta.anc_ids.insert(id.clone());
+                insert_str_set(&mut meta.anc_ids, id);
             }
         }
         for class in &c.classes {
-            meta.used_classes.insert(class.clone());
+            insert_str_set(&mut meta.used_classes, class);
             if is_anc {
-                meta.anc_classes.insert(class.clone());
+                insert_str_set(&mut meta.anc_classes, class);
             }
         }
         for a in &c.attrs {
-            let lower = a.name.to_ascii_lowercase();
+            let lower = if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(a.name.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(a.name.as_str())
+            };
             if is_anc {
-                meta.anc_attrs.insert(lower.clone());
+                insert_str_set(&mut meta.anc_attrs, lower.as_ref());
             }
-            meta.used_attrs.insert(lower);
+            insert_str_set(&mut meta.used_attrs, lower.as_ref());
         }
         for p in &c.pseudo_classes {
             match p {
@@ -11618,17 +11735,11 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
             shadow_counter_styles.insert(s, Arc::new(s_cs));
         }
     }
-    let index = RuleIndex::build(&rules, scope_alias, quirks);
+    let (index, need_masks) = RuleIndex::build(&rules, scope_alias, quirks);
     // Declarations are validated and expanded lazily on first match in
     // `cascaded_style`, avoiding upfront work for the ~95% of rules in big
     // bundles that never match any visible element.
     let expansions = std::cell::RefCell::new(values::FastMap::default());
-    // 4096-bit Bloom bit-indices of what each rule needs among the element's ancestors.
-    let need_masks: Vec<NeedMask> = if quirks {
-        vec![EMPTY_NEED_MASK; rules.len()]
-    } else {
-        rules.iter().map(|r| ancestor_need_mask(r.selector)).collect()
-    };
     // Rules for ::before/::after, with the pseudo-element stripped so the rest
     // of the selector can be matched against the originating element.
     // 0: ::before, 1: ::after, 2: ::placeholder, 3: ::first-letter.
@@ -12464,7 +12575,7 @@ where
             }
         }
 
-        index.candidates_for(doc, el, scope, hosted, &ancestors.active_universal, &mut scratch.candidates);
+        index.candidates_for(doc, el, scope, hosted, &ancestors, &mut scratch.candidates);
         for &i in &scratch.candidates {
             let r = &rules[i];
             if r.starting_style || pseudo_rules[i].is_some() {
@@ -12974,7 +13085,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             }
         }
         let text_field = el_data.is_html("input") || el_data.is_html("textarea");
-        index.candidates_for(doc, el, scope, hosted, &ancestors.active_universal, &mut candidates);
+        index.candidates_for(doc, el, scope, hosted, &ancestors, &mut candidates);
         for &i in &candidates {
             let r = &rules[i];
             if r.starting_style && !track_starting {
@@ -14381,7 +14492,7 @@ fn restyle_subtrees_prepared(
 
             let text_field = el_data.is_html("input") || el_data.is_html("textarea");
             let track_starting = timeline.is_some() && map.nodes[el].as_ref().is_none_or(|o| o.display == Display::None);
-            index.candidates_for(doc, el, scope, hosted, &ancestors.active_universal, &mut candidates);
+            index.candidates_for(doc, el, scope, hosted, &ancestors, &mut candidates);
             for &i in &candidates {
                 let r = &rules[i];
                 if r.starting_style {
@@ -22977,5 +23088,54 @@ mod tests {
         doc.set_attribute(box2, "style", "background: rgb(90,80,70)");
         assert!(prepared.restyle_subtrees(&doc, &mut map, &[box2 | SHALLOW_ROOT]));
         assert_eq!(map[inh].as_ref().unwrap().background_color, Color::rgb(90, 80, 70));
+    }
+
+    #[test]
+    fn inline_bloom_bucket_filtering_and_rarest_ancestor_match_exact() {
+        let mut css = String::new();
+        for i in 0..200 {
+            css.push_str(&format!(
+                ":where(.theme-t{}) .module.m{} .rail .c{} > .card-meta .badge-0 {{ color: rgb({}, {}, 10); }}\n",
+                i % 10,
+                i % 5,
+                i,
+                (i * 3) % 255,
+                (i * 7) % 255
+            ));
+            css.push_str(&format!(
+                ":where(.theme-t{}) .module.m{} > * {{ letter-spacing: {}px; }}\n",
+                i % 10,
+                i % 5,
+                i % 4
+            ));
+        }
+        let html = r#"<div class="theme-t7"><div class="module m2"><div class="rail"><div class="c137"><div class="card-meta"><span id="hit" class="badge-0">x</span></div></div><div class="c999"><div class="card-meta"><span id="miss" class="badge-0">y</span></div></div></div></div></div>"#;
+        let doc = slop_html::parse(html);
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, false, false);
+        let full = prepared.style(&doc, &HashMap::new(), None);
+
+        let find = |id: &str| {
+            doc.descendants(Document::ROOT)
+                .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(id))
+                .unwrap()
+        };
+        let hit = find("hit");
+        let miss = find("miss");
+        assert_eq!(full[hit].as_ref().unwrap().color, Color::rgb(((137u32 * 3) % 255) as u8, ((137u32 * 7) % 255) as u8, 10));
+        assert_eq!(full[miss].as_ref().unwrap().color, Color::BLACK);
+
+        // Single-element path styling (`getComputedStyle`) must match full document styling.
+        let path_hit = prepared.style_element_path(&doc, hit, &HashMap::new(), |_| None);
+        let hit_style = path_hit.iter().find(|&&(n, _)| n == hit).unwrap().1.clone();
+        assert_eq!(hit_style.color, full[hit].as_ref().unwrap().color);
+
+        // Verify candidate filtering prunes the 200 non-matching `.badge-0` rules and
+        // 180 wrong-theme universal rules before sorting (only the 20 matching `.theme-t7 .module.m2`
+        // universal rules survive).
+        let mut cands = Vec::new();
+        prepared.prepared.index.candidates(&doc, miss, &mut cands);
+        let author_cands = cands.iter().filter(|&&i| prepared.prepared.rules[i].author).count();
+        assert!(author_cands <= 25, "expected inline Bloom filter to prune non-matching rules, got {author_cands}");
     }
 }

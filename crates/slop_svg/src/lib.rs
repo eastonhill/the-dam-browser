@@ -1669,7 +1669,7 @@ fn color_of(v: &str, current: Color) -> Option<Color> {
             _ => {}
         }
     }
-    if let Some(rest) = t.strip_prefix("hsl(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(rest) = t.strip_prefix("hsl(").or_else(|| t.strip_prefix("HSL(")).and_then(|s| s.strip_suffix(')')) {
         let mut parts = rest.split(',');
         if let (Some(hs), Some(ss), Some(ls), None) = (parts.next(), parts.next(), parts.next(), parts.next()) {
             let ss = ss.trim().strip_suffix('%');
@@ -1692,6 +1692,47 @@ fn color_of(v: &str, current: Color) -> Option<Color> {
                     };
                     let u = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
                     return Some(Color::rgb(u(r), u(g), u(b)));
+                }
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix("hsla(").or_else(|| t.strip_prefix("HSLA(")).and_then(|s| s.strip_suffix(')')) {
+        let mut parts = rest.split(',');
+        if let (Some(hs), Some(ss), Some(ls), Some(as_), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            let ss = ss.trim().strip_suffix('%');
+            let ls = ls.trim().strip_suffix('%');
+            let parse_a = |s: &str| -> Option<u8> {
+                let s = s.trim();
+                let a = if let Some(p) = s.strip_suffix('%') {
+                    p.trim().parse::<f32>().ok()? / 100.0
+                } else {
+                    s.parse::<f32>().ok()?
+                };
+                a.is_finite().then(|| (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+            };
+            if let (Some(h), Some(s), Some(l), Some(a)) = (
+                hs.trim().parse::<f32>().ok(),
+                ss.and_then(|v| v.trim().parse::<f32>().ok()),
+                ls.and_then(|v| v.trim().parse::<f32>().ok()),
+                parse_a(as_),
+            ) {
+                if h.is_finite() && s.is_finite() && l.is_finite() {
+                    let h = h.rem_euclid(360.0);
+                    let s = (s / 100.0).clamp(0.0, 1.0);
+                    let l = (l / 100.0).clamp(0.0, 1.0);
+                    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+                    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+                    let m = l - c * 0.5;
+                    let (r, g, b) = match (h / 60.0) as u32 {
+                        0 => (c, x, 0.0),
+                        1 => (x, c, 0.0),
+                        2 => (0.0, c, x),
+                        3 => (0.0, x, c),
+                        4 => (x, 0.0, c),
+                        _ => (c, 0.0, x),
+                    };
+                    let u = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    return Some(Color { r: u(r), g: u(g), b: u(b), a });
                 }
             }
         }
@@ -2019,7 +2060,7 @@ struct Renderer<'a> {
     /// The per-document state (ids, rules, caches) of the other files drawn
     /// from, kept while not in use so each is prepared once per render.
     others: HashMap<*const Svg, Renderer<'a>>,
-    ids: std::cell::RefCell<HashMap<String, NodeId>>,
+    ids: std::cell::RefCell<HashMap<&'a str, NodeId>>,
     ids_populated: std::cell::Cell<bool>,
     /// Premultiplied RGBA layers; the first is the output.
     layers: Vec<Vec<[f32; 4]>>,
@@ -2110,10 +2151,10 @@ impl<'a> Renderer<'a> {
             None => std::borrow::Cow::Owned(own.keyframes.clone()),
         };
         let (ids, ids_populated, smil, smil_attrs) = if has_smil {
-            let mut ids = HashMap::new();
+            let mut ids: HashMap<&'a str, NodeId> = HashMap::new();
             for n in doc.descendants(Document::ROOT) {
                 if let Some(id) = attr(doc, n, "id") {
-                    ids.entry(id.to_string()).or_insert(n);
+                    ids.entry(id).or_insert(n);
                 }
             }
             let (smil, smil_attrs) = animate::smil_values_at(doc, svg, &ids, svg_time(svg));
@@ -2176,7 +2217,7 @@ impl<'a> Renderer<'a> {
             let mut ids = self.ids.borrow_mut();
             for n in self.doc.descendants(Document::ROOT) {
                 if let Some(id_val) = attr(self.doc, n, "id") {
-                    ids.entry(id_val.to_string()).or_insert(n);
+                    ids.entry(id_val).or_insert(n);
                 }
             }
             self.ids_populated.set(true);
@@ -2415,104 +2456,141 @@ impl<'a> Renderer<'a> {
 
     fn compute(&self, spec: &Spec<'_>, parent: &Style) -> Style {
         let mut s = parent.clone();
-        let get = |p: &str| spec.get(p).map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"));
-        if let Some(c) = get("color").and_then(|v| color_of(v, parent.color)) {
-            s.color = c;
-        }
-        if let Some(p) = get("fill").and_then(paint) {
-            s.fill = p;
-        }
-        if let Some(p) = get("stroke").and_then(paint) {
-            s.stroke = p;
-        }
-        if let Some(o) = get("fill-opacity").and_then(paint_opacity) {
-            s.fill_opacity = o;
-        }
-        if let Some(o) = get("stroke-opacity").and_then(paint_opacity) {
-            s.stroke_opacity = o;
-        }
-        if let Some(w) = get("stroke-width").and_then(|v| length(v, self.reference())) {
-            s.stroke_width = w.max(0.0);
-        }
-        if let Some(m) = get("stroke-miterlimit").and_then(number) {
-            s.miter_limit = m.max(1.0);
-        }
-        if let Some(v) = get("stroke-dasharray") {
-            let r = self.reference();
-            if v.eq_ignore_ascii_case("none") {
-                s.dashes.clear();
-            } else {
-                let parts: Vec<Option<f32>> = v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|p| !p.is_empty()).map(|p| length(p, r)).collect();
-                // An invalid or negative entry makes the whole list invalid (solid).
-                s.dashes = if parts.iter().all(|p| p.is_some_and(|v| v >= 0.0)) { parts.into_iter().flatten().collect() } else { Vec::new() };
+        s.non_scaling_stroke = false;
+        let mut has_font = false;
+        let mut has_marker = false;
+        for &(prop, ref raw) in &spec.entries {
+            let v = raw.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("inherit") {
+                continue;
+            }
+            match prop {
+                "color" => {
+                    if let Some(c) = color_of(v, parent.color) {
+                        s.color = c;
+                    }
+                }
+                "fill" => {
+                    if let Some(p) = paint(v) {
+                        s.fill = p;
+                    }
+                }
+                "stroke" => {
+                    if let Some(p) = paint(v) {
+                        s.stroke = p;
+                    }
+                }
+                "fill-opacity" => {
+                    if let Some(o) = paint_opacity(v) {
+                        s.fill_opacity = o;
+                    }
+                }
+                "stroke-opacity" => {
+                    if let Some(o) = paint_opacity(v) {
+                        s.stroke_opacity = o;
+                    }
+                }
+                "stroke-width" => {
+                    if let Some(w) = length(v, self.reference()) {
+                        s.stroke_width = w.max(0.0);
+                    }
+                }
+                "stroke-miterlimit" => {
+                    if let Some(m) = number(v) {
+                        s.miter_limit = m.max(1.0);
+                    }
+                }
+                "stroke-dasharray" => {
+                    let r = self.reference();
+                    if v.eq_ignore_ascii_case("none") {
+                        s.dashes.clear();
+                    } else {
+                        let parts: Vec<Option<f32>> = v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|p| !p.is_empty()).map(|p| length(p, r)).collect();
+                        // An invalid or negative entry makes the whole list invalid (solid).
+                        s.dashes = if parts.iter().all(|p| p.is_some_and(|v| v >= 0.0)) { parts.into_iter().flatten().collect() } else { Vec::new() };
+                    }
+                }
+                "stroke-dashoffset" => {
+                    if let Some(o) = length(v, self.reference()) {
+                        s.dash_offset = o;
+                    }
+                }
+                "fill-rule" => match v {
+                    "evenodd" => s.fill_rule = FillRule::EvenOdd,
+                    "nonzero" => s.fill_rule = FillRule::NonZero,
+                    _ => {}
+                },
+                "marker" | "marker-start" | "marker-mid" | "marker-end" => has_marker = true,
+                "font" | "font-size" | "font-weight" | "font-family" | "text-anchor" | "dominant-baseline" | "alignment-baseline" | "baseline-shift" => has_font = true,
+                "paint-order" => {
+                    // The named parts first, then the rest in the usual order.
+                    let mut order: Vec<u8> = v
+                        .split_ascii_whitespace()
+                        .filter_map(|w| match w {
+                            "fill" => Some(0),
+                            "stroke" => Some(1),
+                            "markers" => Some(2),
+                            _ => None,
+                        })
+                        .collect();
+                    order.dedup();
+                    for k in 0..3 {
+                        if !order.contains(&k) {
+                            order.push(k);
+                        }
+                    }
+                    if order.len() == 3 {
+                        s.paint_order = [order[0], order[1], order[2]];
+                    }
+                }
+                "vector-effect" => s.non_scaling_stroke = v == "non-scaling-stroke",
+                "clip-rule" => match v {
+                    "evenodd" => s.clip_rule = FillRule::EvenOdd,
+                    "nonzero" => s.clip_rule = FillRule::NonZero,
+                    _ => {}
+                },
+                "stroke-linejoin" => match v {
+                    "round" => s.join = Join::Round,
+                    "bevel" => s.join = Join::Bevel,
+                    "miter" | "miter-clip" | "arcs" => s.join = Join::Miter,
+                    _ => {}
+                },
+                "stroke-linecap" => match v {
+                    "round" => s.cap = Cap::Round,
+                    "square" => s.cap = Cap::Square,
+                    "butt" => s.cap = Cap::Butt,
+                    _ => {}
+                },
+                "visibility" => match v {
+                    "hidden" | "collapse" => s.visible = false,
+                    "visible" => s.visible = true,
+                    _ => {}
+                },
+                "color-interpolation" => {
+                    if v.eq_ignore_ascii_case("linearrgb") {
+                        s.color_interpolation_linear = true;
+                    } else if v.eq_ignore_ascii_case("srgb") || v.eq_ignore_ascii_case("auto") {
+                        s.color_interpolation_linear = false;
+                    }
+                }
+                _ => {}
             }
         }
-        if let Some(o) = get("stroke-dashoffset").and_then(|v| length(v, self.reference())) {
-            s.dash_offset = o;
-        }
-        match get("fill-rule") {
-            Some("evenodd") => s.fill_rule = FillRule::EvenOdd,
-            Some("nonzero") => s.fill_rule = FillRule::NonZero,
-            _ => {}
-        }
-        // `marker` sets all three; the longhands override it.
-        if let Some(v) = get("marker") {
-            s.markers = [0, 1, 2].map(|_| url_id(v));
-        }
-        for (i, name) in ["marker-start", "marker-mid", "marker-end"].into_iter().enumerate() {
-            if let Some(v) = get(name) {
-                s.markers[i] = url_id(v);
+        if has_marker {
+            let get = |p: &str| spec.get(p).map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"));
+            // `marker` sets all three; the longhands override it.
+            if let Some(v) = get("marker") {
+                s.markers = [0, 1, 2].map(|_| url_id(v));
             }
-        }
-        text::compute_font(&mut s.font, &get, parent.font.size);
-        if let Some(v) = get("paint-order") {
-            // The named parts first, then the rest in the usual order.
-            let mut order: Vec<u8> = v
-                .split_ascii_whitespace()
-                .filter_map(|w| match w {
-                    "fill" => Some(0),
-                    "stroke" => Some(1),
-                    "markers" => Some(2),
-                    _ => None,
-                })
-                .collect();
-            order.dedup();
-            for k in 0..3 {
-                if !order.contains(&k) {
-                    order.push(k);
+            for (i, name) in ["marker-start", "marker-mid", "marker-end"].into_iter().enumerate() {
+                if let Some(v) = get(name) {
+                    s.markers[i] = url_id(v);
                 }
             }
-            if order.len() == 3 {
-                s.paint_order = [order[0], order[1], order[2]];
-            }
         }
-        s.non_scaling_stroke = get("vector-effect") == Some("non-scaling-stroke");
-        match get("clip-rule") {
-            Some("evenodd") => s.clip_rule = FillRule::EvenOdd,
-            Some("nonzero") => s.clip_rule = FillRule::NonZero,
-            _ => {}
-        }
-        match get("stroke-linejoin") {
-            Some("round") => s.join = Join::Round,
-            Some("bevel") => s.join = Join::Bevel,
-            Some("miter" | "miter-clip" | "arcs") => s.join = Join::Miter,
-            _ => {}
-        }
-        match get("stroke-linecap") {
-            Some("round") => s.cap = Cap::Round,
-            Some("square") => s.cap = Cap::Square,
-            Some("butt") => s.cap = Cap::Butt,
-            _ => {}
-        }
-        match get("visibility") {
-            Some("hidden" | "collapse") => s.visible = false,
-            Some("visible") => s.visible = true,
-            _ => {}
-        }
-        match get("color-interpolation").map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("linearrgb") => s.color_interpolation_linear = true,
-            Some("srgb" | "auto") => s.color_interpolation_linear = false,
-            _ => {}
+        if has_font {
+            let get = |p: &str| spec.get(p).map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"));
+            text::compute_font(&mut s.font, &get, parent.font.size);
         }
         s
     }
@@ -3998,6 +4076,60 @@ impl<'a> Renderer<'a> {
                             d[1] = s1 + d[1] * inv_a;
                             d[2] = s2 + d[2] * inv_a;
                             d[3] = s3 + d[3] * inv_a;
+                        }
+                        self.mask.clear_row(my);
+                    }
+                }
+            }
+            (Source::Gradient(g, to), FillRule::NonZero)
+                if g.linear && !g.linear_rgb && g.spread == Spread::Pad && g.stops.len() == 2 =>
+            {
+                let a_pt = pt(g.coords[0], g.coords[1]);
+                let d_pt = pt(g.coords[2], g.coords[3]) - a_pt;
+                let l2 = d_pt.dot(d_pt);
+                let (s0, s1) = (g.stops[0].0, g.stops[1].0);
+                let c0 = g.stops[0].1.map(|v| v * alpha);
+                let c1 = g.stops[1].1.map(|v| v * alpha);
+                let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2], c1[3] - c0[3]];
+                let inv_span = if s1 - s0 > 1e-6 { 1.0 / (s1 - s0) } else { 0.0 };
+                let dp_dx = pt(to.0[0], to.0[1]);
+                let dt_dx = if l2 < 1e-12 { 0.0 } else { dp_dx.dot(d_pt) / l2 };
+                for my in 0..mh {
+                    if let Some((x0, x1)) = self.mask.row_span(my) {
+                        let acc = self.mask.row_acc(my);
+                        let py = top + my;
+                        let row_off = py * width + left;
+                        let mut t = if l2 < 1e-12 {
+                            1.0
+                        } else {
+                            let p0 = to.apply(pt((left + x0) as f32 + 0.5, py as f32 + 0.5));
+                            (p0 - a_pt).dot(d_pt) / l2
+                        };
+                        let mut sum = 0.0f32;
+                        for mx in x0..x1 {
+                            sum += acc[mx];
+                            let cov = sum.abs().min(1.0);
+                            if cov > 0.0 {
+                                let src = if t.is_nan() || t <= s0 {
+                                    c0
+                                } else if t >= s1 || inv_span == 0.0 {
+                                    c1
+                                } else {
+                                    let f = (t - s0) * inv_span;
+                                    [c0[0] + dc[0] * f, c0[1] + dc[1] * f, c0[2] + dc[2] * f, c0[3] + dc[3] * f]
+                                };
+                                let s0c = src[0] * cov;
+                                let s1c = src[1] * cov;
+                                let s2c = src[2] * cov;
+                                let s3c = src[3] * cov;
+                                let d = &mut layer[row_off + mx];
+                                let inv_a = 1.0 - s3c;
+                                d[0] = s0c + d[0] * inv_a;
+                                d[1] = s1c + d[1] * inv_a;
+                                d[2] = s2c + d[2] * inv_a;
+                                d[3] = s3c + d[3] * inv_a;
+                            }
+                            t += dt_dx;
                         }
                         self.mask.clear_row(my);
                     }
@@ -5953,5 +6085,40 @@ mod tests {
         let parsed = Svg::parse(&svg).expect("svg parses");
         let img = parsed.render(32, 32);
         assert_eq!((img.width, img.height), (32, 32));
+    }
+
+    #[test]
+    fn hsla_fast_path_and_linear_gradient_scanline_match_reference() {
+        for raw in [
+            "hsla(0, 100%, 50%, 0.5)",
+            "hsla(120, 82%, 58%, 0.55)",
+            "hsla(240, 90%, 72%, 80%)",
+            "HSLA(359.5, 50%, 40%, 1)",
+            "hsla(-60, 100%, 50%, 0.25)",
+        ] {
+            let fast = color_of(raw, Color::BLACK).expect("fast hsla");
+            let decl = slop_css::parse_declarations(&format!("x: {raw}")).pop().unwrap();
+            let slow = match parse_color(&decl.value).unwrap() {
+                ColorValue::Color(c) => c,
+                ColorValue::CurrentColor => Color::BLACK,
+            };
+            assert_eq!(fast, slow, "mismatch for {raw}");
+        }
+
+        // Compare 2-stop NonZero linear gradient fast scanline against EvenOdd general path.
+        let svg_nz = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+            <defs>
+                <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="10%" stop-color="#4f9cff"/>
+                    <stop offset="90%" stop-color="#ff5c93"/>
+                </linearGradient>
+            </defs>
+            <circle cx="40" cy="20" r="18" fill="url(#g)" fill-opacity="0.65"/>
+        </svg>"##;
+        let svg_eo = svg_nz.replace(r#"fill-opacity="0.65""#, r#"fill-opacity="0.65" fill-rule="evenodd""#);
+        let a = render_str(svg_nz, 80, 40);
+        let b = render_str(&svg_eo, 80, 40);
+        let max_diff = a.rgba.iter().zip(&b.rgba).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "linear gradient fast scanline diverged from general path: max_diff={max_diff}");
     }
 }

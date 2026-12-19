@@ -4100,6 +4100,8 @@ impl RendererState {
                         timeline: std::cell::RefCell::new(handoff_timeline),
                         dom_version: loaded.page.dom_version,
                         custom_highlights: std::mem::take(&mut loaded.page.custom_highlights),
+                        svg_rules: std::cell::OnceCell::new(),
+                        uses_cq_sheets: std::cell::Cell::new(None),
                     };
                     let already_fonts: Vec<(String, bool, bool)> = shown.web_fonts.iter().map(|f| (f.family.clone(), f.bold, f.italic)).collect();
                     let bg_dom = loaded.page.dom.clone();
@@ -7013,6 +7015,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         crate::prune_detached_images(page, &mut state.scaled);
                         if let Some(s) = sheets {
                             old_sheets_for_diff = Some(std::mem::replace(&mut page.sheets, s));
+                            page.invalidate_sheet_caches();
                             state.sheets_version += 1;
                             state.prepared_sheets = None;
                         }
