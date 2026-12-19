@@ -12553,9 +12553,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // Slot assignment (DOM §4.2.2): named or manual (imperative slot API).
   const slotName = n => n.nodeType === 1 ? dom.getAttrNS(n._id, null, 'slot') || '' : '';
   const slotFor = (node, openFlag) => {
-    const host = node.parentNode;
-    if (!host || host.nodeType !== 1 || (node.nodeType !== 1 && node.nodeType !== 3)) return null;
-    const srId = dom.shadowRoot(host._id);
+    const hostEl = node.parentNode;
+    if (!hostEl || hostEl.nodeType !== 1 || (node.nodeType !== 1 && node.nodeType !== 3)) return null;
+    const srId = dom.shadowRoot(hostEl._id);
     if (srId == null) return null;
     const root = wrap(srId);
     if (openFlag && root.mode !== 'open') return null;
@@ -12563,9 +12563,21 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const s = node._manualSlot;
       return s && s.getRootNode() === root ? s : null;
     }
-    const name = slotName(node);
-    for (const slot of root.querySelectorAll('slot')) if ((slot.getAttribute('name') || '') === name) return slot;
-    return null;
+    const dv = host.domVersion();
+    let byName = root._slotNameMap;
+    if (root._slotNameVer !== dv || !byName) {
+      byName = new Map();
+      const slotIds = dom.elementsByTag(srId, 'slot', true);
+      for (let i = 0; i < slotIds.length; i++) {
+        const sid = slotIds[i];
+        const sname = dom.getAttrNS(sid, null, 'name') || '';
+        if (!byName.has(sname)) byName.set(sname, sid);
+      }
+      root._slotNameMap = byName;
+      root._slotNameVer = dv;
+    }
+    const sid = byName.get(slotName(node));
+    return sid !== undefined ? wrap(sid) : null;
   };
   let slotManualVer = 0;
   const assignedToRaw = slot => {
@@ -26952,6 +26964,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   function clearObsCache() {
     if (!obsCache) return;
     obsCache.rect.clear();
+    obsCache.paddingRect.clear();
+    obsCache.flatParent.clear();
+    obsCache.fixedCb.clear();
     obsCache.cbParent.clear();
     obsCache.overflow.clear();
     obsCache.clipPath.clear();
@@ -26970,6 +26985,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     lastGeoRun = host.now();
     obsCache = {
       rect: new Map(),
+      paddingRect: new Map(),
+      flatParent: new Map(),
+      fixedCb: new Map(),
       cbParent: new Map(),
       overflow: new Map(),
       clipPath: new Map(),
@@ -27336,8 +27354,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
     let r = (host.boundingRect && host.boundingRect(el._id)) || host.rect(el._id);
     if (!r) {
-      const disp = host.computedStyle(el._id, 'display');
-      if (disp === 'contents' && host.isRendered(el._id)) {
+      if (host.isRendered(el._id) && host.computedStyle(el._id, 'display') === 'contents') {
         for (let anc = el.parentNode; anc && anc.nodeType === 1; anc = anc.parentNode) {
           const ar = (host.boundingRect && host.boundingRect(anc._id)) || host.rect(anc._id);
           if (ar && (ar[2] > 0 || ar[3] > 0)) { r = ar; break; }
@@ -27364,6 +27381,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     return out;
   }
   function obsPaddingRect(el, borderRect) {
+    if (obsCache && !borderRect && obsCache.paddingRect.has(el)) return obsCache.paddingRect.get(el);
+    if (obsCache && borderRect && obsCache.paddingRect.has(el)) return obsCache.paddingRect.get(el);
     const r = borderRect || obsClientRect(el);
     if (!r) return null;
     const tid = el._id;
@@ -27372,7 +27391,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     const br = (parseFloat(host.computedStyle(tid, 'border-right-width')) || 0) * z;
     const bt = (parseFloat(host.computedStyle(tid, 'border-top-width')) || 0) * z;
     const bb = (parseFloat(host.computedStyle(tid, 'border-bottom-width')) || 0) * z;
-    return [r[0] + bl, r[1] + bt, Math.max(0, r[2] - bl - br), Math.max(0, r[3] - bt - bb)];
+    const out = [r[0] + bl, r[1] + bt, Math.max(0, r[2] - bl - br), Math.max(0, r[3] - bt - bb)];
+    if (obsCache) obsCache.paddingRect.set(el, out);
+    return out;
   }
   function obsContentOrigin(el) {
     const r = obsClientRect(el);
@@ -27417,27 +27438,48 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     return intersectRects(interRect, clip);
   }
   function flatParentElement(node) {
+    if (obsCache && obsCache.flatParent.has(node)) return obsCache.flatParent.get(node);
     let p = flatParent(node);
     while (p && p.nodeType === 11) p = flatParent(p);
-    return p && p.nodeType === 1 ? p : null;
+    const res = p && p.nodeType === 1 ? p : null;
+    if (obsCache) obsCache.flatParent.set(node, res);
+    return res;
   }
   function isFixedContainingBlock(el) {
     const id = el._id;
+    if (obsCache) {
+      const hit = obsCache.fixedCb.get(id);
+      if (hit !== undefined) return hit;
+    }
+    let res = false;
     const tr = host.computedStyle(id, 'transform');
-    if (tr && tr !== 'none') return true;
-    const fl = host.computedStyle(id, 'filter');
-    if (fl && fl !== 'none') return true;
-    const bf = host.computedStyle(id, 'backdrop-filter');
-    if (bf && bf !== 'none') return true;
-    const ps = host.computedStyle(id, 'perspective');
-    if (ps && ps !== 'none') return true;
-    const ct = host.computedStyle(id, 'contain');
-    if (ct && /\b(?:paint|layout|strict|content)\b/.test(ct)) return true;
-    const cv = host.computedStyle(id, 'content-visibility');
-    if (cv === 'hidden' || cv === 'auto') return true;
-    const wc = host.computedStyle(id, 'will-change');
-    if (wc && /\b(?:transform|perspective|filter|backdrop-filter)\b/.test(wc)) return true;
-    return false;
+    if (tr && tr !== 'none') res = true;
+    else {
+      const fl = host.computedStyle(id, 'filter');
+      if (fl && fl !== 'none') res = true;
+      else {
+        const bf = host.computedStyle(id, 'backdrop-filter');
+        if (bf && bf !== 'none') res = true;
+        else {
+          const ps = host.computedStyle(id, 'perspective');
+          if (ps && ps !== 'none') res = true;
+          else {
+            const ct = host.computedStyle(id, 'contain');
+            if (ct && /\b(?:paint|layout|strict|content)\b/.test(ct)) res = true;
+            else {
+              const cv = host.computedStyle(id, 'content-visibility');
+              if (cv === 'hidden' || cv === 'auto') res = true;
+              else {
+                const wc = host.computedStyle(id, 'will-change');
+                if (wc && /\b(?:transform|perspective|filter|backdrop-filter)\b/.test(wc)) res = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (obsCache) obsCache.fixedCb.set(id, res);
+    return res;
   }
   function containingBlockParent(el) {
     if (obsCache && obsCache.cbParent.has(el)) return obsCache.cbParent.get(el);
@@ -27721,7 +27763,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     observe(target) {
       idOf(target);
       if (this._targets.has(target)) return;
-      this._targets.set(target, { index: -1, intersecting: false, visible: false, lastNotify: -Infinity });
+      this._targets.set(target, { index: -1, intersecting: false, visible: false, lastNotify: -Infinity, deferred: false });
       geometryObservers.add(this);
       hasGeo = 1;
       syncDomSlow();
@@ -27751,7 +27793,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       if (!st) return false;
       for (const [, last] of this._targets) {
         if (last.index === -1) return true;
-        if (st.delay > 0 && now - last.lastNotify >= st.delay) return true;
+        if (last.deferred && st.delay > 0 && now - last.lastNotify >= st.delay) return true;
       }
       return false;
     }
@@ -27812,6 +27854,107 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         }
         return cachedRootBounds;
       };
+      if (
+        host.intersectBatch &&
+        rr &&
+        rootDoc === documentObject &&
+        (!rootIsElem || (rootEl._id !== undefined && rootEl.ownerDocument === documentObject)) &&
+        this._targets.size > 0
+      ) {
+        let eligible = true;
+        for (const [target] of this._targets) {
+          if (
+            target.ownerDocument !== documentObject ||
+            (target.namespaceURI === 'http://www.w3.org/2000/svg' && target.localName !== 'svg')
+          ) {
+            eligible = false;
+            break;
+          }
+        }
+        if (eligible) {
+          const targets = [];
+          const lasts = [];
+          const tids = [];
+          const prevIdx = [];
+          const prevInt = [];
+          for (const [target, last] of this._targets) {
+            const targetConnected = isConnectedToBrowsingContext(target);
+            if (!targetConnected && last.index === -1 && (!rootEl || !rootConnected)) continue;
+            if (delay > 0 && last.index !== -1) {
+              const elapsed = now - last.lastNotify;
+              if (elapsed < delay) {
+                last.deferred = true;
+                const rem = Math.max(1, Math.ceil(delay - elapsed) + 2);
+                if (!st.delayTimer || now + rem < st.delayDue) {
+                  if (st.delayTimer) global.clearTimeout(st.delayTimer);
+                  st.delayDue = now + rem;
+                  st.delayTimer = schedule(() => {
+                    st.delayTimer = 0;
+                    st.delayDue = Infinity;
+                    geometryDirty = true;
+                    runGeometryObservers();
+                  }, rem, [], false);
+                }
+                continue;
+              }
+            }
+            last.deferred = false;
+            targets.push(target);
+            lasts.push(last);
+            tids.push(targetConnected ? target._id : -1);
+            prevIdx.push(last.index);
+            prevInt.push(last.intersecting);
+          }
+          if (!tids.length) return this.takeRecords();
+          if (dirtySheets.size) flushDirtySheets();
+          const smArg = hasNonZeroScrollMargin
+            ? [
+                scrollMargin[0].value, scrollMargin[0].percent,
+                scrollMargin[1].value, scrollMargin[1].percent,
+                scrollMargin[2].value, scrollMargin[2].percent,
+                scrollMargin[3].value, scrollMargin[3].percent,
+              ]
+            : null;
+          const res = host.intersectBatch(
+            rootIsElem ? rootEl._id : null,
+            rr[0], rr[1], rr[2], rr[3],
+            smArg,
+            tids,
+            thresholds,
+            prevIdx,
+            prevInt,
+            !trackVisibility
+          );
+          if (res !== undefined) {
+            if (res && res.length) {
+              for (let k = 0; k < res.length; k += 12) {
+                const ti = res[k];
+                const hasRect = res[k + 1] !== 0;
+                const bx = res[k + 2], by = res[k + 3], bw = res[k + 4], bh = res[k + 5];
+                const ix = res[k + 6], iy = res[k + 7], iw = res[k + 8], ih = res[k + 9];
+                const ratio = res[k + 10];
+                const index = res[k + 11];
+                const isIntersecting = index > 0;
+                const target = targets[ti];
+                const last = lasts[ti];
+                const isVisible = trackVisibility ? (isIntersecting && isTargetVisible(target, [ix, iy, iw, ih])) : false;
+                if (index === last.index && isIntersecting === last.intersecting && isVisible === last.visible) continue;
+                last.index = index;
+                last.intersecting = isIntersecting;
+                last.visible = isVisible;
+                last.lastNotify = now;
+                const crossOrigin = isCrossOriginImplicitRoot(target, rootEl);
+                const entryRootBounds = crossOrigin ? null : (hasRect ? getRootBounds() : new DOMRect(0, 0, 0, 0));
+                this._records.push(new IntersectionObserverEntry({
+                  time: now, target, rootBounds: entryRootBounds, boundingClientRect: new DOMRect(bx, by, bw, bh),
+                  intersectionRect: new DOMRect(ix, iy, iw, ih), isIntersecting, intersectionRatio: ratio, isVisible,
+                }));
+              }
+            }
+            return this.takeRecords();
+          }
+        }
+      }
       for (const [target, last] of this._targets) {
         const targetConnected = isConnectedToBrowsingContext(target);
         // Spec §2.2.3: if target is in a detached document with implicit root and never
@@ -27823,6 +27966,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         if (delay > 0 && last.index !== -1) {
           const elapsed = now - last.lastNotify;
           if (elapsed < delay) {
+            last.deferred = true;
             const rem = Math.max(1, Math.ceil(delay - elapsed) + 2);
             if (!st.delayTimer || now + rem < st.delayDue) {
               if (st.delayTimer) global.clearTimeout(st.delayTimer);
@@ -27837,6 +27981,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             continue;
           }
         }
+        last.deferred = false;
         let isIntersecting = false, ratio = 0;
         let bx = 0, by = 0, bw = 0, bh = 0;
         let ix = 0, iy = 0, iw = 0, ih = 0;

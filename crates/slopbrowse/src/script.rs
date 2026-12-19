@@ -12,6 +12,7 @@ use slop_layout::ScrollOffset;
 use slop_net::{Client, Request, RequestOptions};
 use slop_url::Url;
 use std::cell::{Cell, Ref, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -3344,6 +3345,21 @@ impl State {
                         }
                         true
                     });
+                } else if let Some(dom) = dom
+                    && cache.len() <= 4096
+                    && roots.len() <= 512
+                {
+                    let root_set: HashSet<NodeId> = roots.iter().map(|&r| r & !slop_style::SHALLOW_ROOT).collect();
+                    cache.retain(|&id, _| {
+                        let mut cur = Some(id);
+                        while let Some(n) = cur {
+                            if root_set.contains(&n) {
+                                return false;
+                            }
+                            cur = dom.parent(n);
+                        }
+                        true
+                    });
                 } else {
                     cache.clear();
                 }
@@ -6279,31 +6295,46 @@ impl State {
             let t_path = Instant::now();
             let containers = self.container_sizes.borrow();
             let last_ref = self.last_styles.borrow();
-            let last_valid = if !matches!(*self.style_dirty.borrow(), StyleDirty::Clean) {
-                None
-            } else {
-                last_ref.as_ref()
-            };
+            let dirty_ref = self.style_dirty.borrow();
             let styled = slop_css::selector::with_match_context(target, is_xml, || {
                 let cache_ref = self.styles.borrow();
                 with_page_style_env(fonts, || {
                     prepared.style_element_path(&dom, id, &containers, |n| {
-                        cache_ref
-                            .get(&n)
-                            .cloned()
-                            .or_else(|| last_valid.and_then(|m| m.get(n)).and_then(|s| s.clone()))
+                        if let Some(s) = cache_ref.get(&n) {
+                            return Some(s.clone());
+                        }
+                        let m = last_ref.as_ref()?;
+                        match &*dirty_ref {
+                            StyleDirty::Clean => m.get(n).and_then(|s| s.clone()),
+                            StyleDirty::Subtrees(roots) => {
+                                let mut cur = Some(n);
+                                while let Some(a) = cur {
+                                    if roots_contain(roots, a) {
+                                        return None;
+                                    }
+                                    cur = dom.parent(a);
+                                }
+                                m.get(n).and_then(|s| s.clone())
+                            }
+                            StyleDirty::Full => None,
+                        }
                     })
                 })
             });
+            drop(dirty_ref);
             drop(last_ref);
             drop(containers);
             drop(anims_guard);
             self.miss_time.set(self.miss_time.get() + t_path.elapsed());
             if debug_restyle() {
+                let dirty_desc = match &*self.style_dirty.borrow() {
+                    StyleDirty::Clean => "clean".to_string(),
+                    StyleDirty::Subtrees(r) => format!("subtrees {}", r.len()),
+                    StyleDirty::Full => format!("full from {}", self.full_reason.get()),
+                };
                 eprintln!(
-                    "[restyle] gcs miss full=false dirty_full={} from {} ({} styled) in {:.2} ms",
-                    matches!(*self.style_dirty.borrow(), StyleDirty::Full),
-                    self.full_reason.get(),
+                    "[restyle] gcs miss full=false dirty={} ({} styled) in {:.2} ms",
+                    dirty_desc,
                     styled.len(),
                     started.elapsed().as_secs_f64() * 1000.0
                 );
@@ -6406,6 +6437,822 @@ impl State {
             }
         }
         res
+    }
+
+    /// Fast style lookup for observer geometry walks: reads directly from
+    /// `last_styles` when styles and animations are clean, avoiding per-call
+    /// CSSOM property string serialization and `style_element_path` misses.
+    fn style_fast_for_observer(&self, id: NodeId) -> Option<Rc<slop_style::ComputedStyle>> {
+        let dirty_clean = matches!(*self.style_dirty.borrow(), StyleDirty::Clean);
+        let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|a| {
+            self.headless_anim_version.get() != self.main_version.get()
+                || self.headless_anim_now.get() != a.now.to_bits()
+        });
+        if dirty_clean && !anims_stale {
+            if let Some(s) = self.last_styles.borrow().as_ref().and_then(|m| m.get(id)).and_then(|s| s.as_ref()) {
+                return Some(s.clone());
+            }
+        }
+        self.computed_style_with(id, None, false)
+    }
+
+    /// Check whether a box-less main-document element is rendered with
+    /// `display: contents` without triggering `style_element_path` misses for
+    /// descendants of `display: none` subtrees.
+    fn is_rendered_display_contents(&self, id: NodeId) -> bool {
+        let anims_stale = self.headless_animations.borrow().as_ref().is_some_and(|a| {
+            self.headless_anim_version.get() != self.main_version.get()
+                || self.headless_anim_now.get() != a.now.to_bits()
+        });
+        if !anims_stale {
+            let dirty_ref = self.style_dirty.borrow();
+            let last_ref = self.last_styles.borrow();
+            if let Some(styles) = last_ref.as_ref() {
+                match &*dirty_ref {
+                    StyleDirty::Clean => {
+                        if id < styles.len() {
+                            return styles[id]
+                                .as_ref()
+                                .is_some_and(|s| s.display == slop_style::Display::Contents);
+                        }
+                    }
+                    StyleDirty::Subtrees(roots) => {
+                        let dom = self.dom.borrow();
+                        let mut cur = Some(id);
+                        let mut hit_dirty = false;
+                        while let Some(n) = cur {
+                            if roots_contain(roots, n) {
+                                hit_dirty = true;
+                                break;
+                            }
+                            cur = dom.parent(n);
+                        }
+                        if !hit_dirty && id < styles.len() {
+                            return styles[id]
+                                .as_ref()
+                                .is_some_and(|s| s.display == slop_style::Display::Contents);
+                        }
+                    }
+                    StyleDirty::Full => {}
+                }
+            }
+        }
+        // Walk flat-tree ancestors top-down so any `display: none` ancestor
+        // hits `last_styles` / `self.styles` first and short-circuits without
+        // styling skipped descendants.
+        let mut chain: Vec<NodeId> = Vec::with_capacity(16);
+        {
+            let dom = self.dom.borrow();
+            let mut cur = Some(id);
+            let mut guard = 0;
+            while let Some(n) = cur {
+                if guard >= 512 {
+                    break;
+                }
+                guard += 1;
+                if dom.element(n).is_some() {
+                    chain.push(n);
+                }
+                cur = dom.flat_parent(n);
+            }
+        }
+        let mut self_contents = false;
+        for &n in chain.iter().rev() {
+            let Some(s) = self.computed_style_with(n, None, false) else {
+                return false;
+            };
+            if s.display == slop_style::Display::None {
+                return false;
+            }
+            if n == id {
+                self_contents = s.display == slop_style::Display::Contents;
+            }
+        }
+        self_contents
+    }
+
+    fn ensure_transformed_bounds_map(&self) {
+        if self.transformed_bounds.borrow().is_some() {
+            return;
+        }
+        let mut out = HashMap::new();
+        let mut index = |boxes: &[slop_layout::LinkArea], links: &[slop_layout::LinkArea], fixed: bool, sx: f32| {
+            for b in boxes.iter().chain(links) {
+                if b.transform.is_some() && (fixed || !b.fragment) {
+                    out.entry(b.node).or_insert_with(|| {
+                        let [x, y, w, h] = b.transformed_border_box();
+                        ([x + sx, y, w, h], fixed)
+                    });
+                }
+            }
+        };
+        let own = self.hit_layout.borrow();
+        let remote = self.renderer_hit_layout.borrow();
+        if !self.geometry_own.get() && let Some((_, layout)) = remote.as_ref() {
+            index(&layout.boxes, &layout.links, false, layout.scroll_x);
+            index(&layout.fixed_boxes, &layout.fixed_links, true, layout.scroll_x);
+        } else if let Some(layout) = own.as_ref() {
+            index(&layout.boxes, &layout.links, false, layout.scroll_x);
+            index(&layout.fixed_boxes, &layout.fixed_links, true, layout.scroll_x);
+        }
+        *self.transformed_bounds.borrow_mut() = Some(out);
+    }
+
+    /// Document-space border box for a main-document element, matching
+    /// `host.boundingRect(id) || host.rect(id)` (returns `(rect, relaid_out)`).
+    fn main_doc_box_for_observer(&self, id: NodeId, elem_scroll_dirty: bool) -> (Option<[f32; 4]>, bool) {
+        let mut relaid_out = false;
+        if !self.geometry_fresh.get() {
+            self.ensure_geometry_of(id);
+            if self.geometry_fresh.get() {
+                relaid_out = true;
+            }
+        }
+        self.ensure_transformed_bounds_map();
+        let mut tb_entry = self.transformed_bounds.borrow().as_ref().and_then(|m| m.get(&id).copied());
+        if tb_entry.is_some() && elem_scroll_dirty {
+            let needs_relayout = {
+                let (now, laid) = (self.element_scroll.borrow(), self.geometry_element_scroll.borrow());
+                if *now != *laid {
+                    let dom = self.dom.borrow();
+                    let mut n = id;
+                    let mut scrolled = false;
+                    while let Some(p) = dom.flat_parent(n).filter(|&p| p != Document::ROOT) {
+                        if now.get(&p).copied().unwrap_or_default() != laid.get(&p).copied().unwrap_or_default() {
+                            scrolled = true;
+                            break;
+                        }
+                        n = p;
+                    }
+                    scrolled
+                } else {
+                    false
+                }
+            };
+            if needs_relayout {
+                self.geometry_fresh.set(false);
+                self.layout_struct_dirty.set(true);
+                self.ensure_geometry_inner(false, true);
+                relaid_out = true;
+                self.ensure_transformed_bounds_map();
+                tb_entry = self.transformed_bounds.borrow().as_ref().and_then(|m| m.get(&id).copied());
+            }
+        }
+        if let Some(([x, y, w, h], fixed)) = tb_entry {
+            let found = if fixed {
+                [x, y + self.scroll.get(), w, h]
+            } else {
+                let [sx, sy] = self.page_scroll();
+                let (sdx, sdy) = if !self.geometry_own.get()
+                    && let Some((_, h)) = self.renderer_hit_layout.borrow().as_ref()
+                {
+                    h.sticky_offset_for_node(id, sx, sy)
+                } else if let Some(l) = self.hit_layout.borrow().as_ref() {
+                    l.sticky_offset_for_node(id, sx, sy)
+                } else {
+                    (0.0, 0.0)
+                };
+                [x + sdx, y + sdy, w, h]
+            };
+            return (Some(found), relaid_out);
+        }
+        let mut rect = self.geometry.borrow().get(&id).copied();
+        let mut relayout = false;
+        if elem_scroll_dirty && let Some(r) = rect.as_mut() {
+            let mut chain: Vec<(NodeId, Option<(NodeId, f32, f32)>)> = Vec::new();
+            let mut any_scrolled = false;
+            {
+                let (now, laid) = (self.element_scroll.borrow(), self.geometry_element_scroll.borrow());
+                if *now != *laid {
+                    let dom = self.dom.borrow();
+                    let mut n = id;
+                    while let Some(p) = dom.flat_parent(n).filter(|&p| p != Document::ROOT) {
+                        let (to, from) = (now.get(&p).copied().unwrap_or_default(), laid.get(&p).copied().unwrap_or_default());
+                        let delta = if to != from {
+                            any_scrolled = true;
+                            Some((p, to.x - from.x, to.y - from.y))
+                        } else {
+                            None
+                        };
+                        chain.push((n, delta));
+                        n = p;
+                    }
+                }
+            }
+            if any_scrolled {
+                let has_last_styles = self.last_styles.borrow().is_some();
+                let mut sticky_node: Option<NodeId> = None;
+                let mut multi_sticky = false;
+                for &(n, delta) in &chain {
+                    let is_sticky = if has_last_styles {
+                        self.last_styles
+                            .borrow()
+                            .as_ref()
+                            .and_then(|m| m.get(n).cloned().flatten())
+                            .is_some_and(|s| s.position == slop_style::Position::Sticky)
+                    } else {
+                        self.computed_style_with(n, None, false)
+                            .is_some_and(|s| s.position == slop_style::Position::Sticky)
+                    };
+                    if is_sticky {
+                        if sticky_node.is_some() {
+                            multi_sticky = true;
+                        } else {
+                            sticky_node = Some(n);
+                        }
+                    }
+                    if let Some((p, dx, dy)) = delta {
+                        let p_rtl = if has_last_styles {
+                            self.last_styles
+                                .borrow()
+                                .as_ref()
+                                .and_then(|m| m.get(p).cloned().flatten())
+                                .is_some_and(|s| s.direction.is_rtl())
+                        } else {
+                            self.computed_style_with(p, None, false)
+                                .is_some_and(|s| s.direction.is_rtl())
+                        };
+                        let phys_dx = if p_rtl { -dx } else { dx };
+                        let dom = self.dom.borrow();
+                        let styles = self.last_styles.borrow();
+                        let style = |k: NodeId| styles.as_ref().and_then(|m| m.get(k).cloned().flatten());
+                        if styles.is_none() || crate::snap::scrolls_with(&dom, &style, id, Some(p)) {
+                            if let Some(sn) = sticky_node {
+                                let inner_sticky = if multi_sticky {
+                                    None
+                                } else if !self.geometry_own.get() {
+                                    self.renderer_hit_layout
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|(_, h)| h.inner_stickies.get(&(p, sn)).copied())
+                                        .or_else(|| self.hit_layout.borrow().as_ref().and_then(|l| l.inner_stickies.get(&(p, sn)).copied()))
+                                } else {
+                                    self.hit_layout
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|l| l.inner_stickies.get(&(p, sn)).copied())
+                                };
+                                if let Some(is) = inner_sticky {
+                                    let (ddx, ddy) = is.scroll_delta(phys_dx, dy);
+                                    r[0] += ddx;
+                                    r[1] += ddy;
+                                } else {
+                                    relayout = true;
+                                    break;
+                                }
+                            } else {
+                                r[0] -= phys_dx;
+                                r[1] -= dy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if relayout {
+            self.geometry_fresh.set(false);
+            self.layout_struct_dirty.set(true);
+            self.ensure_geometry_inner(false, true);
+            relaid_out = true;
+            rect = self.geometry.borrow().get(&id).copied();
+        }
+        if let Some(r) = rect.as_mut() {
+            let [sx, sy] = self.page_scroll();
+            let (sdx, sdy) = if !self.geometry_own.get()
+                && let Some((_, h)) = self.renderer_hit_layout.borrow().as_ref()
+            {
+                h.sticky_offset_for_node(id, sx, sy)
+            } else if let Some(l) = self.hit_layout.borrow().as_ref() {
+                l.sticky_offset_for_node(id, sx, sy)
+            } else {
+                (0.0, 0.0)
+            };
+            r[0] += sdx;
+            r[1] += sdy;
+        }
+        (rect, relaid_out)
+    }
+
+    /// Native batch IntersectionObserver evaluation for same-document
+    /// main-document targets with per-batch ancestor clip and containing-block
+    /// memoization. Returns `Err(())` if a shadow root uses manual slot
+    /// assignment so JS can fall back to the general path.
+    #[allow(clippy::too_many_arguments)]
+    fn intersect_batch(
+        &self,
+        root_id: Option<NodeId>,
+        rr: [f64; 4],
+        scroll_margin: Option<[(f64, bool); 4]>,
+        target_ids: &[Option<NodeId>],
+        thresholds: &[f64],
+        prev_indices: &[i32],
+        prev_intersectings: &[bool],
+        only_changed: bool,
+    ) -> Result<Vec<f64>, ()> {
+        #[derive(Clone, Copy)]
+        enum AncClip {
+            Unreached,
+            Empty,
+            Clip { x1: f64, y1: f64, x2: f64, y2: f64 },
+        }
+        #[inline]
+        fn intersect_rects(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+            if a[2] < 0.0 || a[3] < 0.0 || b[2] < 0.0 || b[3] < 0.0 {
+                return None;
+            }
+            let x1 = a[0].max(b[0]);
+            let y1 = a[1].max(b[1]);
+            let x2 = (a[0] + a[2]).min(b[0] + b[2]);
+            let y2 = (a[1] + a[3]).min(b[1] + b[3]);
+            if x2 < x1 || y2 < y1 {
+                return None;
+            }
+            Some([x1, y1, x2 - x1, y2 - y1])
+        }
+        #[inline]
+        fn expand_rect_by_margin(rect: [f64; 4], m: [(f64, bool); 4]) -> [f64; 4] {
+            let [bx, by, bw, bh] = rect;
+            let mt = if m[0].1 { m[0].0 / 100.0 * bh } else { m[0].0 };
+            let mr = if m[1].1 { m[1].0 / 100.0 * bw } else { m[1].0 };
+            let mb = if m[2].1 { m[2].0 / 100.0 * bh } else { m[2].0 };
+            let ml = if m[3].1 { m[3].0 / 100.0 * bw } else { m[3].0 };
+            let mut w = bw + ml + mr;
+            let mut h = bh + mt + mb;
+            if w < 0.0 && w > -1e-6 {
+                w = 0.0;
+            }
+            if h < 0.0 && h > -1e-6 {
+                h = 0.0;
+            }
+            [bx - ml, by - mt, w, h]
+        }
+        #[inline]
+        fn apply_clip_path_inset(s: &slop_style::ComputedStyle, base: [f64; 4], inter: Option<[f64; 4]>) -> Option<[f64; 4]> {
+            let inter = inter?;
+            let Some(slop_style::ClipShape::Inset { edges, .. }) = &s.clip_shape else {
+                return Some(inter);
+            };
+            let t = f64::from(edges[0].resolve(base[3] as f32));
+            let r = f64::from(edges[1].resolve(base[2] as f32));
+            let b = f64::from(edges[2].resolve(base[3] as f32));
+            let l = f64::from(edges[3].resolve(base[2] as f32));
+            let clip = [base[0] + l, base[1] + t, (base[2] - l - r).max(0.0), (base[3] - t - b).max(0.0)];
+            intersect_rects(inter, clip)
+        }
+        #[inline]
+        fn is_fixed_cb(s: &slop_style::ComputedStyle) -> bool {
+            s.transform_prop_ops.is_some()
+                || s.filter.is_some()
+                || s.filter_text.as_deref().is_some_and(|t| t != "none")
+                || s.backdrop_filter.is_some()
+                || s.backdrop_filter_text.as_deref().is_some_and(|t| t != "none")
+                || s.perspective.is_some()
+                || s.contain_paint
+                || s.contain_layout
+                || s.content_hidden
+                || s.content_auto
+                || s.will_change_cb
+        }
+
+        // Refresh fixed boxes once if scroll moved since layout (mirrors `host.rect`).
+        {
+            let cur_scroll = self.scroll.get();
+            if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
+                if let Some(layout) = self.hit_layout.borrow().as_ref() {
+                    if !layout.fixed_boxes.is_empty() || !layout.fixed_links.is_empty() {
+                        *self.geometry.borrow_mut() = element_boxes(layout, cur_scroll);
+                        self.layout_scroll.set(cur_scroll);
+                    }
+                }
+            }
+        }
+        // Check root snap scroll once (mirrors `host.scroll()`).
+        if !self.geometry_fresh.get() {
+            let root_snaps = {
+                let dom = self.dom.borrow();
+                dom.document_element()
+            }
+            .and_then(|r| self.computed_style_in(r, None))
+            .is_some_and(|s| s.snap.axes != 0);
+            if root_snaps {
+                self.ensure_geometry();
+            }
+        }
+
+        let mut elem_scroll_dirty = *self.element_scroll.borrow() != *self.geometry_element_scroll.borrow();
+        let mut rect_cache: HashMap<NodeId, Option<[f64; 4]>> = HashMap::new();
+        let mut style_cache: HashMap<NodeId, Option<Rc<slop_style::ComputedStyle>>> = HashMap::new();
+        let mut flat_parent_cache: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        let mut fixed_cb_cache: HashMap<NodeId, bool> = HashMap::new();
+        let mut cb_parent_cache: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        let mut anc_clip_cache: HashMap<NodeId, AncClip> = HashMap::new();
+
+        let get_style = |id: NodeId, style_cache: &mut HashMap<NodeId, Option<Rc<slop_style::ComputedStyle>>>| -> Option<Rc<slop_style::ComputedStyle>> {
+            if let Some(s) = style_cache.get(&id) {
+                return s.clone();
+            }
+            let s = self.style_fast_for_observer(id);
+            style_cache.insert(id, s.clone());
+            s
+        };
+
+        let get_flat_parent_el = |id: NodeId, fp_cache: &mut HashMap<NodeId, Option<NodeId>>| -> Result<Option<NodeId>, ()> {
+            if let Some(&hit) = fp_cache.get(&id) {
+                return Ok(hit);
+            }
+            let dom = self.dom.borrow();
+            if !dom.is_shadow_root(id) {
+                if let Some(p) = dom.parent(id) {
+                    if let Some(sr) = dom.shadow_root(p) {
+                        if dom
+                            .shadow_root_init(sr)
+                            .is_some_and(|i| i.slot_assignment == slop_html::SlotAssignmentMode::Manual)
+                        {
+                            return Err(());
+                        }
+                    }
+                }
+            }
+            let res = dom.flat_parent(id).filter(|&p| dom.element(p).is_some());
+            fp_cache.insert(id, res);
+            Ok(res)
+        };
+
+        let get_obs_rect = |id: NodeId,
+                            elem_scroll_dirty: &mut bool,
+                            rect_cache: &mut HashMap<NodeId, Option<[f64; 4]>>,
+                            style_cache: &mut HashMap<NodeId, Option<Rc<slop_style::ComputedStyle>>>,
+                            anc_clip_cache: &mut HashMap<NodeId, AncClip>|
+         -> Option<[f64; 4]> {
+            if let Some(&hit) = rect_cache.get(&id) {
+                return hit;
+            }
+            let (mut r, relaid) = self.main_doc_box_for_observer(id, *elem_scroll_dirty);
+            if relaid {
+                *elem_scroll_dirty = *self.element_scroll.borrow() != *self.geometry_element_scroll.borrow();
+                rect_cache.clear();
+                style_cache.clear();
+                anc_clip_cache.clear();
+            }
+            if r.is_none() && self.is_rendered_display_contents(id) {
+                let mut cur = self.dom.borrow().parent(id);
+                while let Some(anc) = cur {
+                    if self.dom.borrow().element(anc).is_none() {
+                        break;
+                    }
+                    let (ar, relaid2) = self.main_doc_box_for_observer(anc, *elem_scroll_dirty);
+                    if relaid2 {
+                        *elem_scroll_dirty = *self.element_scroll.borrow() != *self.geometry_element_scroll.borrow();
+                        rect_cache.clear();
+                        style_cache.clear();
+                        anc_clip_cache.clear();
+                    }
+                    if let Some(ab) = ar
+                        && (ab[2] > 0.0 || ab[3] > 0.0)
+                    {
+                        r = Some(ab);
+                        break;
+                    }
+                    cur = self.dom.borrow().parent(anc);
+                }
+            }
+            let out = r.map(|b| {
+                let [sx, sy] = self.page_scroll();
+                [f64::from(b[0] - sx), f64::from(b[1] - sy), f64::from(b[2]), f64::from(b[3])]
+            });
+            rect_cache.insert(id, out);
+            out
+        };
+
+        let get_cb_parent = |id: NodeId,
+                             fp_cache: &mut HashMap<NodeId, Option<NodeId>>,
+                             style_cache: &mut HashMap<NodeId, Option<Rc<slop_style::ComputedStyle>>>,
+                             fixed_cb_cache: &mut HashMap<NodeId, bool>,
+                             cb_cache: &mut HashMap<NodeId, Option<NodeId>>|
+         -> Result<Option<NodeId>, ()> {
+            if let Some(&hit) = cb_cache.get(&id) {
+                return Ok(hit);
+            }
+            let pos = get_style(id, style_cache)
+                .map_or(slop_style::Position::Static, |s| s.position);
+            let res = match pos {
+                slop_style::Position::Fixed => {
+                    let mut cur = get_flat_parent_el(id, fp_cache)?;
+                    let mut found = None;
+                    let mut guard = 0;
+                    while let Some(p) = cur {
+                        if guard >= 512 {
+                            break;
+                        }
+                        guard += 1;
+                        let is_fcb = if let Some(&v) = fixed_cb_cache.get(&p) {
+                            v
+                        } else {
+                            let v = get_style(p, style_cache).is_some_and(|s| is_fixed_cb(&s));
+                            fixed_cb_cache.insert(p, v);
+                            v
+                        };
+                        if is_fcb {
+                            found = Some(p);
+                            break;
+                        }
+                        cur = get_flat_parent_el(p, fp_cache)?;
+                    }
+                    found
+                }
+                slop_style::Position::Absolute => {
+                    let mut cur = get_flat_parent_el(id, fp_cache)?;
+                    let mut found = None;
+                    let mut guard = 0;
+                    while let Some(p) = cur {
+                        if guard >= 512 {
+                            break;
+                        }
+                        guard += 1;
+                        let st = get_style(p, style_cache);
+                        let non_static = st.as_ref().is_some_and(|s| s.position != slop_style::Position::Static);
+                        let is_fcb = if non_static {
+                            false
+                        } else if let Some(&v) = fixed_cb_cache.get(&p) {
+                            v
+                        } else {
+                            let v = st.as_ref().is_some_and(|s| is_fixed_cb(s));
+                            fixed_cb_cache.insert(p, v);
+                            v
+                        };
+                        if non_static || is_fcb {
+                            found = Some(p);
+                            break;
+                        }
+                        cur = get_flat_parent_el(p, fp_cache)?;
+                    }
+                    found
+                }
+                _ => get_flat_parent_el(id, fp_cache)?,
+            };
+            cb_cache.insert(id, res);
+            Ok(res)
+        };
+
+        let mut out: Vec<f64> = Vec::new();
+        let mut chain: Vec<NodeId> = Vec::with_capacity(32);
+
+        for (i, &opt_tid) in target_ids.iter().enumerate() {
+            let target_rect = match opt_tid {
+                Some(tid) if State::in_main_doc(&self.dom.borrow(), tid) => {
+                    get_obs_rect(tid, &mut elem_scroll_dirty, &mut rect_cache, &mut style_cache, &mut anc_clip_cache)
+                }
+                _ => None,
+            };
+            let mut bx = 0.0;
+            let mut by = 0.0;
+            let mut bw = 0.0;
+            let mut bh = 0.0;
+            let mut ix = 0.0;
+            let mut iy = 0.0;
+            let mut iw = 0.0;
+            let mut ih = 0.0;
+            let mut ratio = 0.0;
+            let mut geom_hit = false;
+
+            if let (Some(tid), Some(tr)) = (opt_tid, target_rect) {
+                bx = tr[0];
+                by = tr[1];
+                bw = tr[2];
+                bh = tr[3];
+                let outside = bx + bw < rr[0] || by + bh < rr[1] || bx > rr[0] + rr[2] || by > rr[1] + rr[3];
+                if !outside && root_id != Some(tid) {
+                    let mut inter = Some(tr);
+                    if let Some(ts) = get_style(tid, &mut style_cache) {
+                        inter = apply_clip_path_inset(&ts, tr, inter);
+                    }
+                    let first_parent = get_cb_parent(
+                        tid,
+                        &mut flat_parent_cache,
+                        &mut style_cache,
+                        &mut fixed_cb_cache,
+                        &mut cb_parent_cache,
+                    )?;
+                    let anc_clip = match first_parent {
+                        None => {
+                            if root_id.is_none() {
+                                AncClip::Clip {
+                                    x1: f64::NEG_INFINITY,
+                                    y1: f64::NEG_INFINITY,
+                                    x2: f64::INFINITY,
+                                    y2: f64::INFINITY,
+                                }
+                            } else {
+                                AncClip::Unreached
+                            }
+                        }
+                        Some(p0) => {
+                            if root_id == Some(p0) {
+                                AncClip::Clip {
+                                    x1: f64::NEG_INFINITY,
+                                    y1: f64::NEG_INFINITY,
+                                    x2: f64::INFINITY,
+                                    y2: f64::INFINITY,
+                                }
+                            } else if let Some(&cached) = anc_clip_cache.get(&p0) {
+                                cached
+                            } else {
+                                chain.clear();
+                                let mut cur = Some(p0);
+                                let mut base = AncClip::Unreached;
+                                let mut guard = 0;
+                                while let Some(node) = cur {
+                                    if guard >= 512 {
+                                        base = AncClip::Unreached;
+                                        break;
+                                    }
+                                    guard += 1;
+                                    if root_id == Some(node) {
+                                        base = AncClip::Clip {
+                                            x1: f64::NEG_INFINITY,
+                                            y1: f64::NEG_INFINITY,
+                                            x2: f64::INFINITY,
+                                            y2: f64::INFINITY,
+                                        };
+                                        break;
+                                    }
+                                    if let Some(&cached) = anc_clip_cache.get(&node) {
+                                        base = cached;
+                                        break;
+                                    }
+                                    chain.push(node);
+                                    let next = get_cb_parent(
+                                        node,
+                                        &mut flat_parent_cache,
+                                        &mut style_cache,
+                                        &mut fixed_cb_cache,
+                                        &mut cb_parent_cache,
+                                    )?;
+                                    match next {
+                                        None => {
+                                            base = if root_id.is_none() {
+                                                AncClip::Clip {
+                                                    x1: f64::NEG_INFINITY,
+                                                    y1: f64::NEG_INFINITY,
+                                                    x2: f64::INFINITY,
+                                                    y2: f64::INFINITY,
+                                                }
+                                            } else {
+                                                AncClip::Unreached
+                                            };
+                                            break;
+                                        }
+                                        Some(np) => cur = Some(np),
+                                    }
+                                }
+                                let mut acc = base;
+                                for &u in chain.iter().rev() {
+                                    if let AncClip::Clip { x1, y1, x2, y2 } = acc {
+                                        if let Some(us) = get_style(u, &mut style_cache) {
+                                            let scroll_x = matches!(us.overflow_x, 1 | 3 | 4);
+                                            let scroll_y = matches!(us.overflow_y, 1 | 3 | 4);
+                                            let clip_x = scroll_x || us.overflow_x == 2;
+                                            let clip_y = scroll_y || us.overflow_y == 2;
+                                            if clip_x || clip_y {
+                                                let pbr = get_obs_rect(
+                                                    u,
+                                                    &mut elem_scroll_dirty,
+                                                    &mut rect_cache,
+                                                    &mut style_cache,
+                                                    &mut anc_clip_cache,
+                                                );
+                                                if let Some(pbr) = pbr {
+                                                    let [bt, br, bb, bl] = us.border_width;
+                                                    let pad = [
+                                                        pbr[0] + f64::from(bl),
+                                                        pbr[1] + f64::from(bt),
+                                                        (pbr[2] - f64::from(bl + br)).max(0.0),
+                                                        (pbr[3] - f64::from(bt + bb)).max(0.0),
+                                                    ];
+                                                    let mut clip = apply_clip_path_inset(&us, pbr, Some(pad));
+                                                    if let (Some(c), Some(sm)) = (clip, scroll_margin)
+                                                        && (scroll_x || scroll_y)
+                                                    {
+                                                        clip = Some(expand_rect_by_margin(c, sm));
+                                                    }
+                                                    if let Some(c) = clip {
+                                                        let nx1 = if clip_x { x1.max(c[0]) } else { x1 };
+                                                        let nx2 = if clip_x { x2.min(c[0] + c[2]) } else { x2 };
+                                                        let ny1 = if clip_y { y1.max(c[1]) } else { y1 };
+                                                        let ny2 = if clip_y { y2.min(c[1] + c[3]) } else { y2 };
+                                                        acc = if nx2 < nx1 || ny2 < ny1 {
+                                                            AncClip::Empty
+                                                        } else {
+                                                            AncClip::Clip { x1: nx1, y1: ny1, x2: nx2, y2: ny2 }
+                                                        };
+                                                    } else {
+                                                        acc = AncClip::Empty;
+                                                    }
+                                                } else {
+                                                    acc = AncClip::Empty;
+                                                }
+                                            } else if let Some(slop_style::ClipShape::Inset { edges, .. }) = &us.clip_shape {
+                                                if let Some(pbr) = get_obs_rect(
+                                                    u,
+                                                    &mut elem_scroll_dirty,
+                                                    &mut rect_cache,
+                                                    &mut style_cache,
+                                                    &mut anc_clip_cache,
+                                                ) {
+                                                    let t = f64::from(edges[0].resolve(pbr[3] as f32));
+                                                    let r = f64::from(edges[1].resolve(pbr[2] as f32));
+                                                    let b = f64::from(edges[2].resolve(pbr[3] as f32));
+                                                    let l = f64::from(edges[3].resolve(pbr[2] as f32));
+                                                    let cx1 = pbr[0] + l;
+                                                    let cy1 = pbr[1] + t;
+                                                    let cw = (pbr[2] - l - r).max(0.0);
+                                                    let ch = (pbr[3] - t - b).max(0.0);
+                                                    let nx1 = x1.max(cx1);
+                                                    let nx2 = x2.min(cx1 + cw);
+                                                    let ny1 = y1.max(cy1);
+                                                    let ny2 = y2.min(cy1 + ch);
+                                                    acc = if nx2 < nx1 || ny2 < ny1 {
+                                                        AncClip::Empty
+                                                    } else {
+                                                        AncClip::Clip { x1: nx1, y1: ny1, x2: nx2, y2: ny2 }
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
+                                    anc_clip_cache.insert(u, acc);
+                                }
+                                acc
+                            }
+                        }
+                    };
+                    if let (Some(ir), AncClip::Clip { x1, y1, x2, y2 }) = (inter, anc_clip) {
+                        let fx1 = ir[0].max(x1);
+                        let fx2 = (ir[0] + ir[2]).min(x2);
+                        let fy1 = ir[1].max(y1);
+                        let fy2 = (ir[1] + ir[3]).min(y2);
+                        if fx2 >= fx1 && fy2 >= fy1 {
+                            if let Some(final_r) = intersect_rects([fx1, fy1, fx2 - fx1, fy2 - fy1], rr) {
+                                geom_hit = true;
+                                ix = final_r[0];
+                                iy = final_r[1];
+                                iw = final_r[2];
+                                ih = final_r[3];
+                                let area = bw * bh;
+                                if area > 0.0 {
+                                    if iw == 0.0 || ih == 0.0 {
+                                        ratio = 0.0;
+                                    } else {
+                                        let eps_w = 1e-4 * bw.max(1.0);
+                                        let eps_h = 1e-4 * bh.max(1.0);
+                                        ratio = if (iw - bw).abs() <= eps_w && (ih - bh).abs() <= eps_h {
+                                            1.0
+                                        } else {
+                                            ((iw * ih) / area).min(1.0)
+                                        };
+                                    }
+                                } else {
+                                    ratio = 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut index: i32 = 0;
+            if geom_hit {
+                for (ti, &th) in thresholds.iter().enumerate() {
+                    if th == 0.0 || ratio >= th {
+                        index = (ti + 1) as i32;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                ix = 0.0;
+                iy = 0.0;
+                iw = 0.0;
+                ih = 0.0;
+                ratio = 0.0;
+            }
+            let is_intersecting = index > 0;
+            if only_changed && index == prev_indices[i] && is_intersecting == prev_intersectings[i] {
+                continue;
+            }
+            out.push(i as f64);
+            out.push(if target_rect.is_some() { 1.0 } else { 0.0 });
+            out.push(bx);
+            out.push(by);
+            out.push(bw);
+            out.push(bh);
+            out.push(ix);
+            out.push(iy);
+            out.push(iw);
+            out.push(ih);
+            out.push(ratio);
+            out.push(f64::from(index));
+        }
+        Ok(out)
     }
 
     /// Runs a network request, counting the time as waiting.
@@ -17837,7 +18684,10 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                 cur = dom.flat_parent(a);
             }
         }
-        for &(a, _) in &chain {
+        // Walk top-down (root -> id) so a `display: none` ancestor hits
+        // `last_styles` in O(1) and short-circuits without triggering
+        // `style_element_path` misses on skipped descendants.
+        for &(a, _) in chain.iter().rev() {
             if st.computed_style_with(a, None, false).is_none_or(|s| s.display == slop_style::Display::None) {
                 return Ok(Value::Bool(false));
             }
@@ -18232,6 +19082,70 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             Value::Number(cx_left.into()), Value::Number(cy_top.into()),
             Value::Number(cx_right.into()), Value::Number(cy_bottom.into()),
         ]))
+    });
+    native!("intersectBatch", 11, |rt, st, args| {
+        let root_id = args.first().and_then(Value::as_number).map(|n| n as NodeId);
+        let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
+            args.get(1).and_then(Value::as_number),
+            args.get(2).and_then(Value::as_number),
+            args.get(3).and_then(Value::as_number),
+            args.get(4).and_then(Value::as_number),
+        ) else {
+            return Ok(Value::Undefined);
+        };
+        let scroll_margin = match args.get(5) {
+            Some(v) if !v.is_nullish() => {
+                let mut m = [(0.0f64, false); 4];
+                for j in 0..4u32 {
+                    let val = rt.get_index(v, j * 2).ok().and_then(|x| x.as_number()).unwrap_or(0.0);
+                    let pct = rt.get_index(v, j * 2 + 1).ok().is_some_and(|x| rt.to_bool(&x));
+                    m[j as usize] = (val, pct);
+                }
+                Some(m)
+            }
+            _ => None,
+        };
+        let Some(tids_val) = args.get(6) else { return Ok(Value::Undefined) };
+        let Some(th_val) = args.get(7) else { return Ok(Value::Undefined) };
+        let Some(pi_val) = args.get(8) else { return Ok(Value::Undefined) };
+        let Some(pis_val) = args.get(9) else { return Ok(Value::Undefined) };
+        let only_changed = args.get(10).is_some_and(|v| rt.to_bool(v));
+
+        let n = rt.array_length(tids_val) as u32;
+        if n == 0 {
+            return Ok(Value::Null);
+        }
+        let mut target_ids: Vec<Option<NodeId>> = Vec::with_capacity(n as usize);
+        let mut prev_indices: Vec<i32> = Vec::with_capacity(n as usize);
+        let mut prev_intersectings: Vec<bool> = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let tid = rt.get_index(tids_val, i).ok().and_then(|v| v.as_number());
+            target_ids.push(tid.filter(|&x| x >= 0.0).map(|x| x as NodeId));
+            let pi = rt.get_index(pi_val, i).ok().and_then(|v| v.as_number()).unwrap_or(-1.0) as i32;
+            prev_indices.push(pi);
+            let pis = rt.get_index(pis_val, i).ok().is_some_and(|v| rt.to_bool(&v));
+            prev_intersectings.push(pis);
+        }
+        let tlen = rt.array_length(th_val) as u32;
+        let mut thresholds: Vec<f64> = Vec::with_capacity(tlen as usize);
+        for i in 0..tlen {
+            thresholds.push(rt.get_index(th_val, i).ok().and_then(|v| v.as_number()).unwrap_or(0.0));
+        }
+
+        match st.intersect_batch(
+            root_id,
+            [rx, ry, rw, rh],
+            scroll_margin,
+            &target_ids,
+            &thresholds,
+            &prev_indices,
+            &prev_intersectings,
+            only_changed,
+        ) {
+            Ok(out) if out.is_empty() => Ok(Value::Null),
+            Ok(out) => Ok(rt.new_array(out.into_iter().map(Value::Number).collect())),
+            Err(()) => Ok(Value::Undefined),
+        }
     });
     native!("currentCSSZoom", 1, |_rt, st, args| {
         let id = args.first().and_then(Value::as_number).map(|n| n as NodeId);
@@ -30772,6 +31686,80 @@ mod tests {
         assert!(
             matches!(*h.state.style_dirty.borrow(), StyleDirty::Subtrees(_)),
             "expected large dirty subtree to remain deferred after single getComputedStyle query"
+        );
+    }
+
+    #[test]
+    fn intersect_batch_skips_display_none_gcs_misses_and_caches_ancestor_clips() {
+        let mut hidden_items = String::new();
+        for i in 0..40 {
+            hidden_items.push_str(&format!("<div class='hi' id='h{i}'><span>{i}</span></div>"));
+        }
+        let css = "\
+            body { margin: 0; } \
+            .clip { width: 100px; height: 100px; overflow: hidden; border: 10px solid #000; } \
+            .in-view { width: 50px; height: 50px; } \
+            .out-view { width: 50px; height: 50px; margin-top: 200px; } \
+            .inset-box { width: 100px; height: 100px; clip-path: inset(10px); } \
+            .hidden-wrap { display: none; } \
+            .contents-wrap { display: contents; } \
+            .fixed-cb { transform: translateZ(0); width: 60px; height: 60px; overflow: hidden; } \
+            .fixed-child { position: fixed; top: 0; left: 0; width: 100px; height: 100px; }";
+        let html = format!(
+            "<style>{css}</style>\
+             <div class='clip'><div id='t_in' class='in-view'></div><div id='t_out' class='out-view'></div></div>\
+             <div id='t_inset' class='inset-box'></div>\
+             <div class='fixed-cb'><div id='t_fixed' class='fixed-child'></div></div>\
+             <div class='clip'><div id='t_contents' class='contents-wrap'><span>c</span></div></div>\
+             <div class='hidden-wrap'>{hidden_items}</div>"
+        );
+        let mut h = host(&html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        // Prime full styles + geometry.
+        h.eval_string("document.body.getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        let misses_before = h.state.style_misses.get().0;
+        let res = h.eval_string(r#"
+            (() => {
+                const seen = new Map();
+                const io = new IntersectionObserver(entries => {
+                    for (const e of entries) seen.set(e.target.id, [e.isIntersecting, Math.round(e.intersectionRect.width), Math.round(e.intersectionRect.height)]);
+                });
+                for (const id of ['t_in', 't_out', 't_inset', 't_fixed', 't_contents']) {
+                    io.observe(document.getElementById(id));
+                }
+                for (let i = 0; i < 40; i++) io.observe(document.getElementById('h' + i));
+                const recs = io._collect();
+                for (const e of recs) seen.set(e.target.id, [e.isIntersecting, Math.round(e.intersectionRect.width), Math.round(e.intersectionRect.height)]);
+                // Second collect with no geometry changes must emit 0 records.
+                const recs2 = io._collect();
+                // Delayed observer must NOT report pending work once evaluated.
+                const ioDelay = new IntersectionObserver(() => {}, { delay: 100 });
+                ioDelay.observe(document.getElementById('t_in'));
+                ioDelay._collect();
+                const pendingAfterEval = ioDelay._hasPendingWork(performance.now() + 500);
+                return JSON.stringify({
+                    t_in: seen.get('t_in'),
+                    t_out: seen.get('t_out'),
+                    t_inset: seen.get('t_inset'),
+                    t_fixed: seen.get('t_fixed'),
+                    t_contents: seen.get('t_contents'),
+                    h0: seen.get('h0'),
+                    recs2: recs2.length,
+                    pendingAfterEval,
+                });
+            })()
+        "#);
+        let misses_after = h.state.style_misses.get().0;
+        assert_eq!(
+            misses_after - misses_before,
+            0,
+            "IntersectionObserver batch on 40 display:none targets must incur 0 gcs misses"
+        );
+        assert_eq!(
+            res.as_deref(),
+            Some(r#"{"t_in":[true,50,50],"t_out":[false,0,0],"t_inset":[true,80,80],"t_fixed":[true,60,60],"t_contents":[true,100,100],"h0":[false,0,0],"recs2":0,"pendingAfterEval":false}"#)
         );
     }
 }
