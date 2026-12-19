@@ -1928,6 +1928,13 @@ struct RendererState {
     video_damage: Vec<NodeId>,
     /// Union damage rect in device pixels from a paint-only subtree update.
     paint_damage: Option<(i32, i32, i32, i32)>,
+    /// Last scroll-blittable viewport paint state (for fast scroll-blitting).
+    painted_scroll_y_px: Option<i32>,
+    painted_layout_rev: u64,
+    painted_scale_bits: u32,
+    painted_size: (u32, u32),
+    /// Inner scroll containers scrolled via fast path since the last paint.
+    scrolled_elements: Vec<NodeId>,
     scroll_y: f32,
     last_scroll_input: Option<Instant>,
     last_heavy_layout: Option<Instant>,
@@ -2287,6 +2294,11 @@ impl RendererState {
             has_painted: false,
             video_damage: Vec::new(),
             paint_damage: None,
+            painted_scroll_y_px: None,
+            painted_layout_rev: 0,
+            painted_scale_bits: 0,
+            painted_size: (0, 0),
+            scrolled_elements: Vec::new(),
             scroll_y: 0.0,
             last_scroll_input: None,
             last_heavy_layout: None,
@@ -2953,7 +2965,6 @@ impl RendererState {
                     let _ = self.send_page_event(PageEvent::Scrolled(self.scroll_y));
                 }
                 self.needs_paint = true;
-                self.full_paint = true;
             }
         }
     }
@@ -3502,118 +3513,251 @@ impl RendererState {
         let h = self.height_px.max(1);
         let resized = self.canvas.width != w as usize || self.canvas.height != h as usize;
         self.canvas.resize(w as usize, h as usize);
+        let scroll_y_px = (self.scroll_y * page_scale).round() as i32;
+        let paint_scroll_y = scroll_y_px as f32 / page_scale;
         let damage = std::mem::take(&mut self.video_damage);
-        let paint_dmg = self.paint_damage.take();
-        let full = std::mem::replace(&mut self.full_paint, false)
-            || !self.has_painted
-            || resized
-            || (damage.is_empty() && paint_dmg.is_none());
-        let region = if full {
-            None
-        } else {
-            let mut rects: Vec<_> = damage.iter().filter_map(|&n| self.animated_image_device_rect(n)).collect();
-            if let Some(pd) = paint_dmg {
-                rects.push(pd);
+        let mut paint_dmg = self.paint_damage.take();
+        let scrolled_els = std::mem::take(&mut self.scrolled_elements);
+        let forced_full = std::mem::replace(&mut self.full_paint, false);
+
+        // Compute scoped viewport device rectangles for fast-scrolled inner
+        // containers (`overflow: auto/scroll`) so offscreen inner scrolls skip
+        // painting and onscreen ones preserve viewport scroll-blitting.
+        let mut elem_scroll_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let mut elem_scroll_force_full = false;
+        if !scrolled_els.is_empty() {
+            for node in scrolled_els {
+                if layout.fixed_boxes.iter().any(|b| b.node == node) {
+                    elem_scroll_force_full = true;
+                    break;
+                }
+                let mut found = false;
+                for (b_idx, b) in layout.boxes.iter().enumerate() {
+                    if b.node != node {
+                        continue;
+                    }
+                    found = true;
+                    if layout.sticky.iter().any(|s| s.boxes.contains(&b_idx)) {
+                        elem_scroll_force_full = true;
+                        break;
+                    }
+                    let [bx, by, bw, bh] = b.transformed_border_box();
+                    if bw <= 0.0 || bh <= 0.0 {
+                        continue;
+                    }
+                    let x0 = ((bx * page_scale).floor() as i32 - 4).max(0);
+                    let y0 = (((by - paint_scroll_y) * page_scale).floor() as i32 - 4).max(0);
+                    let x1 = (((bx + bw) * page_scale).ceil() as i32 + 4).min(w as i32);
+                    let y1 = (((by + bh - paint_scroll_y) * page_scale).ceil() as i32 + 4).min(h as i32);
+                    if x1 > x0 && y1 > y0 {
+                        elem_scroll_rects.push((x0, y0, x1 - x0, y1 - y0));
+                    }
+                }
+                if !found || elem_scroll_force_full {
+                    elem_scroll_force_full = true;
+                    break;
+                }
             }
-            let Some(&first) = rects.first() else {
-                // Video is scrolled completely out of the viewport: nothing to paint.
-                return;
-            };
-            Some(rects.iter().fold(first, |(x, y, rw, rh), &(x1, y1, w1, h1)| {
-                let (x0, y0) = (x.min(x1), y.min(y1));
-                (x0, y0, (x + rw).max(x1 + w1) - x0, (y + rh).max(y1 + h1) - y0)
-            }))
-        };
+        }
+
+        let prev_scroll_px = self.painted_scroll_y_px;
+        let scroll_changed = prev_scroll_px != Some(scroll_y_px);
+        let canvas_matches_layout = self.has_painted
+            && !resized
+            && self.painted_layout_rev == layout.revision
+            && self.painted_scale_bits == page_scale.to_bits()
+            && self.painted_size == (w, h)
+            && self.find_query.is_empty()
+            && self.scaled.punch.is_empty()
+            && self.video.shown.is_empty();
+
+        // Pure offscreen inner scroll or sub-device-pixel scroll no-op: nothing
+        // on screen changed, so skip repainting and SHM presentation.
+        if !forced_full
+            && !elem_scroll_force_full
+            && canvas_matches_layout
+            && !scroll_changed
+            && damage.is_empty()
+            && paint_dmg.is_none()
+            && elem_scroll_rects.is_empty()
+        {
+            return;
+        }
+
         let perf = perf_enabled();
         let t_paint = Instant::now();
-        if let Some(rect) = region {
-            self.canvas.set_limit(Some(rect));
-        }
-        // Videos the browser draws: leave holes for them (a whole paint
-        // decides which; a partial one keeps the holes it has). Overlays like
-        // captions, hover controls, and rounded corners composite over the GPU
-        // video via premultiplied alpha in the top byte of `Canvas::pixels`;
-        // only `backdrop-filter` overlapping a hole falls back to software.
-        if full {
-            self.scaled.punch = if self.video.enabled {
-                let sw = &self.video.software_dom_version;
-                page.images
-                    .iter()
-                    .filter(|(n, p)| video_planes(p).is_some() && sw.get(n).is_none_or(|&v| v != page.dom_version))
-                    .map(|(&n, _)| n)
-                    .collect()
-            } else {
-                Default::default()
-            };
-        }
-        self.scaled.holes.clear();
         let preview = self.sidebar.as_ref().and_then(|s| s.picture());
         let pictures = view::PageImages { preview, styles: layout.styles.as_ref(), element_scroll: Some(&self.element_scroll), ..page.pictures() };
-        view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, self.scroll_y, page_scale, 0);
-        if !full && self.video.needs_layer_update(&self.scaled) {
-            // Discard the partial pass before it can be presented. Rebuild
-            // all clips and publish pictures, layers and canvas together.
-            if debug_video_overlay() {
-                eprintln!("[video-overlay] partial paint needs a new video layer");
+
+        // Fast viewport scroll-blit path: shift preserved pixel rows in place
+        // and repaint only the newly exposed strip plus fixed/sticky/backdrop
+        // dirty rectangles.
+        let mut did_scroll_blit = false;
+        let mut full = false;
+        let mut layers = None;
+        if !forced_full
+            && !elem_scroll_force_full
+            && canvas_matches_layout
+            && scroll_changed
+            && damage.is_empty()
+            && paint_dmg.is_none()
+            && let Some(old_px) = prev_scroll_px
+        {
+            let dy_px = scroll_y_px - old_px;
+            let old_scroll_y = old_px as f32 / page_scale;
+            if let Some(dirty_rects) = view::plan_scroll_blit(
+                layout,
+                &mut self.scaled,
+                old_scroll_y,
+                paint_scroll_y,
+                dy_px,
+                page_scale,
+                w as i32,
+                h as i32,
+                &elem_scroll_rects,
+            ) {
+                let cw = self.canvas.width;
+                let ch = self.canvas.height;
+                if dy_px > 0 {
+                    let shift = dy_px as usize;
+                    self.canvas.pixels.copy_within(shift * cw..ch * cw, 0);
+                } else {
+                    let shift = (-dy_px) as usize;
+                    self.canvas.pixels.copy_within(0..(ch - shift) * cw, shift * cw);
+                }
+                self.scaled.clear_placed();
+                self.scaled.holes.clear();
+                for rect in dirty_rects {
+                    self.canvas.set_limit(Some(rect));
+                    view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, paint_scroll_y, page_scale, 0);
+                }
+                self.canvas.set_limit(None);
+                did_scroll_blit = true;
+            }
+        }
+
+        if !did_scroll_blit {
+            if !elem_scroll_force_full && !scroll_changed && !elem_scroll_rects.is_empty() {
+                for r in elem_scroll_rects {
+                    extend_damage(&mut paint_dmg, r);
+                }
+            }
+            full = forced_full
+                || elem_scroll_force_full
+                || !self.has_painted
+                || resized
+                || scroll_changed
+                || (damage.is_empty() && paint_dmg.is_none());
+            let region = if full {
+                None
+            } else {
+                let mut rects: Vec<_> = damage.iter().filter_map(|&n| self.animated_image_device_rect(n)).collect();
+                if let Some(pd) = paint_dmg {
+                    rects.push(pd);
+                }
+                let Some(&first) = rects.first() else {
+                    // Video is scrolled completely out of the viewport: nothing to paint.
+                    return;
+                };
+                Some(rects.iter().fold(first, |(x, y, rw, rh), &(x1, y1, w1, h1)| {
+                    let (x0, y0) = (x.min(x1), y.min(y1));
+                    (x0, y0, (x + rw).max(x1 + w1) - x0, (y + rh).max(y1 + h1) - y0)
+                }))
+            };
+            if let Some(rect) = region {
+                self.canvas.set_limit(Some(rect));
+            }
+            // Videos the browser draws: leave holes for them (a whole paint
+            // decides which; a partial one keeps the holes it has). Overlays like
+            // captions, hover controls, and rounded corners composite over the GPU
+            // video via premultiplied alpha in the top byte of `Canvas::pixels`;
+            // only `backdrop-filter` overlapping a hole falls back to software.
+            if full {
+                self.scaled.punch = if self.video.enabled {
+                    let sw = &self.video.software_dom_version;
+                    page.images
+                        .iter()
+                        .filter(|(n, p)| video_planes(p).is_some() && sw.get(n).is_none_or(|&v| v != page.dom_version))
+                        .map(|(&n, _)| n)
+                        .collect()
+                } else {
+                    Default::default()
+                };
+            }
+            self.scaled.holes.clear();
+            view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, paint_scroll_y, page_scale, 0);
+            if !full && self.video.needs_layer_update(&self.scaled) {
+                // Discard the partial pass before it can be presented. Rebuild
+                // all clips and publish pictures, layers and canvas together.
+                if debug_video_overlay() {
+                    eprintln!("[video-overlay] partial paint needs a new video layer");
+                }
+                self.canvas.set_limit(None);
+                self.full_paint = true;
+                return self.paint_and_present();
+            }
+            if !self.find_query.is_empty() {
+                let matches = Self::find_matches_in(layout, &mut self.fonts, &self.find_query);
+                if !matches.is_empty() {
+                    let current = self.find_index % matches.len();
+                    view::paint_highlights_at(&mut self.canvas, &matches, current, paint_scroll_y, self.scale, page_scale, 0.0);
+                }
+            }
+            if full && !self.scaled.punch.is_empty() {
+                // Normal translucent/opaque overlays (captions, hover controls,
+                // rounded corners) composite in hardware on the GPU via the top-byte
+                // inv_alpha channel. Only `backdrop-filter` reading pixels from a
+                // hole requires painting that video in software.
+                let covered: Vec<(NodeId, (i32, i32, i32, i32))> = if self.scaled.backdrop_over_holes.is_empty() {
+                    Vec::new()
+                } else {
+                    self.scaled
+                        .holes
+                        .iter()
+                        .filter(|(_, r, _)| {
+                            self.scaled.backdrop_over_holes.iter().any(|b| {
+                                r.0.max(b.0) < (r.0 + r.2).min(b.0 + b.2) && r.1.max(b.1) < (r.1 + r.3).min(b.1 + b.3)
+                            })
+                        })
+                        .map(|&(n, r, _)| (n, r))
+                        .collect()
+                };
+                if debug_video_overlay() {
+                    eprintln!(
+                        "[video-overlay] punch {:?} holes {:?} backdrop_covered {:?}",
+                        self.scaled.punch,
+                        self.scaled.holes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(),
+                        covered.iter().map(|c| c.0).collect::<Vec<_>>(),
+                    );
+                }
+                if !covered.is_empty() {
+                    let mut union = covered[0].1;
+                    for &(n, r) in &covered {
+                        self.scaled.punch.remove(&n);
+                        self.video.software_dom_version.insert(n, page.dom_version);
+                        let x0 = union.0.min(r.0);
+                        let y0 = union.1.min(r.1);
+                        union = (x0, y0, (union.0 + union.2).max(r.0 + r.2) - x0, (union.1 + union.3).max(r.1 + r.3) - y0);
+                    }
+                    self.scaled.holes.retain(|h| !covered.iter().any(|c| c.0 == h.0));
+                    self.canvas.set_limit(Some(union));
+                    view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, paint_scroll_y, page_scale, 0);
+                }
+                layers = Some(std::mem::take(&mut self.scaled.holes));
+            } else if full && self.video.enabled {
+                layers = Some(Vec::new());
             }
             self.canvas.set_limit(None);
-            self.full_paint = true;
-            return self.paint_and_present();
         }
-        if !self.find_query.is_empty() {
-            let matches = Self::find_matches_in(layout, &mut self.fonts, &self.find_query);
-            if !matches.is_empty() {
-                let current = self.find_index % matches.len();
-                view::paint_highlights_at(&mut self.canvas, &matches, current, self.scroll_y, self.scale, page_scale, 0.0);
-            }
-        }
-        let mut layers = None;
-        if full && !self.scaled.punch.is_empty() {
-            // Normal translucent/opaque overlays (captions, hover controls,
-            // rounded corners) composite in hardware on the GPU via the top-byte
-            // inv_alpha channel. Only `backdrop-filter` reading pixels from a
-            // hole requires painting that video in software.
-            let covered: Vec<(NodeId, (i32, i32, i32, i32))> = if self.scaled.backdrop_over_holes.is_empty() {
-                Vec::new()
-            } else {
-                self.scaled
-                    .holes
-                    .iter()
-                    .filter(|(_, r, _)| {
-                        self.scaled.backdrop_over_holes.iter().any(|b| {
-                            r.0.max(b.0) < (r.0 + r.2).min(b.0 + b.2) && r.1.max(b.1) < (r.1 + r.3).min(b.1 + b.3)
-                        })
-                    })
-                    .map(|&(n, r, _)| (n, r))
-                    .collect()
-            };
-            if debug_video_overlay() {
-                eprintln!(
-                    "[video-overlay] punch {:?} holes {:?} backdrop_covered {:?}",
-                    self.scaled.punch,
-                    self.scaled.holes.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(),
-                    covered.iter().map(|c| c.0).collect::<Vec<_>>(),
-                );
-            }
-            if !covered.is_empty() {
-                let mut union = covered[0].1;
-                for &(n, r) in &covered {
-                    self.scaled.punch.remove(&n);
-                    self.video.software_dom_version.insert(n, page.dom_version);
-                    let x0 = union.0.min(r.0);
-                    let y0 = union.1.min(r.1);
-                    union = (x0, y0, (union.0 + union.2).max(r.0 + r.2) - x0, (union.1 + union.3).max(r.1 + r.3) - y0);
-                }
-                self.scaled.holes.retain(|h| !covered.iter().any(|c| c.0 == h.0));
-                self.canvas.set_limit(Some(union));
-                view::paint_viewport(&mut self.canvas, &mut self.fonts, layout, &pictures, &mut self.scaled, self.scroll_y, page_scale, 0);
-            }
-            layers = Some(std::mem::take(&mut self.scaled.holes));
-        } else if full && self.video.enabled {
-            layers = Some(Vec::new());
-        }
-        self.canvas.set_limit(None);
         self.has_painted = true;
+        if self.find_query.is_empty() && self.scaled.punch.is_empty() && self.video.shown.is_empty() {
+            self.painted_scroll_y_px = Some(scroll_y_px);
+            self.painted_layout_rev = layout.revision;
+            self.painted_scale_bits = page_scale.to_bits();
+            self.painted_size = (w, h);
+        } else {
+            self.painted_scroll_y_px = None;
+        }
         let (bg, doc_height, dom_version) = (layout.background, layout.height, page.dom_version);
         let paint_took_ms = t_paint.elapsed().as_secs_f64() * 1000.0;
         self.perf_diag.paints += 1;
@@ -3858,6 +4002,8 @@ impl RendererState {
         self.has_painted = false;
         self.video_damage.clear();
         self.paint_damage = None;
+        self.painted_scroll_y_px = None;
+        self.scrolled_elements.clear();
         self.video.shown.clear();
         self.video.software_dom_version.clear();
         self.video.rings.clear();
@@ -6442,7 +6588,6 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 let _ = state.send_page_event(PageEvent::Scrolled(state.scroll_y));
                             }
                             state.needs_paint = true;
-                            state.full_paint = true;
                         }
                     }
                     BrowserToRenderer::ScrollBy { dx, dy, x_css, y_css, wheel } => {
@@ -6467,8 +6612,10 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 if fast_scroll {
                                     state.element_scroll_needs_relayout = true;
                                     state.last_scroll_input = Some(Instant::now());
+                                    if !state.scrolled_elements.contains(&anc) {
+                                        state.scrolled_elements.push(anc);
+                                    }
                                     state.needs_paint = true;
-                                    state.full_paint = true;
                                 } else {
                                     state.mark_keep_styles();
                                 }
@@ -6487,7 +6634,6 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                     let _ = state.send_page_event(PageEvent::Scrolled(state.scroll_y));
                                 }
                                 state.needs_paint = true;
-                                state.full_paint = true;
                             }
                         }
                     }
@@ -7101,7 +7247,6 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                     if navigation_id == state.navigation_id {
                         state.scroll_y = y.clamp(0.0, state.max_scroll());
                         state.needs_paint = true;
-                        state.full_paint = true;
                     }
                 }
                 RendererWake::ElementScroll { navigation_id, node, to } => {
@@ -7114,8 +7259,10 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         state.element_scroll.insert(node, to);
                         if fast_scroll {
                             state.element_scroll_needs_relayout = true;
+                            if !state.scrolled_elements.contains(&node) {
+                                state.scrolled_elements.push(node);
+                            }
                             state.needs_paint = true;
-                            state.full_paint = true;
                         } else {
                             state.mark_keep_styles();
                         }
@@ -7202,7 +7349,6 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 let _ = state.send_page_event(PageEvent::Scrolled(state.scroll_y));
                             }
                             state.needs_paint = true;
-                            state.full_paint = true;
                         }
                     }
                 }

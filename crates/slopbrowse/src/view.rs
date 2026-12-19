@@ -586,10 +586,706 @@ pub struct ScaledImages {
     /// `LayoutResult::revision` for which `layer_cache` entries are valid.
     layer_cache_rev: u64,
     /// Cached premultiplied RGBA bitmaps of static filtered/clipped/opacity
-    /// `paint_transformed` layers so vertical/horizontal scroll frames skip
-    /// re-rendering and re-blurring unchanged cards.
-    layer_cache: HashMap<LayerCacheKey, (u64, Vec<u32>)>,
+    /// `paint_transformed` and `prepare_plane_3d` layers so scroll and opacity
+    /// animation frames skip re-rendering and re-blurring unchanged cards.
+    layer_cache: HashMap<LayerCacheKey, (u64, Arc<Vec<u32>>)>,
     layer_cache_bytes: usize,
+    /// Cached spatial chunk index and scroll-blit metadata for `page.items`.
+    display_index_seen_rev: u64,
+    display_index_rev: u64,
+    display_index_ptr: usize,
+    display_index_len: usize,
+    display_index: Option<Arc<DisplayIndex>>,
+}
+
+const DISPLAY_CHUNK_MIN_ITEMS: usize = 64;
+const DISPLAY_INDEX_MIN_ITEMS: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct DisplayChunk {
+    start: usize,
+    end: usize,
+    min_y: f32,
+    max_y: f32,
+}
+
+#[derive(Clone, Debug)]
+struct StickyBlitInfo {
+    box_rect: [f32; 4],
+    cb_rect: [f32; 4],
+    top: Option<f32>,
+    bottom: Option<f32>,
+    left: Option<f32>,
+    right: Option<f32>,
+    rtl: bool,
+    /// Conservative union of all items inside `PushSticky..PopSticky` at `dy == 0`,
+    /// in document CSS coordinates `[x0, y0, x1, y1]`.
+    paint_bounds: [f32; 4],
+}
+
+struct DisplayIndex {
+    chunks: Vec<DisplayChunk>,
+    /// Keyed by `PushScroll` absolute index in `page.items`: `(pop_scroll_idx, sub_chunks)`.
+    scroll_chunks: HashMap<usize, (usize, Vec<DisplayChunk>)>,
+    /// Conservative viewport CSS bounding boxes `[x0, y0, x1, y1]` of all `PushFixed` blocks.
+    fixed_rects: Vec<[f32; 4]>,
+    stickies: Vec<StickyBlitInfo>,
+    /// Document CSS bounding boxes `[x0, y0, x1, y1]` of non-fixed, non-sticky `Backdrop` items.
+    scrolled_backdrops: Vec<[f32; 4]>,
+    can_scroll_blit: bool,
+}
+
+#[inline]
+fn union_css_bounds(acc: &mut Option<[f32; 4]>, b: [f32; 4]) {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return;
+    }
+    match acc {
+        None => *acc = Some(b),
+        Some(a) => {
+            a[0] = a[0].min(b[0]);
+            a[1] = a[1].min(b[1]);
+            a[2] = a[2].max(b[2]);
+            a[3] = a[3].max(b[3]);
+        }
+    }
+}
+
+fn leaf_item_css_bounds(item: &DisplayItem) -> Option<[f32; 4]> {
+    match item {
+        DisplayItem::Rect { x, y, w, h, alpha, .. } | DisplayItem::RoundRect { x, y, w, h, alpha, .. } => {
+            if *alpha == 0 || *w <= 0.0 || *h <= 0.0 {
+                None
+            } else {
+                Some([*x - 1.0, *y - 1.0, *x + *w + 1.0, *y + *h + 1.0])
+            }
+        }
+        DisplayItem::Backdrop { x, y, w, h, .. }
+        | DisplayItem::Image { x, y, w, h, .. }
+        | DisplayItem::Svg { x, y, w, h, .. }
+        | DisplayItem::Picture { x, y, w, h, .. }
+        | DisplayItem::Gradient { x, y, w, h, .. }
+        | DisplayItem::Border { x, y, w, h, .. }
+        | DisplayItem::GapRule { x, y, w, h, .. } => {
+            if *w <= 0.0 || *h <= 0.0 {
+                None
+            } else {
+                Some([*x - 1.0, *y - 1.0, *x + *w + 1.0, *y + *h + 1.0])
+            }
+        }
+        DisplayItem::Shadow { x, y, w, h, dx, dy, blur, spread, inset, .. } => {
+            if *w <= 0.0 || *h <= 0.0 {
+                None
+            } else if *inset {
+                Some([*x - 1.0, *y - 1.0, *x + *w + 1.0, *y + *h + 1.0])
+            } else {
+                let r = (*blur * 1.5).ceil() + spread.abs() + dx.abs().max(dy.abs()) + 3.0;
+                Some([*x - r, *y - r, *x + *w + r, *y + *h + r])
+            }
+        }
+        DisplayItem::BorderImage(bi) => {
+            let [ax, ay, aw, ah] = bi.area();
+            if aw <= 0.0 || ah <= 0.0 {
+                None
+            } else {
+                Some([ax - 1.0, ay - 1.0, ax + aw + 1.0, ay + ah + 1.0])
+            }
+        }
+        DisplayItem::Text { x, baseline, text, size, .. } => {
+            if text.is_empty() || *size <= 0.0 {
+                None
+            } else {
+                let est_w = (text.chars().count() as f32).max(1.0) * size * 1.25 + size * 2.0;
+                Some([*x - size * 0.5, *baseline - *size * 1.35 - 2.0, *x + est_w, *baseline + *size * 0.45 + 2.0])
+            }
+        }
+        DisplayItem::Backgrounds { paint, .. } => {
+            if paint[2] <= 0.0 || paint[3] <= 0.0 {
+                None
+            } else {
+                Some([paint[0] - 1.0, paint[1] - 1.0, paint[0] + paint[2] + 1.0, paint[1] + paint[3] + 1.0])
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_matching_pop(items: &[DisplayItem], start: usize, end_limit: usize, kind: u8) -> usize {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < end_limit {
+        match (&items[i], kind) {
+            (DisplayItem::PushTransform(_), 0) => depth += 1,
+            (DisplayItem::PopTransform, 0) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            (DisplayItem::PushFixed, 1) => depth += 1,
+            (DisplayItem::PopFixed, 1) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            (DisplayItem::PushSticky { .. }, 2) => depth += 1,
+            (DisplayItem::PopSticky, 2) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            (DisplayItem::PushScroll { .. }, 3) => depth += 1,
+            (DisplayItem::PopScroll, 3) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            (DisplayItem::PushClip { .. }, 4) => depth += 1,
+            (DisplayItem::PopClip, 4) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    end_limit
+}
+
+fn transform_subtree_css_bounds(items: &[DisplayItem], inner_start: usize, inner_end: usize, t: &slop_layout::Transform) -> Option<[f32; 4]> {
+    if t.matrix3d.is_some() || t.preserve_3d || t.backface_hidden || t.node.is_some() || t.mask.is_some() {
+        return None;
+    }
+    let inner = &items[inner_start..inner_end];
+    if inner.iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::PushScroll { .. })) {
+        return None;
+    }
+    let [bx, by, bw, bh] = effective_transform_bounds(inner, t.bounds);
+    let pad = 2.0 + t.filter.as_deref().map_or(0.0, |ops| filter_pad_css(ops, t.bounds[2], t.bounds[3]));
+    let (x0, y0, x1, y1) = (bx - pad, by - pad, bx + bw + pad, by + bh + pad);
+    let [m_a, m_b, m_c, m_d] = t.matrix;
+    let (ox, oy) = (t.origin[0], t.origin[1]);
+    let (tx, ty) = (t.translate[0], t.translate[1]);
+    let map = |x: f32, y: f32| (ox + tx + m_a * (x - ox) + m_c * (y - oy), oy + ty + m_b * (x - ox) + m_d * (y - oy));
+    let corners = [map(x0, y0), map(x1, y0), map(x0, y1), map(x1, y1)];
+    let mut min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min) - 2.0;
+    let mut min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min) - 2.0;
+    let mut max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max) + 2.0;
+    let mut max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max) + 2.0;
+    if (bw + 2.0 * pad) * (bh + 2.0 * pad) > 2_000_000.0 {
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+fn slice_css_bounds(items: &[DisplayItem], start: usize, end: usize) -> Option<Option<[f32; 4]>> {
+    let mut acc: Option<[f32; 4]> = None;
+    let mut i = start;
+    while i < end {
+        match &items[i] {
+            DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::PushScroll { .. } => {
+                return None;
+            }
+            DisplayItem::PushTransform(t) => {
+                let pop = find_matching_pop(items, i + 1, end, 0);
+                let b = transform_subtree_css_bounds(items, i + 1, pop, t)?;
+                union_css_bounds(&mut acc, b);
+                i = (pop + 1).min(end);
+            }
+            item => {
+                if let Some(b) = leaf_item_css_bounds(item) {
+                    union_css_bounds(&mut acc, b);
+                }
+                i += 1;
+            }
+        }
+    }
+    Some(acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_clipped_subtree(
+    items: &[DisplayItem],
+    start: usize,
+    end: usize,
+    collect_meta: bool,
+    scroll_chunks: &mut HashMap<usize, (usize, Vec<DisplayChunk>)>,
+    fixed_rects: &mut Vec<[f32; 4]>,
+    stickies: &mut Vec<StickyBlitInfo>,
+    scrolled_backdrops: &mut Vec<[f32; 4]>,
+    can_scroll_blit: &mut bool,
+) -> (bool, f32, f32) {
+    let mut always_visit = false;
+    let mut extra_min_y = f32::INFINITY;
+    let mut extra_max_y = f32::NEG_INFINITY;
+    let mut i = start;
+    while i < end {
+        match &items[i] {
+            DisplayItem::PushFixed => {
+                let pop = find_matching_pop(items, i + 1, end, 1);
+                always_visit = true;
+                if collect_meta {
+                    match slice_css_bounds(items, i + 1, pop) {
+                        Some(Some(b)) => fixed_rects.push(b),
+                        Some(None) => {}
+                        None => *can_scroll_blit = false,
+                    }
+                }
+                i = (pop + 1).min(end);
+            }
+            DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl } => {
+                let pop = find_matching_pop(items, i + 1, end, 2);
+                if collect_meta {
+                    match slice_css_bounds(items, i + 1, pop) {
+                        Some(mut b_opt) => {
+                            union_css_bounds(&mut b_opt, [box_rect[0], box_rect[1], box_rect[0] + box_rect[2], box_rect[1] + box_rect[3]]);
+                            if let Some(b) = b_opt {
+                                stickies.push(StickyBlitInfo {
+                                    box_rect: *box_rect,
+                                    cb_rect: *cb_rect,
+                                    top: *top,
+                                    bottom: *bottom,
+                                    left: *left,
+                                    right: *right,
+                                    rtl: *rtl,
+                                    paint_bounds: b,
+                                });
+                                let min_pos = cb_rect[1].min(box_rect[1]);
+                                let max_pos = (cb_rect[1] + cb_rect[3] - box_rect[3]).max(box_rect[1]);
+                                extra_min_y = extra_min_y.min(b[1] + (min_pos - box_rect[1]) - 2.0);
+                                extra_max_y = extra_max_y.max(b[3] + (max_pos - box_rect[1]) + 2.0);
+                            }
+                        }
+                        None => {
+                            *can_scroll_blit = false;
+                            always_visit = true;
+                        }
+                    }
+                } else {
+                    always_visit = true;
+                }
+                i = (pop + 1).min(end);
+            }
+            DisplayItem::PushScroll { .. } => {
+                let pop = find_matching_pop(items, i + 1, end, 3);
+                always_visit = true;
+                if collect_meta {
+                    if items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::Backdrop { .. })) {
+                        *can_scroll_blit = false;
+                    }
+                    if pop.saturating_sub(i + 1) >= DISPLAY_INDEX_MIN_ITEMS {
+                        let sub = build_chunks_range(
+                            items,
+                            i + 1,
+                            pop,
+                            false,
+                            scroll_chunks,
+                            fixed_rects,
+                            stickies,
+                            scrolled_backdrops,
+                            can_scroll_blit,
+                        );
+                        scroll_chunks.insert(i, (pop, sub));
+                    }
+                }
+                i = (pop + 1).min(end);
+            }
+            DisplayItem::PushTransform(t) => {
+                let pop = find_matching_pop(items, i + 1, end, 0);
+                let has_special = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::PushScroll { .. }));
+                let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
+                if has_special {
+                    *can_scroll_blit = false;
+                    always_visit = true;
+                } else if has_backdrop && collect_meta {
+                    match transform_subtree_css_bounds(items, i + 1, pop, t) {
+                        Some(b) => scrolled_backdrops.push(b),
+                        None => *can_scroll_blit = false,
+                    }
+                }
+                i = (pop + 1).min(end);
+            }
+            DisplayItem::Backdrop { x, y, w, h, .. } => {
+                if collect_meta && *w > 0.0 && *h > 0.0 {
+                    scrolled_backdrops.push([*x - 1.0, *y - 1.0, *x + *w + 1.0, *y + *h + 1.0]);
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    (always_visit, extra_min_y, extra_max_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chunks_range(
+    items: &[DisplayItem],
+    range_start: usize,
+    range_end: usize,
+    collect_meta: bool,
+    scroll_chunks: &mut HashMap<usize, (usize, Vec<DisplayChunk>)>,
+    fixed_rects: &mut Vec<[f32; 4]>,
+    stickies: &mut Vec<StickyBlitInfo>,
+    scrolled_backdrops: &mut Vec<[f32; 4]>,
+    can_scroll_blit: &mut bool,
+) -> Vec<DisplayChunk> {
+    let mut chunks = Vec::with_capacity((range_end.saturating_sub(range_start)) / DISPLAY_CHUNK_MIN_ITEMS + 1);
+    let mut chunk_start = range_start;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut i = range_start;
+    while i < range_end {
+        match &items[i] {
+            DisplayItem::PushFixed => {
+                let pop = find_matching_pop(items, i + 1, range_end, 1);
+                min_y = f32::NEG_INFINITY;
+                max_y = f32::INFINITY;
+                if collect_meta {
+                    match slice_css_bounds(items, i + 1, pop) {
+                        Some(Some(b)) => fixed_rects.push(b),
+                        Some(None) => {}
+                        None => *can_scroll_blit = false,
+                    }
+                }
+                i = (pop + 1).min(range_end);
+            }
+            DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl } => {
+                let pop = find_matching_pop(items, i + 1, range_end, 2);
+                if collect_meta {
+                    match slice_css_bounds(items, i + 1, pop) {
+                        Some(mut b_opt) => {
+                            union_css_bounds(&mut b_opt, [box_rect[0], box_rect[1], box_rect[0] + box_rect[2], box_rect[1] + box_rect[3]]);
+                            if let Some(b) = b_opt {
+                                stickies.push(StickyBlitInfo {
+                                    box_rect: *box_rect,
+                                    cb_rect: *cb_rect,
+                                    top: *top,
+                                    bottom: *bottom,
+                                    left: *left,
+                                    right: *right,
+                                    rtl: *rtl,
+                                    paint_bounds: b,
+                                });
+                                let min_pos = cb_rect[1].min(box_rect[1]);
+                                let max_pos = (cb_rect[1] + cb_rect[3] - box_rect[3]).max(box_rect[1]);
+                                min_y = min_y.min(b[1] + (min_pos - box_rect[1]) - 2.0);
+                                max_y = max_y.max(b[3] + (max_pos - box_rect[1]) + 2.0);
+                            }
+                        }
+                        None => {
+                            *can_scroll_blit = false;
+                            min_y = f32::NEG_INFINITY;
+                            max_y = f32::INFINITY;
+                        }
+                    }
+                } else {
+                    min_y = f32::NEG_INFINITY;
+                    max_y = f32::INFINITY;
+                }
+                i = (pop + 1).min(range_end);
+            }
+            DisplayItem::PushScroll { .. } => {
+                let pop = find_matching_pop(items, i + 1, range_end, 3);
+                min_y = f32::NEG_INFINITY;
+                max_y = f32::INFINITY;
+                if collect_meta {
+                    if items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::Backdrop { .. })) {
+                        *can_scroll_blit = false;
+                    }
+                    if pop.saturating_sub(i + 1) >= DISPLAY_INDEX_MIN_ITEMS {
+                        let sub = build_chunks_range(
+                            items,
+                            i + 1,
+                            pop,
+                            false,
+                            scroll_chunks,
+                            fixed_rects,
+                            stickies,
+                            scrolled_backdrops,
+                            can_scroll_blit,
+                        );
+                        scroll_chunks.insert(i, (pop, sub));
+                    }
+                }
+                i = (pop + 1).min(range_end);
+            }
+            DisplayItem::PushTransform(t) => {
+                let pop = find_matching_pop(items, i + 1, range_end, 0);
+                let has_special = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::PushScroll { .. }));
+                let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
+                if has_special {
+                    if collect_meta {
+                        *can_scroll_blit = false;
+                    }
+                    min_y = f32::NEG_INFINITY;
+                    max_y = f32::INFINITY;
+                } else {
+                    match transform_subtree_css_bounds(items, i + 1, pop, t) {
+                        Some(b) => {
+                            if has_backdrop && collect_meta {
+                                scrolled_backdrops.push(b);
+                            }
+                            min_y = min_y.min(b[1]);
+                            max_y = max_y.max(b[3]);
+                        }
+                        None => {
+                            if has_backdrop && collect_meta {
+                                *can_scroll_blit = false;
+                            }
+                            min_y = f32::NEG_INFINITY;
+                            max_y = f32::INFINITY;
+                        }
+                    }
+                }
+                i = (pop + 1).min(range_end);
+            }
+            DisplayItem::PushClip { y, h, .. } => {
+                let pop = find_matching_pop(items, i + 1, range_end, 4);
+                let (always_visit, extra_min_y, extra_max_y) = scan_clipped_subtree(
+                    items,
+                    i + 1,
+                    pop,
+                    collect_meta,
+                    scroll_chunks,
+                    fixed_rects,
+                    stickies,
+                    scrolled_backdrops,
+                    can_scroll_blit,
+                );
+                if always_visit {
+                    min_y = f32::NEG_INFINITY;
+                    max_y = f32::INFINITY;
+                } else {
+                    min_y = min_y.min(*y - 2.0).min(extra_min_y);
+                    max_y = max_y.max(*y + *h + 2.0).max(extra_max_y);
+                }
+                i = (pop + 1).min(range_end);
+            }
+            DisplayItem::Backdrop { x, y, w, h, .. } => {
+                if collect_meta && *w > 0.0 && *h > 0.0 {
+                    scrolled_backdrops.push([*x - 1.0, *y - 1.0, *x + *w + 1.0, *y + *h + 1.0]);
+                }
+                min_y = min_y.min(*y - 1.0);
+                max_y = max_y.max(*y + *h + 1.0);
+                i += 1;
+            }
+            item => {
+                if let Some(b) = leaf_item_css_bounds(item) {
+                    min_y = min_y.min(b[1]);
+                    max_y = max_y.max(b[3]);
+                }
+                i += 1;
+            }
+        }
+        if i - chunk_start >= DISPLAY_CHUNK_MIN_ITEMS || i >= range_end {
+            chunks.push(DisplayChunk { start: chunk_start, end: i, min_y, max_y });
+            chunk_start = i;
+            min_y = f32::INFINITY;
+            max_y = f32::NEG_INFINITY;
+        }
+    }
+    chunks
+}
+
+fn build_display_index(items: &[DisplayItem]) -> DisplayIndex {
+    let mut scroll_chunks = HashMap::new();
+    let mut fixed_rects = Vec::new();
+    let mut stickies = Vec::new();
+    let mut scrolled_backdrops = Vec::new();
+    let mut can_scroll_blit = true;
+    let chunks = build_chunks_range(
+        items,
+        0,
+        items.len(),
+        true,
+        &mut scroll_chunks,
+        &mut fixed_rects,
+        &mut stickies,
+        &mut scrolled_backdrops,
+        &mut can_scroll_blit,
+    );
+    DisplayIndex {
+        chunks,
+        scroll_chunks,
+        fixed_rects,
+        stickies,
+        scrolled_backdrops,
+        can_scroll_blit,
+    }
+}
+
+/// Plan a viewport scroll-blit from `old_scroll_y` to `new_scroll_y` (whose
+/// integer device pixel delta is `dy_px != 0`). Returns a list of pairwise-
+/// disjoint device-pixel dirty rectangles to repaint after shifting the
+/// preserved rows in `Canvas::pixels` by `-dy_px`, or `None` if a full-viewport
+/// paint is required or cheaper.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_scroll_blit(
+    page: &LayoutResult,
+    scaled: &mut ScaledImages,
+    old_scroll_y: f32,
+    new_scroll_y: f32,
+    dy_px: i32,
+    scale: f32,
+    vp_w_px: i32,
+    vp_h_px: i32,
+    extra_dirty: &[(i32, i32, i32, i32)],
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    if dy_px == 0 || dy_px.abs() >= vp_h_px || vp_w_px <= 0 || vp_h_px <= 0 {
+        return None;
+    }
+    let idx = scaled.get_or_build_display_index(page);
+    if !idx.can_scroll_blit {
+        return None;
+    }
+    let clip_vp = |x0: i32, y0: i32, x1: i32, y1: i32| -> Option<(i32, i32, i32, i32)> {
+        let cx0 = x0.max(0);
+        let cy0 = y0.max(0);
+        let cx1 = x1.min(vp_w_px);
+        let cy1 = y1.min(vp_h_px);
+        (cx1 > cx0 && cy1 > cy0).then_some((cx0, cy0, cx1 - cx0, cy1 - cy0))
+    };
+
+    let mut dirty: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(8 + extra_dirty.len());
+    // 1. Newly exposed strip at bottom (scrolling down) or top (scrolling up).
+    if dy_px > 0 {
+        dirty.push((0, vp_h_px - dy_px, vp_w_px, dy_px));
+    } else {
+        dirty.push((0, 0, vp_w_px, -dy_px));
+    }
+
+    // 2. Any extra dirty rectangles (e.g. an inner `ElementScroll` on the same frame).
+    for &(ex, ey, ew, eh) in extra_dirty {
+        if let Some(r) = clip_vp(ex, ey, ex + ew, ey + eh) {
+            dirty.push(r);
+        }
+    }
+
+    // 3. `position: fixed` overlays: repaint both where their shifted ghost landed
+    //    and where they sit now.
+    for &[fx0, fy0, fx1, fy1] in &idx.fixed_rects {
+        let rx0 = (fx0 * scale).floor() as i32 - 2;
+        let ry0 = (fy0 * scale).floor() as i32 - 2;
+        let rx1 = (fx1 * scale).ceil() as i32 + 2;
+        let ry1 = (fy1 * scale).ceil() as i32 + 2;
+        if let Some(r) = clip_vp(rx0, ry0, rx1, ry1) {
+            dirty.push(r);
+        }
+        if let Some(r) = clip_vp(rx0, ry0 - dy_px, rx1, ry1 - dy_px) {
+            dirty.push(r);
+        }
+    }
+
+    // 4. `position: sticky` elements whose sticky offset changed during this scroll step.
+    let vp_w_css = vp_w_px as f32 / scale;
+    let vp_h_css = vp_h_px as f32 / scale;
+    for s in &idx.stickies {
+        let (_, old_sdy) = slop_layout::sticky_offset(
+            s.box_rect, s.cb_rect, s.top, s.bottom, s.left, s.right, s.rtl,
+            0.0, old_scroll_y, vp_w_css, vp_h_css,
+        );
+        let (_, new_sdy) = slop_layout::sticky_offset(
+            s.box_rect, s.cb_rect, s.top, s.bottom, s.left, s.right, s.rtl,
+            0.0, new_scroll_y, vp_w_css, vp_h_css,
+        );
+        if (new_sdy - old_sdy).abs() > 1e-4 {
+            let [bx0, by0, bx1, by1] = s.paint_bounds;
+            let rx0 = (bx0 * scale).floor() as i32 - 2;
+            let rx1 = (bx1 * scale).ceil() as i32 + 2;
+            let old_y0 = ((by0 + old_sdy - old_scroll_y) * scale).floor() as i32 - 2;
+            let old_y1 = ((by1 + old_sdy - old_scroll_y) * scale).ceil() as i32 + 2;
+            if let Some(r) = clip_vp(rx0, old_y0 - dy_px, rx1, old_y1 - dy_px) {
+                dirty.push(r);
+            }
+            let new_y0 = ((by0 + new_sdy - new_scroll_y) * scale).floor() as i32 - 2;
+            let new_y1 = ((by1 + new_sdy - new_scroll_y) * scale).ceil() as i32 + 2;
+            if let Some(r) = clip_vp(rx0, new_y0, rx1, new_y1) {
+                dirty.push(r);
+            }
+        }
+    }
+
+    // 5. Non-fixed `backdrop-filter` elements that straddled the viewport edge
+    //    before scroll or overlap any dirty rectangle must be repainted whole so
+    //    their blur edge clamping stays bit-exact.
+    if !idx.scrolled_backdrops.is_empty() {
+        let mut added = true;
+        while added {
+            added = false;
+            for &[bx0, by0, bx1, by1] in &idx.scrolled_backdrops {
+                let rx0 = (bx0 * scale).floor() as i32 - 2;
+                let rx1 = (bx1 * scale).ceil() as i32 + 2;
+                let ny0 = ((by0 - new_scroll_y) * scale).floor() as i32 - 2;
+                let ny1 = ((by1 - new_scroll_y) * scale).ceil() as i32 + 2;
+                let Some(nr) = clip_vp(rx0, ny0, rx1, ny1) else { continue };
+                let oy0 = ((by0 - old_scroll_y) * scale).floor() as i32;
+                let oy1 = ((by1 - old_scroll_y) * scale).ceil() as i32;
+                let already_covered = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                    dx <= nr.0 && dy <= nr.1 && dx + dw >= nr.0 + nr.2 && dy + dh >= nr.1 + nr.3
+                });
+                if already_covered {
+                    continue;
+                }
+                let straddled = oy0 < 0 || oy1 > vp_h_px;
+                let overlaps = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                    dx < nr.0 + nr.2 && nr.0 < dx + dw && dy < nr.1 + nr.3 && nr.1 < dy + dh
+                });
+                if straddled || overlaps {
+                    dirty.push(nr);
+                    added = true;
+                }
+            }
+        }
+    }
+
+    // 6. Coalesce overlapping (and near-adjacent low-waste) rectangles until all
+    //    remaining rectangles are pairwise disjoint.
+    const MERGE_WASTE_PX: i64 = 16_384;
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..dirty.len() {
+            for j in (i + 1)..dirty.len() {
+                let (ax, ay, aw, ah) = dirty[i];
+                let (bx, by, bw, bh) = dirty[j];
+                let ux0 = ax.min(bx);
+                let uy0 = ay.min(by);
+                let ux1 = (ax + aw).max(bx + bw);
+                let uy1 = (ay + ah).max(by + bh);
+                let uw = ux1 - ux0;
+                let uh = uy1 - uy0;
+                let overlaps = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                let union_area = uw as i64 * uh as i64;
+                let sum_area = aw as i64 * ah as i64 + bw as i64 * bh as i64;
+                if overlaps || union_area <= sum_area + MERGE_WASTE_PX {
+                    dirty[i] = (ux0, uy0, uw, uh);
+                    dirty.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+
+    // 7. Only scroll-blit if total repainted pixels < 75% of the viewport.
+    let total_dirty: i64 = dirty.iter().map(|&(_, _, w, h)| w as i64 * h as i64).sum();
+    let vp_area = vp_w_px as i64 * vp_h_px as i64;
+    if total_dirty * 4 >= vp_area * 3 {
+        return None;
+    }
+    Some(dirty)
 }
 
 #[inline(always)]
@@ -927,7 +1623,44 @@ impl ScaledImages {
         self.layer_cache.clear();
         self.layer_cache_bytes = 0;
         self.layer_cache_rev = 0;
+        self.display_index = None;
+        self.display_index_seen_rev = 0;
+        self.display_index_rev = 0;
+        self.display_index_ptr = 0;
+        self.display_index_len = 0;
         self.placed.clear();
+    }
+
+    /// Clear cached image placement rectangles (e.g. after a viewport scroll-blit
+    /// so partial image animation updates fall back cleanly to `layout.boxes`).
+    pub fn clear_placed(&mut self) {
+        self.placed.clear();
+    }
+
+    #[inline]
+    fn has_display_index_for(&self, page: &LayoutResult) -> bool {
+        self.display_index.is_some()
+            && self.display_index_rev == page.revision
+            && self.display_index_ptr == page.items.as_ptr() as usize
+            && self.display_index_len == page.items.len()
+    }
+
+    fn get_or_build_display_index(&mut self, page: &LayoutResult) -> Arc<DisplayIndex> {
+        let ptr = page.items.as_ptr() as usize;
+        let len = page.items.len();
+        if self.display_index_rev == page.revision
+            && self.display_index_ptr == ptr
+            && self.display_index_len == len
+            && let Some(idx) = &self.display_index
+        {
+            return Arc::clone(idx);
+        }
+        let built = Arc::new(build_display_index(&page.items));
+        self.display_index_rev = page.revision;
+        self.display_index_ptr = ptr;
+        self.display_index_len = len;
+        self.display_index = Some(Arc::clone(&built));
+        built
     }
 
     /// Total cached RGBA + coverage bytes held by this painter cache.
@@ -946,7 +1679,7 @@ impl ScaledImages {
     }
 
     fn evict_layer_cache(&mut self, incoming: usize) {
-        while (self.layer_cache_bytes + incoming > MAX_LAYER_CACHE_BYTES || self.layer_cache.len() >= 256) && !self.layer_cache.is_empty() {
+        while (self.layer_cache_bytes + incoming > MAX_LAYER_CACHE_BYTES || self.layer_cache.len() >= 512) && !self.layer_cache.is_empty() {
             let Some(oldest) = self.layer_cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) else { break };
             if let Some((_, buf)) = self.layer_cache.remove(&oldest) {
                 self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(buf.len() * 4);
@@ -1343,8 +2076,65 @@ pub fn paint_viewport(
     }
     canvas.set_clip(Some(content));
     canvas.fill_rect(0, top, content.2, content.3, slop_layout::rgb(page.background));
-    paint_items(canvas, fonts, &page.items, images, scaled, scroll_y, scale, content);
+    // Build `DisplayIndex` lazily on the second paint of a layout revision (or
+    // immediately for very large display lists / scroll-blit) so single-paint
+    // relayout-heavy pages (e.g. spreadsheets) pay zero index build overhead.
+    let use_index = page.items.len() >= DISPLAY_INDEX_MIN_ITEMS
+        && (scaled.has_display_index_for(page)
+            || (page.revision != 0 && scaled.display_index_seen_rev == page.revision)
+            || page.items.len() >= 10_000);
+    scaled.display_index_seen_rev = page.revision;
+    if use_index {
+        let idx = scaled.get_or_build_display_index(page);
+        paint_items_indexed(canvas, fonts, &page.items, &idx, images, scaled, scroll_y, scale, content);
+    } else {
+        paint_items(canvas, fonts, &page.items, images, scaled, scroll_y, scale, content);
+    }
     canvas.set_clip(None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_items_indexed(
+    canvas: &mut Canvas,
+    fonts: &mut FontLibrary,
+    items: &[DisplayItem],
+    index: &DisplayIndex,
+    images: &PageImages,
+    scaled: &mut ScaledImages,
+    scroll_y: f32,
+    scale: f32,
+    content: Clip,
+) {
+    let top = content.1 as f32;
+    let (_, limit_y, _, limit_h) = canvas.limit();
+    let cull_top = top.max(limit_y as f32);
+    let bottom = (limit_y + limit_h) as f32;
+    let mut clips: Vec<Clip> = Vec::new();
+    for chunk in &index.chunks {
+        if chunk.min_y.is_finite() && chunk.max_y.is_finite() {
+            let dev_y0 = top + (chunk.min_y - scroll_y) * scale;
+            let dev_y1 = top + (chunk.max_y - scroll_y) * scale;
+            if dev_y1 < cull_top || dev_y0 > bottom {
+                continue;
+            }
+        }
+        paint_list_indexed(
+            canvas,
+            fonts,
+            &items[chunk.start..chunk.end],
+            items,
+            chunk.start,
+            Some(index),
+            images,
+            scaled,
+            0.0,
+            scroll_y,
+            scale,
+            content,
+            &mut clips,
+        );
+    }
+    canvas.set_clip(Some(content));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1376,13 +2166,34 @@ fn paint_list(
     content: Clip,
     clips: &mut Vec<Clip>,
 ) {
+    paint_list_indexed(canvas, fonts, items, items, 0, None, images, scaled, scroll_x_init, scroll_y, scale, content, clips);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_list_indexed(
+    canvas: &mut Canvas,
+    fonts: &mut FontLibrary,
+    items: &[DisplayItem],
+    full_items: &[DisplayItem],
+    base_idx: usize,
+    index: Option<&DisplayIndex>,
+    images: &PageImages,
+    scaled: &mut ScaledImages,
+    scroll_x_init: f32,
+    scroll_y: f32,
+    scale: f32,
+    content: Clip,
+    clips: &mut Vec<Clip>,
+) {
     let top = content.1 as f32;
     // Items wholly outside the part being painted (both X and Y) are skipped.
-    let (limit_x, limit_y, limit_w, limit_h) = canvas.limit();
+    let limit_rect = canvas.limit();
+    let (limit_x, limit_y, limit_w, limit_h) = limit_rect;
     let cull_left = limit_x as f32;
     let cull_right = (limit_x + limit_w) as f32;
     let cull_top = top.max(limit_y as f32);
     let bottom = (limit_y + limit_h) as f32;
+    let active_limit = intersect(content, limit_rect);
     // Sticky boxes and inner scroll containers shift the painted coordinate origin.
     let scroll_x = std::cell::Cell::new(scroll_x_init);
     let scroll = std::cell::Cell::new(scroll_y);
@@ -1404,6 +2215,7 @@ fn paint_list(
 
     let mut next = 0;
     while next < items.len() {
+        let cur_idx = next;
         let item = &items[next];
         next += 1;
         match item {
@@ -2029,7 +2841,8 @@ fn paint_list(
                 let (x1, y1) = (to_x(*x + *w).round(), to_y(y + h).round());
                 let rect_clip = (x0.clamp(-1e6, 1e6) as i32, y0.clamp(-1e6, 1e6) as i32, (x1 - x0).clamp(0.0, 2e6) as i32, (y1 - y0).clamp(0.0, 2e6) as i32);
                 let clip = intersect(clips.last().copied().unwrap_or(content), rect_clip);
-                if clip.2 <= 0 || clip.3 <= 0 {
+                let vis_clip = intersect(clip, active_limit);
+                if vis_clip.2 <= 0 || vis_clip.3 <= 0 {
                     // Nothing inside this offscreen/empty clip can paint into the
                     // viewport except `PushFixed` descendants (which escape clips).
                     let mut depth = 1usize;
@@ -2137,6 +2950,41 @@ fn paint_list(
                 } else {
                     (0.0, 0.0)
                 };
+                if let Some(idx) = index
+                    && let Some((pop_idx, sub_chunks)) = idx.scroll_chunks.get(&(base_idx + cur_idx))
+                {
+                    let inner_sx = scroll_x.get() - dx;
+                    let inner_sy = scroll.get() - dy;
+                    let eff_clip = intersect(clips.last().copied().unwrap_or(content), active_limit);
+                    let sc_top = (eff_clip.1 as f32).max(cull_top);
+                    let sc_bot = ((eff_clip.1 + eff_clip.3) as f32).min(bottom);
+                    for sc in sub_chunks {
+                        if sc.min_y.is_finite() && sc.max_y.is_finite() {
+                            let dev_y0 = top + (sc.min_y - inner_sy) * scale;
+                            let dev_y1 = top + (sc.max_y - inner_sy) * scale;
+                            if dev_y1 < sc_top || dev_y0 > sc_bot {
+                                continue;
+                            }
+                        }
+                        paint_list_indexed(
+                            canvas,
+                            fonts,
+                            &full_items[sc.start..sc.end],
+                            full_items,
+                            sc.start,
+                            Some(idx),
+                            images,
+                            scaled,
+                            inner_sx,
+                            inner_sy,
+                            scale,
+                            content,
+                            clips,
+                        );
+                    }
+                    next = (*pop_idx + 1).saturating_sub(base_idx);
+                    continue;
+                }
                 scroll_stack.push((dx, dy));
                 if dx != 0.0 {
                     scroll_x.set(scroll_x.get() - dx);
@@ -4053,7 +4901,7 @@ fn is_grouping_flattened(t: &slop_layout::Transform) -> bool {
 }
 
 struct Plane3d<'a> {
-    items: Vec<DisplayItem>,
+    items: std::borrow::Cow<'a, [DisplayItem]>,
     bounds: [f32; 4],
     m_doc: [f32; 16],
     template: &'a slop_layout::Transform,
@@ -4081,7 +4929,7 @@ fn collect_3d_planes<'a>(items: &'a [DisplayItem], parent_m_doc: [f32; 16], own_
                     if has_drawable_items(&own_items) {
                         let bounds = effective_transform_bounds(&own_items, own_t.bounds);
                         let order = planes.len();
-                        planes.push(Plane3d { items: std::mem::take(&mut own_items), bounds, m_doc: parent_m_doc, template: own_t, order });
+                        planes.push(Plane3d { items: std::borrow::Cow::Owned(std::mem::take(&mut own_items)), bounds, m_doc: parent_m_doc, template: own_t, order });
                     } else {
                         own_items.clear();
                     }
@@ -4109,7 +4957,7 @@ fn collect_3d_planes<'a>(items: &'a [DisplayItem], parent_m_doc: [f32; 16], own_
                 } else if has_drawable_items(child_inner) {
                     let bounds = effective_transform_bounds(child_inner, child_t.bounds);
                     let order = planes.len();
-                    planes.push(Plane3d { items: child_inner.to_vec(), bounds, m_doc: child_m_doc, template: child_t, order });
+                    planes.push(Plane3d { items: std::borrow::Cow::Borrowed(child_inner), bounds, m_doc: child_m_doc, template: child_t, order });
                 }
                 i = end + 1;
             }
@@ -4122,12 +4970,34 @@ fn collect_3d_planes<'a>(items: &'a [DisplayItem], parent_m_doc: [f32; 16], own_
     if !own_items.is_empty() && has_drawable_items(&own_items) {
         let bounds = effective_transform_bounds(&own_items, own_t.bounds);
         let order = planes.len();
-        planes.push(Plane3d { items: own_items, bounds, m_doc: parent_m_doc, template: own_t, order });
+        planes.push(Plane3d { items: std::borrow::Cow::Owned(own_items), bounds, m_doc: parent_m_doc, template: own_t, order });
+    }
+}
+
+enum PlanePixels {
+    Owned(Vec<u32>),
+    Cached(Arc<Vec<u32>>),
+}
+
+impl PlanePixels {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            PlanePixels::Owned(v) => v,
+            PlanePixels::Cached(v) => v,
+        }
+    }
+
+    #[inline]
+    fn recycle(self, pool: &mut Vec<Vec<u32>>) {
+        if let PlanePixels::Owned(v) = self {
+            recycle_scratch_layer(pool, v);
+        }
     }
 }
 
 struct PreparedPlane3d {
-    layer: Canvas,
+    pixels: PlanePixels,
     w: usize,
     h: usize,
     sx0: f32,
@@ -4140,21 +5010,23 @@ struct PreparedPlane3d {
     y1: i32,
     blend_mode: slop_style::BlendMode,
     axis_aligned: bool,
+    op_u8: u32,
     order: usize,
 }
 
 impl PreparedPlane3d {
     #[inline]
     fn sample_premul_u8(&self, u_raw: f32, v_raw: f32) -> Option<[u32; 4]> {
+        let pixels = self.pixels.as_slice();
         let w_i = self.w as i32;
         let h_i = self.h as i32;
-        if self.axis_aligned {
+        let [r, g, b, a] = if self.axis_aligned {
             let ix = u_raw.floor() as i32;
             let iy = v_raw.floor() as i32;
             if ix < 0 || iy < 0 || ix >= w_i || iy >= h_i {
                 return None;
             }
-            let p = self.layer.pixels[iy as usize * self.w + ix as usize];
+            let p = pixels[iy as usize * self.w + ix as usize];
             if p == VIDEO_HOLE {
                 return None;
             }
@@ -4162,53 +5034,68 @@ impl PreparedPlane3d {
             if a == 0 {
                 return None;
             }
-            return Some([(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff, a]);
-        }
-        let u = u_raw - 0.5;
-        let v = v_raw - 0.5;
-        let u0f = u.floor();
-        let v0f = v.floor();
-        let u0 = u0f as i32;
-        let v0 = v0f as i32;
-        let fu = ((u - u0f) * 256.0 + 0.5) as u32;
-        let fv = ((v - v0f) * 256.0 + 0.5) as u32;
-        let iu = 256 - fu;
-        let iv = 256 - fv;
-        let (p00, p10, p01, p11) = if u0 >= 0 && v0 >= 0 && u0 + 1 < w_i && v0 + 1 < h_i {
-            let r0 = v0 as usize * self.w + u0 as usize;
-            let r1 = r0 + self.w;
-            (self.layer.pixels[r0], self.layer.pixels[r0 + 1], self.layer.pixels[r1], self.layer.pixels[r1 + 1])
+            [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff, a]
         } else {
-            let get = |x: i32, y: i32| -> u32 {
-                if x < 0 || y < 0 || x >= w_i || y >= h_i {
-                    VIDEO_HOLE
-                } else {
-                    self.layer.pixels[y as usize * self.w + x as usize]
-                }
+            let u = u_raw - 0.5;
+            let v = v_raw - 0.5;
+            let u0f = u.floor();
+            let v0f = v.floor();
+            let u0 = u0f as i32;
+            let v0 = v0f as i32;
+            let fu = ((u - u0f) * 256.0 + 0.5) as u32;
+            let fv = ((v - v0f) * 256.0 + 0.5) as u32;
+            let iu = 256 - fu;
+            let iv = 256 - fv;
+            let (p00, p10, p01, p11) = if u0 >= 0 && v0 >= 0 && u0 + 1 < w_i && v0 + 1 < h_i {
+                let r0 = v0 as usize * self.w + u0 as usize;
+                let r1 = r0 + self.w;
+                (pixels[r0], pixels[r0 + 1], pixels[r1], pixels[r1 + 1])
+            } else {
+                let get = |x: i32, y: i32| -> u32 {
+                    if x < 0 || y < 0 || x >= w_i || y >= h_i {
+                        VIDEO_HOLE
+                    } else {
+                        pixels[y as usize * self.w + x as usize]
+                    }
+                };
+                (get(u0, v0), get(u0 + 1, v0), get(u0, v0 + 1), get(u0 + 1, v0 + 1))
             };
-            (get(u0, v0), get(u0 + 1, v0), get(u0, v0 + 1), get(u0 + 1, v0 + 1))
-        };
-        if p00 == VIDEO_HOLE && p10 == VIDEO_HOLE && p01 == VIDEO_HOLE && p11 == VIDEO_HOLE {
-            return None;
-        }
-        let w00 = iu * iv;
-        let w10 = fu * iv;
-        let w01 = iu * fv;
-        let w11 = fu * fv;
-        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
-        for (p, wgt) in [(p00, w00), (p10, w10), (p01, w01), (p11, w11)] {
-            if p != VIDEO_HOLE && wgt != 0 {
-                r += ((p >> 16) & 0xff) * wgt;
-                g += ((p >> 8) & 0xff) * wgt;
-                b += (p & 0xff) * wgt;
-                a += (255 - (p >> 24)) * wgt;
+            if p00 == VIDEO_HOLE && p10 == VIDEO_HOLE && p01 == VIDEO_HOLE && p11 == VIDEO_HOLE {
+                return None;
             }
+            let w00 = iu * iv;
+            let w10 = fu * iv;
+            let w01 = iu * fv;
+            let w11 = fu * fv;
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for (p, wgt) in [(p00, w00), (p10, w10), (p01, w01), (p11, w11)] {
+                if p != VIDEO_HOLE && wgt != 0 {
+                    r += ((p >> 16) & 0xff) * wgt;
+                    g += ((p >> 8) & 0xff) * wgt;
+                    b += (p & 0xff) * wgt;
+                    a += (255 - (p >> 24)) * wgt;
+                }
+            }
+            let sa = (a + 32768) >> 16;
+            if sa == 0 {
+                return None;
+            }
+            [((r + 32768) >> 16).min(sa), ((g + 32768) >> 16).min(sa), ((b + 32768) >> 16).min(sa), sa]
+        };
+        if self.op_u8 < 255 {
+            let sa = div255_u32(a * self.op_u8);
+            if sa == 0 {
+                return None;
+            }
+            Some([
+                div255_u32(r * self.op_u8).min(sa),
+                div255_u32(g * self.op_u8).min(sa),
+                div255_u32(b * self.op_u8).min(sa),
+                sa,
+            ])
+        } else {
+            Some([r, g, b, a])
         }
-        let sa = (a + 32768) >> 16;
-        if sa == 0 {
-            return None;
-        }
-        Some([((r + 32768) >> 16).min(sa), ((g + 32768) >> 16).min(sa), ((b + 32768) >> 16).min(sa), sa])
     }
 
     /// Sample this plane at document coordinate `(dx_doc, dy_doc)`; returns
@@ -4296,6 +5183,7 @@ fn prepare_plane_3d(
     canvas: &Canvas,
     fonts: &mut FontLibrary,
     items: &[DisplayItem],
+    allow_cache: bool,
     bounds: [f32; 4],
     m_doc: [f32; 16],
     t: &slop_layout::Transform,
@@ -4379,6 +5267,58 @@ fn prepare_plane_3d(
         return None;
     }
 
+    let has_blur = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|op| matches!(op, slop_style::FilterOp::Blur(b) if *b > 0.0)));
+    let has_svg_filter = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })));
+    let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    let axis_aligned = !has_blur
+        && m_doc[3].abs() < 1e-6
+        && m_doc[7].abs() < 1e-6
+        && m_doc[1].abs() < 1e-6
+        && m_doc[4].abs() < 1e-6;
+    let cache_key = if allow_cache
+        && scaled.in_layer == 0
+        && scaled.layer_cache_rev != 0
+        && t.mask.is_none()
+        && !has_svg_filter
+        && w * h <= 512 * 512
+        && is_static_layer_items(items)
+    {
+        Some(LayerCacheKey {
+            items_ptr: items.as_ptr() as usize,
+            items_len: items.len(),
+            w,
+            h,
+            scale_bits: scale.to_bits(),
+        })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key
+        && scaled.layer_cache.contains_key(&key)
+    {
+        let tick = scaled.next_tick();
+        if let Some((t_slot, pixels)) = scaled.layer_cache.get_mut(&key) {
+            *t_slot = tick;
+            return Some(PreparedPlane3d {
+                pixels: PlanePixels::Cached(Arc::clone(pixels)),
+                w,
+                h,
+                sx0,
+                sy0,
+                h_inv,
+                m_doc,
+                x0,
+                y0,
+                x1,
+                y1,
+                blend_mode: t.blend_mode,
+                axis_aligned,
+                op_u8,
+                order,
+            });
+        }
+    }
+
     let can_paint_in_place = !items.iter().any(|i| matches!(i, DisplayItem::PushSticky { .. } | DisplayItem::PushFixed));
     let shifted: Vec<DisplayItem>;
     let paint_items: &[DisplayItem];
@@ -4418,7 +5358,6 @@ fn prepare_plane_3d(
         }
         return None;
     }
-    let has_blur = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|op| matches!(op, slop_style::FilterOp::Blur(b) if *b > 0.0)));
     if let Some(ops) = t.filter.as_deref().filter(|o| !o.is_empty()) {
         apply_canvas_filter_chain_with_scratch(&mut layer, ops, scale, [pad * scale, pad * scale, bw * scale, bh * scale], &mut scaled.filter_scratch);
     }
@@ -4450,8 +5389,8 @@ fn prepare_plane_3d(
             }
         })
     });
-    let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-    if clip_cov.is_some() || mask_cov.is_some() || op_u8 < 255 {
+    let bake_op = if cache_key.is_some() { 255 } else { op_u8 };
+    if clip_cov.is_some() || mask_cov.is_some() || bake_op < 255 {
         let clip_slice = clip_cov.as_deref();
         let mask_slice = mask_cov.as_deref();
         for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
@@ -4459,7 +5398,7 @@ fn prepare_plane_3d(
             if p == VIDEO_HOLE {
                 continue;
             }
-            let mut cov = op_u8;
+            let mut cov = bake_op;
             if let Some(cs) = clip_slice {
                 let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 if c == 0 {
@@ -4497,13 +5436,21 @@ fn prepare_plane_3d(
             }
         }
     }
-    let axis_aligned = !has_blur
-        && m_doc[3].abs() < 1e-6
-        && m_doc[7].abs() < 1e-6
-        && m_doc[1].abs() < 1e-6
-        && m_doc[4].abs() < 1e-6;
+    let (pixels, final_op) = if let Some(key) = cache_key {
+        let bytes = layer.pixels.len() * 4;
+        scaled.evict_layer_cache(bytes);
+        let tick = scaled.next_tick();
+        let arc = Arc::new(layer.pixels);
+        if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, Arc::clone(&arc))) {
+            scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.len() * 4);
+        }
+        scaled.layer_cache_bytes += bytes;
+        (PlanePixels::Cached(arc), op_u8)
+    } else {
+        (PlanePixels::Owned(layer.pixels), 255)
+    };
     Some(PreparedPlane3d {
-        layer,
+        pixels,
         w,
         h,
         sx0,
@@ -4516,6 +5463,7 @@ fn prepare_plane_3d(
         y1,
         blend_mode: t.blend_mode,
         axis_aligned,
+        op_u8: final_op,
         order,
     })
 }
@@ -4536,9 +5484,9 @@ fn paint_plane_3d(
     top: f32,
     clip: Clip,
 ) {
-    if let Some(plane) = prepare_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_x, scroll_y, scale, top, clip, 0) {
+    if let Some(plane) = prepare_plane_3d(canvas, fonts, items, true, bounds, m_doc, t, images, scaled, scroll_x, scroll_y, scale, top, clip, 0) {
         plane.composite_into(canvas, scroll_x, scroll_y, scale, top);
-        recycle_scratch_layer(&mut scaled.scratch_layers, plane.layer.pixels);
+        plane.pixels.recycle(&mut scaled.scratch_layers);
     }
 }
 
@@ -4714,6 +5662,7 @@ fn is_static_layer_items(items: &[DisplayItem]) -> bool {
     for item in items {
         match item {
             DisplayItem::Rect { .. }
+            | DisplayItem::Backdrop { .. }
             | DisplayItem::RoundRect { .. }
             | DisplayItem::Shadow { .. }
             | DisplayItem::Border { .. }
@@ -4955,6 +5904,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                 canvas,
                 fonts,
                 &plane.items,
+                matches!(plane.items, std::borrow::Cow::Borrowed(_)),
                 plane.bounds,
                 plane.m_doc,
                 plane.template,
@@ -4976,7 +5926,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         if prepared.len() == 1 {
             let plane = prepared.pop().unwrap();
             plane.composite_into(canvas, scroll_x, scroll_y, scale, top);
-            recycle_scratch_layer(&mut scaled.scratch_layers, plane.layer.pixels);
+            plane.pixels.recycle(&mut scaled.scratch_layers);
             return;
         }
         // Partition planes whose screen-space bounding boxes do not overlap any
@@ -5004,7 +5954,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         }
         if !any_overlap {
             for p in prepared {
-                recycle_scratch_layer(&mut scaled.scratch_layers, p.layer.pixels);
+                p.pixels.recycle(&mut scaled.scratch_layers);
             }
             return;
         }
@@ -5079,7 +6029,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             }
         }
         for p in prepared {
-            recycle_scratch_layer(&mut scaled.scratch_layers, p.layer.pixels);
+            p.pixels.recycle(&mut scaled.scratch_layers);
         }
         return;
     }
@@ -5388,7 +6338,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             let bytes = layer.pixels.len() * 4;
             scaled.evict_layer_cache(bytes);
             let tick = scaled.next_tick();
-            if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, layer.pixels)) {
+            if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, Arc::new(layer.pixels))) {
                 scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.len() * 4);
             }
             scaled.layer_cache_bytes += bytes;
@@ -8234,6 +9184,209 @@ mod video_hole_tests {
             with_skip.blend_coverage_u8(&m.coverage, m.w, m.h, 10, 10, 0x00ff_ffff, 31, m.skip);
             without_skip.blend_coverage_u8(&m.coverage, m.w, m.h, 10, 10, 0x00ff_ffff, 31, None);
             assert_eq!(with_skip.pixels, without_skip.pixels, "inset shadow skip must match full blend bit-for-bit");
+        }
+    }
+
+    #[test]
+    fn display_index_and_scroll_blit_match_full_paint_bit_exact() {
+        let mut body = String::from(
+            r#"<!doctype html><style>
+            body { margin: 0; background: #0d1117; color: #e6edf3; font-family: sans-serif; }
+            .topbar { position: sticky; top: 0; height: 36px; background: #161b22; border-bottom: 1px solid #30363d; padding: 6px 12px; z-index: 20; }
+            .glass { position: fixed; top: 36px; left: 0; right: 0; height: 34px; background: rgba(15,23,42,0.55); backdrop-filter: blur(8px) saturate(1.4); z-index: 15; padding: 6px 12px; }
+            .badge { position: fixed; bottom: 8px; right: 10px; background: #1f6feb; padding: 4px 8px; border-radius: 6px; z-index: 30; }
+            .sec-hdr { position: sticky; top: 70px; height: 24px; background: #21262d; padding: 2px 10px; z-index: 5; }
+            .card {
+                margin: 10px 14px; padding: 10px; border-radius: 10px;
+                background: linear-gradient(135deg, #1e293b, #0f172a);
+                box-shadow: 0 4px 12px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.12);
+                filter: drop-shadow(0 3px 6px rgba(56,189,248,0.28));
+                overflow: hidden;
+            }
+            .frost-card {
+                margin: 10px 14px; height: 50px; border-radius: 8px;
+                background: rgba(56,189,248,0.2); backdrop-filter: blur(6px);
+            }
+            .inner-scroller { height: 110px; overflow-y: auto; margin: 10px 14px; border: 1px solid #30363d; }
+            .inner-row { height: 22px; padding: 2px 6px; border-bottom: 1px solid #21262d; }
+            </style><div class="topbar">Sticky Topbar</div><div class="glass">Frosted Glass Fixed</div>"#,
+        );
+        body.push_str("<div class=\"inner-scroller\">");
+        for i in 0..80 {
+            body.push_str(&format!("<div class=\"inner-row\">Inner message #{i}</div>"));
+        }
+        body.push_str("</div>");
+        for s in 0..4 {
+            body.push_str(&format!("<section><div class=\"sec-hdr\">Section #{s}</div>"));
+            for i in 0..12 {
+                if s == 1 && i == 2 {
+                    body.push_str("<div class=\"frost-card\">Scrolled backdrop</div>");
+                } else {
+                    body.push_str(&format!("<div class=\"card\">Card {s}-{i}: shadow + filter + clip</div>"));
+                }
+            }
+            body.push_str("</section>");
+        }
+        body.push_str("<div class=\"badge\">Fixed Pill</div>");
+
+        let dom = slop_html::parse(&body);
+        let author: Vec<slop_style::AuthorSheet> = dom
+            .descendants(slop_html::Document::ROOT)
+            .filter(|&n| dom.element(n).is_some_and(|e| e.is_html("style")))
+            .map(|n| slop_style::AuthorSheet {
+                sheet: std::sync::Arc::new(slop_css::parse_stylesheet(&dom.text_content(n))),
+                media: None,
+                scope: None,
+                owner_parent: None,
+            })
+            .collect();
+        let (vw, vh) = (360usize, 320usize);
+        let styles = slop_style::style_document(&dom, &author, &slop_css::MediaEnv { width: vw as f32, height: vh as f32, device_pixel_ratio: 1.0 });
+        let mut fonts = FontLibrary::new();
+        let layout = slop_layout::layout(&dom, &styles, &mut fonts, vw as f32);
+        assert!(layout.items.len() >= DISPLAY_INDEX_MIN_ITEMS, "test page must exercise DisplayIndex");
+        let images = PageImages::default();
+
+        // 1. Verify indexed paint matches unindexed paint bit-for-bit across scroll positions.
+        let mut indexed_scaled = ScaledImages::default();
+        let mut unindexed_scaled = ScaledImages::default();
+        for &sy in &[0.0f32, 60.0, 180.0, 420.0, 750.0] {
+            let mut c_idx = Canvas::new(vw, vh);
+            paint_viewport(&mut c_idx, &mut fonts, &layout, &images, &mut indexed_scaled, sy, 1.0, 0);
+
+            let mut c_ref = Canvas::new(vw, vh);
+            let content = (0, 0, vw as i32, vh as i32);
+            c_ref.set_clip(Some(content));
+            c_ref.fill_rect(0, 0, vw as i32, vh as i32, slop_layout::rgb(layout.background));
+            paint_items(&mut c_ref, &mut fonts, &layout.items, &images, &mut unindexed_scaled, sy, 1.0, content);
+            c_ref.set_clip(None);
+            assert_eq!(c_idx.pixels, c_ref.pixels, "DisplayIndex paint diverged from unindexed at scroll_y={sy}");
+        }
+        assert!(indexed_scaled.has_display_index_for(&layout), "expected DisplayIndex to be built and exercised");
+
+        // 2. Verify multi-step viewport scroll-blit (down & up) matches fresh full paint bit-for-bit.
+        let mut blit_scaled = ScaledImages::default();
+        let mut c_blit = Canvas::new(vw, vh);
+        let mut cur_y = 0i32;
+        paint_viewport(&mut c_blit, &mut fonts, &layout, &images, &mut blit_scaled, 0.0, 1.0, 0);
+        for &next_y in &[48i32, 120, 210, 310, 220, 140, 260, 180, 90, 0] {
+            let dy_px = next_y - cur_y;
+            let dirty = plan_scroll_blit(
+                &layout,
+                &mut blit_scaled,
+                cur_y as f32,
+                next_y as f32,
+                dy_px,
+                1.0,
+                vw as i32,
+                vh as i32,
+                &[],
+            )
+            .expect("expected scroll-blit plan to activate for moderate scroll delta");
+            if dy_px > 0 {
+                let s = dy_px as usize;
+                c_blit.pixels.copy_within(s * vw..vh * vw, 0);
+            } else {
+                let s = (-dy_px) as usize;
+                c_blit.pixels.copy_within(0..(vh - s) * vw, s * vw);
+            }
+            blit_scaled.clear_placed();
+            for r in dirty {
+                c_blit.set_limit(Some(r));
+                paint_viewport(&mut c_blit, &mut fonts, &layout, &images, &mut blit_scaled, next_y as f32, 1.0, 0);
+            }
+            c_blit.set_limit(None);
+            cur_y = next_y;
+
+            let mut c_full = Canvas::new(vw, vh);
+            let mut ref_scaled = ScaledImages::default();
+            paint_viewport(&mut c_full, &mut fonts, &layout, &images, &mut ref_scaled, next_y as f32, 1.0, 0);
+            assert_eq!(c_blit.pixels, c_full.pixels, "scroll-blit diverged from full paint at scroll_y={next_y} (dy={dy_px})");
+        }
+    }
+
+    #[test]
+    fn plane_3d_layer_cache_matches_uncached_across_opacity_and_scroll() {
+        let html = r#"<!doctype html><style>
+            body { margin: 0; background: #0b1020; }
+            .stage { perspective: 900px; padding: 12px; }
+            .grid { transform-style: preserve-3d; display: flex; gap: 12px; }
+            .card {
+                width: 120px; height: 80px; border-radius: 10px;
+                background: rgba(20, 32, 54, 0.72);
+                border: 1px solid rgba(255,255,255,0.2);
+                backdrop-filter: blur(6px);
+                filter: drop-shadow(0 4px 8px rgba(0,0,0,0.45));
+                clip-path: polygon(6% 0%, 100% 0%, 94% 100%, 0% 100%);
+                transform: rotate3d(1, 1, 0, 12deg) translateZ(8px);
+                opacity: 0.85;
+            }
+        </style><div class="stage"><div class="grid"><div class="card">Card A</div><div class="card">Card B</div></div></div>"#;
+        let dom = slop_html::parse(html);
+        let author: Vec<slop_style::AuthorSheet> = dom
+            .descendants(slop_html::Document::ROOT)
+            .filter(|&n| dom.element(n).is_some_and(|e| e.is_html("style")))
+            .map(|n| slop_style::AuthorSheet {
+                sheet: std::sync::Arc::new(slop_css::parse_stylesheet(&dom.text_content(n))),
+                media: None,
+                scope: None,
+                owner_parent: None,
+            })
+            .collect();
+        let (vw, vh) = (320usize, 180usize);
+        let styles = slop_style::style_document(&dom, &author, &slop_css::MediaEnv { width: vw as f32, height: vh as f32, device_pixel_ratio: 1.0 });
+        let mut fonts = FontLibrary::new();
+        let mut layout = slop_layout::layout(&dom, &styles, &mut fonts, vw as f32);
+        let images = PageImages::default();
+
+        // Populate 3D layer cache on frame 1.
+        let mut cached = ScaledImages::default();
+        let mut c0 = Canvas::new(vw, vh);
+        paint_viewport(&mut c0, &mut fonts, &layout, &images, &mut cached, 0.0, 1.0, 0);
+        assert!(cached.layer_cache.len() >= 2, "expected both 3D cards to populate layer_cache, got {}", cached.layer_cache.len());
+
+        // 1. At opacity = 1.0, cached 3D layer must be bit-for-bit identical across scroll.
+        for item in &mut layout.items {
+            if let DisplayItem::PushTransform(t) = item {
+                if t.matrix3d.is_some() && !t.preserve_3d {
+                    t.opacity = Some(1.0);
+                }
+            }
+        }
+        let mut c_hit_opaque = Canvas::new(vw, vh);
+        paint_viewport(&mut c_hit_opaque, &mut fonts, &layout, &images, &mut cached, 10.0, 1.0, 0);
+        let saved_rev = layout.revision;
+        layout.revision = 0;
+        let mut fresh_opaque = ScaledImages::default();
+        let mut c_ref_opaque = Canvas::new(vw, vh);
+        paint_viewport(&mut c_ref_opaque, &mut fonts, &layout, &images, &mut fresh_opaque, 10.0, 1.0, 0);
+        assert!(fresh_opaque.layer_cache.is_empty());
+        assert_eq!(c_hit_opaque.pixels, c_ref_opaque.pixels, "3D cached layer at opacity=1 must be bit-exact");
+
+        // 2. Mutate opacity to 0.6 in place (like compositor animation) without bumping layout.revision.
+        layout.revision = saved_rev;
+        for item in &mut layout.items {
+            if let DisplayItem::PushTransform(t) = item {
+                if t.matrix3d.is_some() && !t.preserve_3d {
+                    t.opacity = Some(0.6);
+                }
+            }
+        }
+        let mut c_hit = Canvas::new(vw, vh);
+        paint_viewport(&mut c_hit, &mut fonts, &layout, &images, &mut cached, 10.0, 1.0, 0);
+
+        // Fresh uncached render (layout.revision == 0 disables layer_cache).
+        layout.revision = 0;
+        let mut fresh = ScaledImages::default();
+        let mut c_ref = Canvas::new(vw, vh);
+        paint_viewport(&mut c_ref, &mut fonts, &layout, &images, &mut fresh, 10.0, 1.0, 0);
+        assert!(fresh.layer_cache.is_empty());
+
+        for (idx, (&a, &b)) in c_hit.pixels.iter().zip(c_ref.pixels.iter()).enumerate() {
+            let dr = (((a >> 16) & 0xff) as i32 - ((b >> 16) & 0xff) as i32).abs();
+            let dg = (((a >> 8) & 0xff) as i32 - ((b >> 8) & 0xff) as i32).abs();
+            let db = ((a & 0xff) as i32 - (b & 0xff) as i32).abs();
+            assert!(dr <= 2 && dg <= 2 && db <= 2, "3D cached layer pixel {idx} diverged: hit={a:#010x} ref={b:#010x}");
         }
     }
 }
