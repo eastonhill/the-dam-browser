@@ -4726,7 +4726,8 @@ fn is_static_layer_items(items: &[DisplayItem]) -> bool {
             | DisplayItem::LayerContent
             | DisplayItem::PopLayer => {}
             DisplayItem::PushTransform(tr) => {
-                if tr.mask.is_some()
+                if tr.node.is_some()
+                    || tr.mask.is_some()
                     || tr.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })))
                 {
                     return false;
@@ -4734,7 +4735,8 @@ fn is_static_layer_items(items: &[DisplayItem]) -> bool {
             }
             DisplayItem::PushLayer { transform, .. } => {
                 if let Some(tr) = transform {
-                    if tr.mask.is_some()
+                    if tr.node.is_some()
+                        || tr.mask.is_some()
                         || tr.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })))
                     {
                         return false;
@@ -4875,6 +4877,64 @@ fn blit_premul_identity(canvas: &mut Canvas, pixels: &[u32], w: usize, bx0: i32,
             let p = src_row[i];
             if p != VIDEO_HOLE {
                 dst_row[i] = src_over_premul_pixel(p, dst_row[i]);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Blit a premultiplied `VIDEO_HOLE`-transparent layer onto `canvas` modulated
+/// by an 8-bit group opacity `op_u8` (`1..=254`), preserving cached pre-opacity
+/// pixels across opacity animations.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blit_premul_identity_alpha(canvas: &mut Canvas, pixels: &[u32], w: usize, bx0: i32, bx1: i32, by0: i32, by1: i32, du: i32, dv: i32, op_u8: u32) {
+    let cw_px = canvas.width;
+    let u0 = (bx0 + du) as usize;
+    let u1 = (bx1 + du) as usize;
+    let span = u1 - u0;
+    for py in by0..by1 {
+        let v = (py + dv) as usize;
+        let src_row = &pixels[v * w + u0..v * w + u1];
+        let dst_row = &mut canvas.pixels[py as usize * cw_px + bx0 as usize..py as usize * cw_px + bx1 as usize];
+        let mut i = 0;
+        while i + 4 <= span {
+            let p0 = src_row[i];
+            let p1 = src_row[i + 1];
+            let p2 = src_row[i + 2];
+            let p3 = src_row[i + 3];
+            if p0 == VIDEO_HOLE && p1 == VIDEO_HOLE && p2 == VIDEO_HOLE && p3 == VIDEO_HOLE {
+                i += 4;
+                continue;
+            }
+            for k in 0..4 {
+                let p = src_row[i + k];
+                if p != VIDEO_HOLE {
+                    let sa = div255_u32((255 - (p >> 24)) * op_u8);
+                    if sa != 0 {
+                        let s_inv = 255 - sa;
+                        let sr = div255_u32(((p >> 16) & 0xff) * op_u8);
+                        let sg = div255_u32(((p >> 8) & 0xff) * op_u8);
+                        let sb = div255_u32((p & 0xff) * op_u8);
+                        let mp = (s_inv << 24) | (sr << 16) | (sg << 8) | sb;
+                        dst_row[i + k] = src_over_premul_pixel(mp, dst_row[i + k]);
+                    }
+                }
+            }
+            i += 4;
+        }
+        while i < span {
+            let p = src_row[i];
+            if p != VIDEO_HOLE {
+                let sa = div255_u32((255 - (p >> 24)) * op_u8);
+                if sa != 0 {
+                    let s_inv = 255 - sa;
+                    let sr = div255_u32(((p >> 16) & 0xff) * op_u8);
+                    let sg = div255_u32(((p >> 8) & 0xff) * op_u8);
+                    let sb = div255_u32((p & 0xff) * op_u8);
+                    let mp = (s_inv << 24) | (sr << 16) | (sg << 8) | sb;
+                    dst_row[i] = src_over_premul_pixel(mp, dst_row[i]);
+                }
             }
             i += 1;
         }
@@ -5134,6 +5194,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     } else {
         None
     };
+    let dynamic_opacity = t.node.is_some();
     if let Some(key) = cache_key {
         if scaled.layer_cache.contains_key(&key) {
             let tick = scaled.next_tick();
@@ -5146,7 +5207,12 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                 let by0 = y0.max(-dv);
                 let by1 = y1.min(h as i32 - dv);
                 if bx0 < bx1 && by0 < by1 {
-                    blit_premul_identity(canvas, pixels, w, bx0, bx1, by0, by1, du, dv);
+                    let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                    if dynamic_opacity && op_u8 < 255 {
+                        blit_premul_identity_alpha(canvas, pixels, w, bx0, bx1, by0, by1, du, dv, op_u8);
+                    } else {
+                        blit_premul_identity(canvas, pixels, w, bx0, bx1, by0, by1, du, dv);
+                    }
                 }
             }
             return;
@@ -5272,16 +5338,18 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         let by1 = y1.min(h as i32 - dv);
         let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         if let Some(key) = cache_key {
-            // Bake opacity and clip-path coverage directly into `layer.pixels`
-            // so subsequent scroll frames blit with zero per-pixel mask math.
-            if clip_cov.is_some() || op_u8 < 255 {
+            // Bake clip-path (and static group opacity for non-animated layers)
+            // into `layer.pixels`. For compositor-animated layers (`t.node.is_some()`),
+            // keep pixels pre-opacity so animated opacity frames reuse the cache.
+            let bake_op = if dynamic_opacity { 255 } else { op_u8 };
+            if clip_cov.is_some() || bake_op < 255 {
                 let clip_slice = clip_cov.as_deref();
                 for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
                     let p = *p_ref;
                     if p == VIDEO_HOLE {
                         continue;
                     }
-                    let mut cov_u8 = op_u8;
+                    let mut cov_u8 = bake_op;
                     if let Some(cs) = clip_slice {
                         let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                         if c == 0 {
@@ -5311,7 +5379,11 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                 }
             }
             if bx0 < bx1 && by0 < by1 {
-                blit_premul_identity(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv);
+                if dynamic_opacity && op_u8 < 255 {
+                    blit_premul_identity_alpha(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv, op_u8);
+                } else {
+                    blit_premul_identity(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv);
+                }
             }
             let bytes = layer.pixels.len() * 4;
             scaled.evict_layer_cache(bytes);

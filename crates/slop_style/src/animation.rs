@@ -5077,6 +5077,10 @@ fn debug_animations() -> bool {
 /// Compositor-only animated properties for one element at a given timestamp.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositorValues {
+    /// Whether this node actively animates `transform` (when `false`, `matrix`
+    /// and `translate` are only the element's static base values and 3D
+    /// transforms on the layer stay untouched).
+    pub animates_transform: bool,
     /// 2×2 linear transform `[a, b, c, d]` (`None` = identity `[1, 0, 0, 1]`).
     pub matrix: Option<[f32; 4]>,
     /// Translation `(tx, ty)` resolved against the element's border-box size.
@@ -5765,14 +5769,16 @@ impl Animations {
         }
         old.retain(|t| now < t.end());
 
-        // Fast path: unchanged stationary element with no running transitions or
-        // animation overrides — before-change and after-change styles are equal,
-        // so no transition can start and we can reuse the existing Arc directly.
+        // Fast path: unchanged element with no running transitions —
+        // before-change and after-change styles (and the set of animation-
+        // excluded properties) are equal, so no transition can start and we
+        // can reuse the existing `Arc<StaticBeforeChange>` directly without
+        // cloning `ComputedStyle` or `specified`.
         if old.is_empty()
-            && anim_overrides.is_empty()
             && let Some(BeforeChange::Static(ref sb)) = before
-            && sb.excluded.is_empty()
             && sb.patched.is_empty()
+            && sb.excluded.len() == anim_overrides.len()
+            && sb.excluded.iter().zip(anim_overrides.iter()).all(|(e, (p, _))| e == p)
             && sb.registered.len() == registry.map_or(0, |r| r.len())
             && *sb.style == *style
             && sb.specified.len() == specified.len()
@@ -6201,7 +6207,7 @@ impl Animations {
             } else {
                 None
             };
-            out.push((node, CompositorValues { matrix, translate, opacity }));
+            out.push((node, CompositorValues { animates_transform: track.animates_transform, matrix, translate, opacity }));
         }
         self.now = now;
         Some(out)

@@ -2624,6 +2624,71 @@ fn try_update_paint_only_patches_will_change_2d_translate_in_place() {
 }
 
 #[test]
+fn apply_compositor_animations_updates_opacity_on_3d_layer_and_2d_transform_in_place() {
+    let html = "<style>\
+        @keyframes pulse { 0% { opacity: 0.2; } 100% { opacity: 1.0; } }\
+        @keyframes slide { 0% { transform: translateX(0px); } 100% { transform: translateX(100px); } }\
+        #card3d { width: 120px; height: 80px; background: #224466; transform: rotate3d(1, 1, 0, 12deg) translateZ(8px); animation: pulse 1000ms linear infinite; }\
+        #slider { width: 60px; height: 40px; background: #662244; animation: slide 1000ms linear infinite; }\
+        </style><div id=card3d><span>child</span></div><div id=slider><span>s</span></div>";
+    let doc = slop_html::parse(html);
+    let card3d = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("card3d")).unwrap();
+    let slider = doc.descendants(slop_html::Document::ROOT).find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("slider")).unwrap();
+    let sheet = slop_css::parse_stylesheet(html.split("<style>").nth(1).unwrap().split("</style>").next().unwrap());
+    let env = slop_css::MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 };
+    let prep = slop_style::PreparedSheets::new(std::rc::Rc::new(vec![slop_style::AuthorSheet::new(sheet, None, None)]), &env, false, true);
+    let mut anim = slop_style::Animations::new();
+    anim.now = 0.0;
+    let mut styles = prep.style(&doc, &HashMap::new(), Some(&mut anim));
+    let mut fonts = FontLibrary::new();
+    let mut layout = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    let rect_of = |lay: &LayoutResult, node: NodeId| {
+        lay.boxes.iter().find(|b| b.node == node).unwrap().transformed_border_box()
+    };
+
+    assert!(anim.can_compositor_step(), "expected compositor-only animations");
+    let updates = anim.sample_compositor(500.0).expect("mid-flight should sample");
+    let dmg = layout.apply_compositor_animations(&updates).expect("compositor patch should succeed even on 3D card with opacity-only anim");
+    assert!(dmg.any_item_changed);
+    assert!(dmg.mutated_nodes.contains(&card3d));
+    assert!(dmg.transformed.is_some());
+
+    // Verify patched Transform values match a full relayout at t=500ms.
+    let mut fresh_anim = slop_style::Animations::new();
+    fresh_anim.now = 0.0;
+    let _ = prep.style(&doc, &HashMap::new(), Some(&mut fresh_anim));
+    fresh_anim.now = 500.0;
+    let fresh_styles = prep.style(&doc, &HashMap::new(), Some(&mut fresh_anim));
+    let fresh_layout = layout_with(&doc, &fresh_styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    fn find_tr(l: &LayoutResult, node: NodeId) -> Option<&Transform> {
+        l.items.iter().find_map(|i| match i {
+            DisplayItem::PushLayer { transform: Some(tr), .. } | DisplayItem::PushTransform(tr) if tr.node == Some(node) => Some(tr.as_ref()),
+            _ => None,
+        })
+    }
+    let got_3d = find_tr(&layout, card3d).unwrap();
+    let exp_3d = find_tr(&fresh_layout, card3d).unwrap();
+    assert!((got_3d.opacity.unwrap() - exp_3d.opacity.unwrap()).abs() < 1e-3);
+    assert_eq!(got_3d.matrix3d, exp_3d.matrix3d, "3D matrix must stay untouched by opacity-only animation");
+
+    let got_sl = find_tr(&layout, slider).unwrap();
+    let exp_sl = find_tr(&fresh_layout, slider).unwrap();
+    assert!((got_sl.translate[0] - exp_sl.translate[0]).abs() < 1e-2);
+    assert_eq!(rect_of(&layout, slider), rect_of(&fresh_layout, slider));
+
+    // Also verify SHALLOW_ROOT subtree restyle at t=500ms matches full restyle.
+    let mut anim_sub = slop_style::Animations::new();
+    anim_sub.now = 0.0;
+    let _ = prep.style(&doc, &HashMap::new(), Some(&mut anim_sub));
+    anim_sub.now = 500.0;
+    let roots = [card3d | slop_style::SHALLOW_ROOT, slider | slop_style::SHALLOW_ROOT];
+    assert!(prep.restyle_subtrees_timed(&doc, &mut styles, &roots, &HashMap::new(), Some(&mut anim_sub)).is_some());
+    assert!((styles[card3d].as_ref().unwrap().layer_opacity.unwrap() - fresh_styles[card3d].as_ref().unwrap().layer_opacity.unwrap()).abs() < 1e-3);
+}
+
+#[test]
 fn multicol_rules_span_fill_break_and_rtl() {
     // 1. column-rule (solid) centered in gap between occupied columns.
     let (_, r) = render(

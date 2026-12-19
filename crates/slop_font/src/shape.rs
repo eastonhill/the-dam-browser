@@ -348,7 +348,7 @@ impl Layout {
                     }
                     continue;
                 };
-                for b in 0x21u8..=0x7E {
+                for b in 0x20u8..=0x7E {
                     let g = ascii_glyphs[b as usize];
                     if g != 0 && (gsub_mask & (1u128 << b)) == 0 && coverage(d, cov, g).is_some() {
                         gsub_mask |= 1u128 << b;
@@ -406,12 +406,19 @@ impl Layout {
                     }
                     continue;
                 };
-                for b in 0x21u8..=0x7E {
+                for b in 0x20u8..=0x7E {
                     let g = ascii_glyphs[b as usize];
                     if g != 0 && coverage(d, cov, g).is_some() {
-                        gpos_mask |= 1u128 << b;
-                        if !simple_kind {
-                            complex_gpos_mask |= 1u128 << b;
+                        if b == b' ' {
+                            // Spaces are shaped alone, so only non-PairPos lookups can affect them.
+                            if lookup.kind != 2 {
+                                complex_gpos_mask |= 1u128 << b;
+                            }
+                        } else {
+                            gpos_mask |= 1u128 << b;
+                            if !simple_kind {
+                                complex_gpos_mask |= 1u128 << b;
+                            }
                         }
                     }
                 }
@@ -453,7 +460,11 @@ impl Layout {
                         }
                         let mut pos = Position::default();
                         if lookup.subtables.iter().any(|&t| single_adjust(d, var, t, g, &mut pos).is_some()) {
-                            single[(b - 0x21) as usize] += pos.x_advance;
+                            if pos.x_offset != 0 || pos.y_offset != 0 {
+                                complex_mask |= 1u128 << b;
+                            } else {
+                                single[(b - 0x21) as usize] += pos.x_advance;
+                            }
                         }
                     }
                 }
@@ -486,9 +497,9 @@ impl Layout {
                                 .iter()
                                 .find_map(|&t| pair_adjust(d, var, t, &glyphs, &mut pos, 0, 1))
                             {
-                                if both {
+                                if both || pos[0].x_offset != 0 || pos[0].y_offset != 0 {
                                     // Non-zero second ValueRecord steps by 2 in OpenType,
-                                    // which can suppress the next pair; mark byte complex.
+                                    // and non-zero x/y offsets need full positioning.
                                     complex_mask |= (1u128 << b1) | (1u128 << b2);
                                 } else {
                                     pairs[row + (b2 - 0x21) as usize] += pos[0].x_advance;
@@ -2168,6 +2179,189 @@ impl Font {
             w += p.x_advance as f32 * scale;
         }
         Some(w)
+    }
+
+    /// Zero-allocation glyph stream for simple runs (printable ASCII, spaces,
+    /// Latin-1 Supplement excluding soft hyphen, and `COMMON_PUNCT`) at the
+    /// default variation instance when every glyph exists in the primary face
+    /// and no GSUB substitutions, complex GPOS offsets, or non-ASCII kerning
+    /// apply. Matches `TextRenderer::shape`'s word-by-word (space-split)
+    /// shaping bit-for-bit, with `x_offset == 0.0` and `y_offset == 0.0`.
+    /// Calls `emit(glyph_id, x_advance)` in order; stops early if `emit`
+    /// returns `false`. Returns `None` if full shaping / fallback is required.
+    pub fn for_each_simple_glyph(
+        &self,
+        text: &str,
+        px_size: f32,
+        mut emit: impl FnMut(u16, f32) -> bool,
+    ) -> Option<()> {
+        if !self.coords.is_empty() {
+            return None;
+        }
+        if text.is_empty() {
+            return Some(());
+        }
+        let scale = px_size / self.units_per_em as f32;
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            if bytes.len() > MAX_GLYPHS {
+                return None;
+            }
+            let mut mask = 0u128;
+            for &b in bytes {
+                if !(0x20..=0x7E).contains(&b) {
+                    return None;
+                }
+                if self.ascii_glyphs[b as usize] == 0 {
+                    return None;
+                }
+                mask |= 1u128 << b;
+            }
+            if (mask & self.ascii_gsub_mask) != 0 || (mask & self.ascii_complex_gpos_mask) != 0 {
+                return None;
+            }
+            let non_space_mask = mask & !(1u128 << b' ');
+            let need_gpos = (non_space_mask & self.ascii_gpos_mask) != 0 || self.layout.kern.is_some();
+            if !need_gpos {
+                for &b in bytes {
+                    let g = self.ascii_glyphs[b as usize];
+                    let adv = self.ascii_advances[b as usize] as f32 * scale;
+                    if !emit(g, adv) {
+                        break;
+                    }
+                }
+                return Some(());
+            }
+            let kern = self
+                .ascii_kern
+                .get_or_init(|| self.layout.build_ascii_kern(&self.data, &self.ascii_glyphs))
+                .as_ref()?;
+            if (non_space_mask & kern.complex_mask) != 0 {
+                return None;
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                let g = self.ascii_glyphs[b as usize];
+                let adv = if b == b' ' {
+                    self.ascii_advances[b as usize] as f32 * scale
+                } else {
+                    let cur = (b - 0x21) as usize;
+                    let mut a = self.ascii_advances[b as usize] as i32 + kern.single[cur] as i32;
+                    if let Some(&nb) = bytes.get(i + 1)
+                        && nb != b' '
+                    {
+                        a += kern.pairs[cur * 94 + (nb - 0x21) as usize] as i32;
+                    }
+                    a as f32 * scale
+                };
+                if !emit(g, adv) {
+                    break;
+                }
+            }
+            return Some(());
+        }
+
+        // Non-ASCII simple text (Latin-1 Supplement + COMMON_PUNCT + ASCII + spaces).
+        // Validate every char first so we never partially emit on fallback.
+        if text.len() > MAX_GLYPHS {
+            return None;
+        }
+        let mut ascii_mask = 0u128;
+        let mut l1_mask = 0u128;
+        let mut cp_mask = 0u32;
+        let mut prev_ascii: Option<u8> = None;
+        let mut ascii_before_non_ascii_mask = 0u128;
+        for c in text.chars() {
+            let u = c as u32;
+            if u < 128 {
+                if !(0x20..=0x7E).contains(&u) || self.ascii_glyphs[u as usize] == 0 {
+                    return None;
+                }
+                ascii_mask |= 1u128 << u;
+                prev_ascii = if u == 0x20 { None } else { Some(u as u8) };
+            } else {
+                if let Some(pa) = prev_ascii {
+                    ascii_before_non_ascii_mask |= 1u128 << pa;
+                }
+                prev_ascii = None;
+                if (0xA0..=0xFF).contains(&u) && u != 0xAD {
+                    let idx = (u - 0xA0) as usize;
+                    if self.latin1_hi_glyphs[idx] == 0 {
+                        return None;
+                    }
+                    l1_mask |= 1u128 << idx;
+                } else if let Some(idx) = common_punct_index(u) {
+                    if self.common_punct_glyphs[idx] == 0 {
+                        return None;
+                    }
+                    cp_mask |= 1u32 << idx;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if (ascii_mask & self.ascii_gsub_mask) != 0
+            || (l1_mask & self.latin1_hi_gsub_mask) != 0
+            || (cp_mask & self.common_punct_gsub_mask) != 0
+            || (ascii_mask & self.ascii_complex_gpos_mask) != 0
+            || (l1_mask & self.latin1_hi_gpos_mask) != 0
+            || (cp_mask & self.common_punct_gpos_mask) != 0
+            || self.layout.kern.is_some()
+        {
+            return None;
+        }
+        // If any ASCII char with active GPOS coverage immediately precedes a
+        // non-ASCII char in the same word, fall back to full shaping so cross-
+        // class kerning (e.g. `T` + `’` or `V` + `ä`) is exact.
+        if (ascii_before_non_ascii_mask & self.ascii_gpos_mask) != 0 {
+            return None;
+        }
+        let non_space_ascii = ascii_mask & !(1u128 << b' ');
+        let kern = if (non_space_ascii & self.ascii_gpos_mask) != 0 {
+            let k = self
+                .ascii_kern
+                .get_or_init(|| self.layout.build_ascii_kern(&self.data, &self.ascii_glyphs))
+                .as_ref()?;
+            if (non_space_ascii & k.complex_mask) != 0 {
+                return None;
+            }
+            Some(k)
+        } else {
+            None
+        };
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let u = c as u32;
+            let (g, adv) = if u < 128 {
+                let b = u as u8;
+                let g = self.ascii_glyphs[u as usize];
+                let adv = if b == b' ' {
+                    self.ascii_advances[u as usize] as f32 * scale
+                } else if let Some(k) = kern {
+                    let cur = (b - 0x21) as usize;
+                    let mut a = self.ascii_advances[u as usize] as i32 + k.single[cur] as i32;
+                    if let Some(&nc) = chars.peek() {
+                        let nu = nc as u32;
+                        if (0x21..=0x7E).contains(&nu) {
+                            a += k.pairs[cur * 94 + (nu - 0x21) as usize] as i32;
+                        }
+                    }
+                    a as f32 * scale
+                } else {
+                    self.ascii_advances[u as usize] as f32 * scale
+                };
+                (g, adv)
+            } else if (0xA0..=0xFF).contains(&u) {
+                let idx = (u - 0xA0) as usize;
+                (self.latin1_hi_glyphs[idx], self.latin1_hi_advances[idx] as f32 * scale)
+            } else {
+                let idx = common_punct_index(u).unwrap();
+                (self.common_punct_glyphs[idx], self.common_punct_advances[idx] as f32 * scale)
+            };
+            if !emit(g, adv) {
+                break;
+            }
+        }
+        Some(())
     }
 
     /// Whether the font's `GSUB` table provides an OpenType feature with `tag`

@@ -6,7 +6,39 @@ mod fonts;
 pub use fonts::{FamilyId, FontFileBroker, FontKey, FontLibrary, set_font_file_broker, system_font_dirs};
 use slop_font::{ColorGlyph, Font, GlyphBitmap};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
+
+/// Fast non-cryptographic integer hasher for glyph cache keys `(u16, u32, u8)`.
+#[derive(Default)]
+struct GlyphHasher(u64);
+
+impl Hasher for GlyphHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type GlyphCache = HashMap<(u16, u32, u8), GlyphBitmap, BuildHasherDefault<GlyphHasher>>;
 
 /// 0x00RRGGBB.
 pub type Color = u32;
@@ -214,6 +246,43 @@ impl Canvas {
             return;
         }
         let alpha_u = alpha as u32;
+        // Small masks (such as individual glyph bitmaps) have fewer pixels
+        // than the 256-entry LUT setup; compute `div255(c * alpha_u)` directly.
+        if (x1 - x0).saturating_mul(y1 - y0) <= 256 {
+            for py in y0..y1 {
+                let cy = (py as i32 - y) as usize;
+                let cov_row = &coverage[cy * w + sx0..cy * w + sx0 + len];
+                let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                let blend_small = |cov_slice: &[u8], dst_slice: &mut [u32]| {
+                    for (&c, dst) in cov_slice.iter().zip(dst_slice.iter_mut()) {
+                        if c == 0 {
+                            continue;
+                        }
+                        let a = div255(c as u32 * alpha_u);
+                        if a == 0 {
+                            continue;
+                        }
+                        *dst = blend_over(*dst, sr, sg, sb, a);
+                    }
+                };
+                if let Some((kx0, ky0, kx1, ky1)) = skip
+                    && cy >= ky0
+                    && cy < ky1
+                {
+                    let left = kx0.saturating_sub(sx0).min(len);
+                    let right = kx1.saturating_sub(sx0).min(len);
+                    if left > 0 {
+                        blend_small(&cov_row[..left], &mut dst_row[..left]);
+                    }
+                    if right < len {
+                        blend_small(&cov_row[right..], &mut dst_row[right..]);
+                    }
+                } else {
+                    blend_small(cov_row, dst_row);
+                }
+            }
+            return;
+        }
         if color == 0 {
             #[inline(always)]
             fn scale_black_shadow(dst: u32, inv: u32) -> u32 {
@@ -682,7 +751,7 @@ fn crc32(data: &[u8]) -> u32 {
 pub(crate) struct Face {
     pub(crate) font: Font,
     /// Keyed by (glyph, size bits, quarter-pixel x offset).
-    glyphs: Mutex<HashMap<(u16, u32, u8), GlyphBitmap>>,
+    glyphs: Mutex<GlyphCache>,
     /// Colour glyphs (emoji), keyed by (glyph, size bits, text colour);
     /// `None` for glyphs drawn from their outline.
     color_glyphs: Mutex<ColorGlyphCache>,
@@ -692,7 +761,7 @@ type ColorGlyphCache = HashMap<(u16, u32, Color), Option<Arc<ColorGlyph>>>;
 
 impl Face {
     pub(crate) fn new(font: Font) -> Self {
-        Face { font, glyphs: Mutex::new(HashMap::new()), color_glyphs: Mutex::new(HashMap::new()) }
+        Face { font, glyphs: Mutex::new(GlyphCache::default()), color_glyphs: Mutex::new(HashMap::new()) }
     }
 
     /// The colour image of `glyph`, if the font has one.
@@ -1050,15 +1119,87 @@ impl TextRenderer {
         max_x: f32,
         display: bool,
     ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let base = baseline.round() as i32;
+        let size_bits = size.to_bits();
+        let (cx0, _, cw, ch) = canvas.clip();
+        let can_draw = alpha > 0 && cw > 0 && ch > 0;
+        let clip_left = cx0 as f32 - size * 2.0;
+        let clip_right = (cx0 + cw) as f32 + size * 2.0;
+
+        // Zero-allocation fast path for simple LTR runs (ASCII, Latin-1, common
+        // punctuation) without color glyphs: skips `self.shape()` / `Arc<Run>`
+        // allocation and locks `self.face.glyphs` once for the entire line.
+        if !self.face.font.has_color_glyphs() {
+            let mut pen = x;
+            let mut cache = self.face.glyphs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let font = &self.face.font;
+            let fast = font.for_each_simple_glyph(text, size, |glyph, adv| {
+                if pen + adv > max_x {
+                    return false;
+                }
+                if can_draw && pen + adv >= clip_left && pen <= clip_right {
+                    let whole = pen.floor();
+                    let quarter = (((pen - whole) * 4.0) as u8).min(3);
+                    if cache.len() >= MAX_CACHED_GLYPHS {
+                        cache.clear();
+                    }
+                    let bitmap = cache
+                        .entry((glyph, size_bits, quarter))
+                        .or_insert_with(|| font.rasterize(glyph, size, quarter as f32 * 0.25));
+                    if bitmap.width > 0 {
+                        let top = base - bitmap.top;
+                        canvas.draw_mask_alpha(bitmap, whole as i32 + bitmap.left, top, color, alpha);
+                    }
+                }
+                pen += adv;
+                true
+            });
+            if fast.is_some() {
+                return pen - x;
+            }
+        }
+
         let run = self.shape(text, size, display);
         let mut pen = x;
-        let base = baseline.round() as i32;
+        let primary_has_color = self.face.font.has_color_glyphs();
+        let mut primary_cache = None;
         for g in &run.glyphs {
             if pen + g.x_advance > max_x {
                 break;
             }
-            let face = if g.face == 0 { &self.face } else { &self.fallback_faces[g.face as usize - 1] };
+            if !can_draw {
+                pen += g.x_advance;
+                continue;
+            }
             let glyph_x = pen + g.x_offset;
+            if glyph_x + g.x_advance < clip_left || glyph_x > clip_right {
+                pen += g.x_advance;
+                continue;
+            }
+            if g.face == 0 && !primary_has_color {
+                let cache = primary_cache.get_or_insert_with(|| {
+                    self.face.glyphs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
+                let whole = glyph_x.floor();
+                let quarter = (((glyph_x - whole) * 4.0) as u8).min(3);
+                if cache.len() >= MAX_CACHED_GLYPHS {
+                    cache.clear();
+                }
+                let bitmap = cache
+                    .entry((g.glyph, size_bits, quarter))
+                    .or_insert_with(|| self.face.font.rasterize(g.glyph, size, quarter as f32 * 0.25));
+                if bitmap.width > 0 {
+                    let top = base - bitmap.top - g.y_offset.round() as i32;
+                    canvas.draw_mask_alpha(bitmap, whole as i32 + bitmap.left, top, color, alpha);
+                }
+                pen += g.x_advance;
+                continue;
+            }
+            primary_cache = None;
+            let face = if g.face == 0 { &self.face } else { &self.fallback_faces[g.face as usize - 1] };
             if let Some(image) = face.color_glyph(g.glyph, size, color) {
                 let top = base - image.top - g.y_offset.round() as i32;
                 canvas.draw_rgba(&image.rgba, image.width, image.height, glyph_x.round() as i32 + image.left, top, alpha);
@@ -1072,7 +1213,7 @@ impl TextRenderer {
                 cache.clear();
             }
             let bitmap = cache
-                .entry((g.glyph, size.to_bits(), quarter))
+                .entry((g.glyph, size_bits, quarter))
                 .or_insert_with(|| face.font.rasterize(g.glyph, size, quarter as f32 * 0.25));
             if bitmap.width > 0 {
                 let top = base - bitmap.top - g.y_offset.round() as i32;
@@ -1284,6 +1425,56 @@ mod tests {
                 *dst = if a == 255 { color } else { blend_over(*dst, sr, sg, sb, a) };
             }
             assert_eq!(got.pixels, expected.pixels, "mismatch for color={color:#08x} alpha={alpha}");
+        }
+    }
+
+    #[test]
+    fn simple_draw_fast_path_matches_shaped_draw() {
+        let Some(font) = load_system_font(FontKind::Regular) else {
+            return;
+        };
+        let samples = [
+            "Hello, world! 0123456789",
+            "AVATAR To Way Va Ty Wo",
+            "Section 12 · Item 34 — checking sticky scroll smoothness",
+            "Café naïve résumé — “smart quotes” … €19.99",
+            "A   B  C",
+        ];
+        for text in samples {
+            for alpha in [255u8, 170u8, 64u8] {
+                for max_x in [f32::INFINITY, 140.0f32] {
+                    let mut fast_tr = TextRenderer::new(font.clone());
+                    let mut ref_tr = TextRenderer::new(font.clone());
+                    let mut got = Canvas::new(420, 48);
+                    let mut expected = Canvas::new(420, 48);
+                    got.clear(rgb(20, 24, 32));
+                    expected.clear(rgb(20, 24, 32));
+
+                    let got_adv = fast_tr.draw_full(&mut got, text, 6.25, 30.0, 15.0, rgb(230, 237, 243), alpha, max_x, true);
+
+                    // Reference: draw directly from `self.shape()` without the simple fast path.
+                    let run = ref_tr.shape(text, 15.0, true);
+                    let mut pen = 6.25f32;
+                    let base = 30.0f32.round() as i32;
+                    for g in &run.glyphs {
+                        if pen + g.x_advance > max_x {
+                            break;
+                        }
+                        let glyph_x = pen + g.x_offset;
+                        let whole = glyph_x.floor();
+                        let quarter = (((glyph_x - whole) * 4.0) as u8).min(3);
+                        let bitmap = ref_tr.face.font.rasterize(g.glyph, 15.0, quarter as f32 * 0.25);
+                        if bitmap.width > 0 {
+                            let top = base - bitmap.top - g.y_offset.round() as i32;
+                            expected.draw_mask_alpha(&bitmap, whole as i32 + bitmap.left, top, rgb(230, 237, 243), alpha);
+                        }
+                        pen += g.x_advance;
+                    }
+                    let exp_adv = pen - 6.25;
+                    assert!((got_adv - exp_adv).abs() < 1e-4, "advance mismatch for {text:?}: got={got_adv} exp={exp_adv}");
+                    assert_eq!(got.pixels, expected.pixels, "pixel mismatch for {text:?} alpha={alpha} max_x={max_x}");
+                }
+            }
         }
     }
 }

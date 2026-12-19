@@ -2574,7 +2574,7 @@ pub struct ComputedStyle {
     /// True when any non-inherited declaration on this element resolved to
     /// `inherit` (including via `var()`), so a parent's non-inherited change
     /// must restyle this child.
-    pub(crate) inherits_non_inherited: bool,
+    pub inherits_non_inherited: bool,
     /// CSS Ruby Layout 1 properties (all inherited).
     pub ruby_position: RubyPosition,
     pub ruby_align: RubyAlign,
@@ -3259,7 +3259,7 @@ impl ComputedStyle {
     /// identical to `other`. When true on a shallow restyle root whose direct
     /// element children do not explicitly use `inherit` on a non-inherited
     /// property, descendants do not need restyling.
-    fn inherited_for_children_eq(&self, other: &Self) -> bool {
+    pub fn inherited_for_children_eq(&self, other: &Self) -> bool {
         let in_xform = |s: &Self| {
             s.in_transform || (s.has_transform() && s.display != Display::Inline && s.table_column == 0)
         };
@@ -7790,25 +7790,56 @@ fn cascaded_style_ex(
                 }
             }
             if !std_overrides.is_empty() || !re_sub.is_empty() {
-                let mut animated = specified.clone();
-                let mut shadowed = shadowed.clone();
-                for (p, v) in &re_sub {
-                    animated.insert(*p, v.as_slice());
+                let applied_opacity_fast = if re_sub.is_empty()
+                    && !style.preserve_3d_computed
+                    && (key & 3) != 3
+                    && std_overrides.len() == 1
+                    && std_overrides[0].0 == "opacity"
+                {
+                    let raw = std_overrides[0].1;
+                    let ctx = registered_ctx(&style, env, root_font_size, container);
+                    let own = match global(raw) {
+                        Some(Global::Inherit) => Some(parent_style.opacity),
+                        Some(_) => Some(1.0),
+                        None => single(raw).and_then(|v| match values::scalar_ctx(v, &ctx)? {
+                            values::Scalar::Num(n) => Some(n),
+                            values::Scalar::Pct(p) => Some(p / 100.0),
+                            values::Scalar::Deg(_) => None,
+                        }),
+                    };
+                    if let Some(o) = own {
+                        let clamped = o.clamp(0.0, 1.0);
+                        style.opacity = clamped;
+                        style.paint_opacity = parent_style.paint_opacity * clamped;
+                        style.animated = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !applied_opacity_fast {
+                    let mut animated = specified.clone();
+                    let mut shadowed = shadowed.clone();
+                    for (p, v) in &re_sub {
+                        animated.insert(*p, v.as_slice());
+                    }
+                    for (p, v) in &std_overrides {
+                        if matches!(*p, "container-name" | "container-type" | "container") {
+                            continue;
+                        }
+                        if (key & 3) == 3 && !is_marker_property(p) {
+                            continue;
+                        }
+                        if let Some(old) = animated.insert(*p, *v) {
+                            shadowed.entry(*p).or_default().push(old);
+                        }
+                    }
+                    style = pre;
+                    compute(&mut style, parent_style, initial, &animated, &shadowed, env, root_font_size, container);
+                    style.animated = true;
                 }
-                for (p, v) in &std_overrides {
-                    if matches!(*p, "container-name" | "container-type" | "container") {
-                        continue;
-                    }
-                    if (key & 3) == 3 && !is_marker_property(p) {
-                        continue;
-                    }
-                    if let Some(old) = animated.insert(*p, *v) {
-                        shadowed.entry(*p).or_default().push(old);
-                    }
-                }
-                style = pre;
-                compute(&mut style, parent_style, initial, &animated, &shadowed, env, root_font_size, container);
-                style.animated = true;
                 after_change_out = saved_after_change;
             }
         }

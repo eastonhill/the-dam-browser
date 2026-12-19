@@ -1802,6 +1802,7 @@ impl LayoutResult {
         let mut changed: HashMap<NodeId, (Color, Color, f32, bool)> = HashMap::new();
         let mut border_nodes: HashMap<NodeId, ([(u32, u8); 4], bool)> = HashMap::new();
         let mut tf_nodes: HashMap<NodeId, (&ComputedStyle, bool)> = HashMap::new();
+        let mut layer_op_nodes: HashMap<NodeId, f32> = HashMap::new();
         for &raw_root in roots {
             let shallow = raw_root & slop_style::SHALLOW_ROOT != 0;
             let root = raw_root & !slop_style::SHALLOW_ROOT;
@@ -1810,8 +1811,8 @@ impl LayoutResult {
             }
             if shallow {
                 // For a SHALLOW_ROOT, `restyle_subtrees_prepared` only walks
-                // descendants when `root`'s own style changed. If `root`'s
-                // style is unchanged (same Rc), its subtree was untouched.
+                // descendants when `root`'s own style changed in a way that
+                // can reach children via inheritance.
                 let old_rc = old_styles.get(&root).and_then(|s| s.as_ref());
                 let new_rc = new_styles.get(root).and_then(|s| s.as_ref());
                 if match (old_rc, new_rc) {
@@ -1821,10 +1822,22 @@ impl LayoutResult {
                 } {
                     continue;
                 }
-                // `root` itself changed; if it has descendants we didn't
-                // snapshot them in `old_sub`, so fall back to full layout.
                 if !doc.children(root).is_empty() {
-                    return Err("shallow_changed_with_children");
+                    let pruned = doc.shadow_root(root).is_none()
+                        && !doc.element(root).is_some_and(|e| e.is_html("slot"))
+                        && match (old_rc, new_rc) {
+                            (Some(old), Some(new)) => {
+                                old.inherited_for_children_eq(new)
+                                    && doc.children(root).iter().all(|&c| {
+                                        doc.element(c).is_none()
+                                            || new_styles.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
+                                    })
+                            }
+                            _ => false,
+                        };
+                    if !pruned {
+                        return Err("shallow_changed_with_children");
+                    }
                 }
             }
             let iter: Box<dyn Iterator<Item = NodeId> + '_> = if shallow {
@@ -1844,6 +1857,11 @@ impl LayoutResult {
                         let bg_changed = o.background_color != nw.background_color;
                         let fg_changed = o.color != nw.color;
                         let op_changed = (o.paint_opacity - nw.paint_opacity).abs() > 1e-4;
+                        let layer_op_changed = match (o.layer_opacity, nw.layer_opacity) {
+                            (Some(a), Some(b)) => (a - b).abs() > 1e-4,
+                            (None, None) => false,
+                            _ => true,
+                        };
                         let border_changed = o.border_color != nw.border_color;
                         let tf_changed = o.transform != nw.transform
                             || o.transform_prop_ops != nw.transform_prop_ops
@@ -1903,6 +1921,16 @@ impl LayoutResult {
                             }
                             tf_nodes.insert(n, (nw, unbaked));
                         }
+                        if layer_op_changed {
+                            if let (Some(_), Some(new_lo)) = (o.layer_opacity, nw.layer_opacity)
+                                && !o.preserve_3d
+                                && !nw.preserve_3d
+                            {
+                                layer_op_nodes.insert(n, new_lo);
+                            } else {
+                                return Err("layer_opacity_structure");
+                            }
+                        }
                         if !bg_changed && !fg_changed && !op_changed && !border_changed {
                             continue;
                         }
@@ -1952,19 +1980,20 @@ impl LayoutResult {
                 }
             }
         }
-        if changed.is_empty() && border_nodes.is_empty() && tf_nodes.is_empty() {
+        if changed.is_empty() && border_nodes.is_empty() && tf_nodes.is_empty() && layer_op_nodes.is_empty() {
             return Ok(PaintUpdateDamage::default());
         }
         // Verify before mutating that every node needing a visible background
         // or border has a tagged item in `self.items`, and every 2D
-        // transform node has a `PushLayer { transform: Some(tr) }` in `self.items`.
+        // transform / layer-opacity node has a `PushLayer { transform: Some(tr) }` in `self.items`.
         let mut need_bg_count = changed.values().filter(|v| v.3).count();
         let mut need_border_count = border_nodes.values().filter(|v| v.1).count();
         let mut resolved_tf: HashMap<NodeId, ([f32; 4], [f32; 2])> = HashMap::new();
+        let mut found_layer_op: HashMap<NodeId, bool> = HashMap::new();
         if !tf_nodes.is_empty() && anchor::any(doc, new_styles) {
             return Err("tf_anchor_geometry");
         }
-        if need_bg_count > 0 || need_border_count > 0 || !tf_nodes.is_empty() {
+        if need_bg_count > 0 || need_border_count > 0 || !tf_nodes.is_empty() || !layer_op_nodes.is_empty() {
             let mut found_bg: HashMap<NodeId, bool> = HashMap::new();
             let mut found_border: HashMap<NodeId, bool> = HashMap::new();
             for item in &self.items {
@@ -1987,38 +2016,41 @@ impl LayoutResult {
                     }
                     DisplayItem::PushLayer { transform: Some(tr), .. }
                     | DisplayItem::PushTransform(tr)
-                        if !tf_nodes.is_empty() =>
+                        if !tf_nodes.is_empty() || !layer_op_nodes.is_empty() =>
                     {
-                        if let Some(owner) = tr.owner
-                            && let Some(&(nw, unbaked)) = tf_nodes.get(&owner)
-                        {
-                            if tr.matrix3d.is_some() {
-                                return Err("tf_layer_3d");
+                        if let Some(owner) = tr.owner {
+                            if layer_op_nodes.contains_key(&owner) {
+                                found_layer_op.insert(owner, true);
                             }
-                            if !unbaked && tr.translate != [0.0, 0.0] {
-                                return Err("tf_layer_3d_or_translate");
-                            }
-                            let (new_m, new_tl) = match nw.resolve_transform_4x4(tr.bounds[2], tr.bounds[3]) {
-                                None => (
-                                    nw.transform.unwrap_or([1.0, 0.0, 0.0, 1.0]),
-                                    if unbaked {
-                                        nw.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(tr.bounds[2]), ty.resolve(tr.bounds[3])])
-                                    } else {
-                                        [0.0, 0.0]
-                                    },
-                                ),
-                                Some(m) => {
-                                    if !slop_style::is_matrix_2d(&m) {
-                                        return Err("tf_resolved_3d");
-                                    }
-                                    if !unbaked && (m[12].abs() > 1e-4 || m[13].abs() > 1e-4) {
-                                        return Err("tf_resolved_3d_or_translate");
-                                    }
-                                    ([m[0], m[1], m[4], m[5]], if unbaked { [m[12], m[13]] } else { [0.0, 0.0] })
+                            if let Some(&(nw, unbaked)) = tf_nodes.get(&owner) {
+                                if tr.matrix3d.is_some() {
+                                    return Err("tf_layer_3d");
                                 }
-                            };
-                            if resolved_tf.insert(owner, (new_m, new_tl)).is_some() {
-                                return Err("tf_fragmented");
+                                if !unbaked && tr.translate != [0.0, 0.0] {
+                                    return Err("tf_layer_3d_or_translate");
+                                }
+                                let (new_m, new_tl) = match nw.resolve_transform_4x4(tr.bounds[2], tr.bounds[3]) {
+                                    None => (
+                                        nw.transform.unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                                        if unbaked {
+                                            nw.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| [tx.resolve(tr.bounds[2]), ty.resolve(tr.bounds[3])])
+                                        } else {
+                                            [0.0, 0.0]
+                                        },
+                                    ),
+                                    Some(m) => {
+                                        if !slop_style::is_matrix_2d(&m) {
+                                            return Err("tf_resolved_3d");
+                                        }
+                                        if !unbaked && (m[12].abs() > 1e-4 || m[13].abs() > 1e-4) {
+                                            return Err("tf_resolved_3d_or_translate");
+                                        }
+                                        ([m[0], m[1], m[4], m[5]], if unbaked { [m[12], m[13]] } else { [0.0, 0.0] })
+                                    }
+                                };
+                                if resolved_tf.insert(owner, (new_m, new_tl)).is_some() {
+                                    return Err("tf_fragmented");
+                                }
                             }
                         }
                     }
@@ -2034,6 +2066,9 @@ impl LayoutResult {
             if resolved_tf.len() != tf_nodes.len() {
                 return Err("missing_tf_layer");
             }
+            if found_layer_op.len() != layer_op_nodes.len() {
+                return Err("missing_layer_op");
+            }
         }
         let mut new_locals = HashMap::new();
         let mut mutated_nodes: Vec<NodeId> = Vec::new();
@@ -2046,18 +2081,28 @@ impl LayoutResult {
                 DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
                 DisplayItem::PushLayer { transform: Some(tr), .. }
                 | DisplayItem::PushTransform(tr) => {
-                    if let Some(owner) = tr.owner
-                        && let Some(&(m, tl)) = resolved_tf.get(&owner)
-                        && (tr.matrix != m || tr.translate != tl)
-                    {
-                        let before = transform_rect(tr.bounds, transform_doc_matrix(tr));
-                        tr.matrix = m;
-                        tr.translate = tl;
-                        let after_m = transform_doc_matrix(tr);
-                        let after = transform_rect(tr.bounds, after_m);
-                        any_item_changed = true;
-                        new_locals.insert(owner, after_m);
-                        tf_fallbacks.push((owner, fixed_depth > 0, before, after));
+                    if let Some(owner) = tr.owner {
+                        if let Some(&new_op) = layer_op_nodes.get(&owner)
+                            && tr.opacity.is_none_or(|old| (old - new_op).abs() > 1e-4)
+                        {
+                            tr.opacity = Some(new_op);
+                            any_item_changed = true;
+                            if !mutated_nodes.contains(&owner) {
+                                mutated_nodes.push(owner);
+                            }
+                        }
+                        if let Some(&(m, tl)) = resolved_tf.get(&owner)
+                            && (tr.matrix != m || tr.translate != tl)
+                        {
+                            let before = transform_rect(tr.bounds, transform_doc_matrix(tr));
+                            tr.matrix = m;
+                            tr.translate = tl;
+                            let after_m = transform_doc_matrix(tr);
+                            let after = transform_rect(tr.bounds, after_m);
+                            any_item_changed = true;
+                            new_locals.insert(owner, after_m);
+                            tf_fallbacks.push((owner, fixed_depth > 0, before, after));
+                        }
                     }
                 }
                 DisplayItem::Rect { color, alpha: a, node: Some(n), .. }
@@ -2161,6 +2206,136 @@ impl LayoutResult {
             }
         }
         Ok(PaintUpdateDamage {
+            mutated_nodes,
+            transformed: Some(moved),
+            any_item_changed,
+        })
+    }
+
+    /// Zero-restyle, zero-relayout compositor animation step for software /
+    /// multiprocess rendering: patches compositor-owned `Transform` layers
+    /// (`tr.node == Some(node)`) directly in `self.items` from
+    /// [`slop_style::Animations::sample_compositor`]. Returns `None` if any
+    /// animated node lacks a matching compositor layer or requires full
+    /// relayout (e.g. 3D transform animation or `preserve-3d`).
+    pub fn apply_compositor_animations(
+        &mut self,
+        updates: &[(NodeId, slop_style::CompositorValues)],
+    ) -> Option<PaintUpdateDamage> {
+        if updates.is_empty() {
+            return Some(PaintUpdateDamage::default());
+        }
+        let mut by_node: HashMap<NodeId, &slop_style::CompositorValues> = HashMap::with_capacity(updates.len());
+        for (node, val) in updates {
+            by_node.insert(*node, val);
+        }
+        // Pass 1 (read-only): verify every animated node has a compatible
+        // compositor layer before mutating `self.items`.
+        let mut found: HashMap<NodeId, bool> = HashMap::with_capacity(by_node.len());
+        for item in &self.items {
+            if let DisplayItem::PushLayer { transform: Some(tr), .. } | DisplayItem::PushTransform(tr) = item
+                && let Some(node) = tr.node
+                && let Some(&val) = by_node.get(&node)
+            {
+                if val.animates_transform && (tr.matrix3d.is_some() || tr.preserve_3d || tr.parent_persp.is_some()) {
+                    return None;
+                }
+                if val.opacity.is_some() && tr.preserve_3d {
+                    return None;
+                }
+                found.insert(node, true);
+            }
+        }
+        if found.len() != by_node.len() {
+            return None;
+        }
+        // Pass 2: patch `tr.opacity`, `tr.matrix`, `tr.translate` in place.
+        let mut any_item_changed = false;
+        let mut mutated_nodes: Vec<NodeId> = Vec::new();
+        let mut new_locals: HashMap<NodeId, [f32; 16]> = HashMap::new();
+        let mut tf_fallbacks: Vec<(NodeId, bool, [f32; 4], [f32; 4])> = Vec::new();
+        let mut fixed_depth = 0u32;
+        for item in &mut self.items {
+            match item {
+                DisplayItem::PushFixed => fixed_depth += 1,
+                DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                DisplayItem::PushLayer { transform: Some(tr), .. } | DisplayItem::PushTransform(tr) => {
+                    if let Some(node) = tr.node
+                        && let Some(&val) = by_node.get(&node)
+                    {
+                        if let Some(op) = val.opacity
+                            && tr.opacity.is_none_or(|old| (old - op).abs() > 1e-4)
+                        {
+                            tr.opacity = Some(op);
+                            any_item_changed = true;
+                            if !mutated_nodes.contains(&node) {
+                                mutated_nodes.push(node);
+                            }
+                        }
+                        if val.animates_transform {
+                            let new_m = val.matrix.unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                            let new_tl = val.translate.as_ref().map_or([0.0, 0.0], |(tx, ty)| {
+                                [tx.resolve(tr.bounds[2]), ty.resolve(tr.bounds[3])]
+                            });
+                            if tr.matrix != new_m || tr.translate != new_tl {
+                                let before = transform_rect(tr.bounds, transform_doc_matrix(tr));
+                                tr.matrix = new_m;
+                                tr.translate = new_tl;
+                                let after_m = transform_doc_matrix(tr);
+                                let after = transform_rect(tr.bounds, after_m);
+                                any_item_changed = true;
+                                new_locals.insert(node, after_m);
+                                tf_fallbacks.push((node, fixed_depth > 0, before, after));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if new_locals.is_empty() {
+            return Some(PaintUpdateDamage {
+                mutated_nodes,
+                transformed: None,
+                any_item_changed,
+            });
+        }
+        let mut cache = HashMap::new();
+        let mut moved = Vec::new();
+        let mut covered_owners: Vec<NodeId> = Vec::new();
+        for (areas, fixed) in [
+            (&mut self.boxes, false),
+            (&mut self.links, false),
+            (&mut self.fixed_boxes, true),
+            (&mut self.fixed_links, true),
+        ] {
+            for area in areas {
+                let Some(t) = &area.transform else { continue };
+                let updated = t.updated(&new_locals, &mut cache);
+                if Arc::ptr_eq(t, &updated) {
+                    continue;
+                }
+                let mut cur = Some(updated.as_ref());
+                while let Some(ht) = cur {
+                    if let Some(o) = ht.owner
+                        && new_locals.contains_key(&o)
+                        && !covered_owners.contains(&o)
+                    {
+                        covered_owners.push(o);
+                    }
+                    cur = ht.parent.as_deref();
+                }
+                let before = area.transformed_border_box();
+                area.transform = Some(updated);
+                moved.push(TransformedRegion { node: area.node, fixed, before, after: area.transformed_border_box() });
+            }
+        }
+        for (owner, fixed, before, after) in tf_fallbacks {
+            if !covered_owners.contains(&owner) {
+                moved.push(TransformedRegion { node: owner, fixed, before, after });
+            }
+        }
+        Some(PaintUpdateDamage {
             mutated_nodes,
             transformed: Some(moved),
             any_item_changed,

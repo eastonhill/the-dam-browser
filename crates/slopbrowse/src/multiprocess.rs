@@ -2411,7 +2411,7 @@ impl RendererState {
                 for r in roots {
                     push_dedup(&mut dedup, r);
                 }
-                if dedup.len() > 256 {
+                if dedup.len() > 512 {
                     self.layout_dirty = LayoutDirty::Full;
                     self.kept_styles = None;
                 } else {
@@ -2422,7 +2422,7 @@ impl RendererState {
                 for r in roots {
                     push_dedup(existing, r);
                 }
-                if existing.len() > 256 {
+                if existing.len() > 512 {
                     self.layout_dirty = LayoutDirty::Full;
                     self.kept_styles = None;
                 }
@@ -2995,6 +2995,9 @@ impl RendererState {
         if !self.defer_heavy_layout() {
         for pass in 0..2 {
             if pass == 0 {
+                if self.try_compositor_animation_step(page_scale) {
+                    break;
+                }
                 self.include_moving_elements();
             }
             let text_changed = std::mem::take(&mut self.text_changed);
@@ -3092,7 +3095,7 @@ impl RendererState {
                     } else if self.layout.is_none() {
                         old_sub_miss = "no_old_layout";
                         None
-                    } else if roots.len().saturating_sub(turn_shallow) > 32 || roots.len() > 256 {
+                    } else if roots.len().saturating_sub(turn_shallow) > 32 || roots.len() > 512 {
                         old_sub_miss = "roots_gt_32";
                         None
                     } else {
@@ -4457,6 +4460,109 @@ impl RendererState {
         }
     }
 
+    /// Zero-restyle, zero-relayout animation step for multiprocess rendering:
+    /// when no DOM/style mutation is pending and every active CSS animation or
+    /// transition only animates `transform` / `opacity` mid-flight, sample the
+    /// compositor tracks directly and patch `self.layout.items` in place.
+    fn try_compositor_animation_step(&mut self, page_scale: f32) -> bool {
+        if self.layout_dirty != LayoutDirty::Clean || self.layout.is_none() {
+            return false;
+        }
+        if !self.next_css_frame().is_some_and(|wait| wait.is_zero()) {
+            return false;
+        }
+        let Some(page) = &self.page else { return false };
+        let (prev_now, updates) = {
+            let mut timeline = page.timeline.borrow_mut();
+            let Some((origin, animations)) = timeline.as_mut() else { return false };
+            if !animations.can_compositor_step() {
+                return false;
+            }
+            let prev_now = animations.now;
+            let now = origin.elapsed().as_secs_f64() * 1000.0;
+            let Some(updates) = animations.sample_compositor(now) else {
+                return false;
+            };
+            (prev_now, updates)
+        };
+        let Some(layout) = self.layout.as_mut() else {
+            return false;
+        };
+        let Some(damage) = layout.apply_compositor_animations(&updates) else {
+            if let Some((_, animations)) = page.timeline.borrow_mut().as_mut() {
+                animations.now = prev_now;
+            }
+            return false;
+        };
+        let perf = perf_enabled();
+        self.perf_diag.layouts_paint_only += 1;
+        if perf {
+            self.perf.layouts_paint_only += 1;
+        }
+        if !damage.any_item_changed && damage.transformed.is_none() {
+            return true;
+        }
+        let mut dmg = None;
+        let mut all_found = !damage.mutated_nodes.is_empty() || damage.transformed.is_some();
+        let pad = (24.0 * page_scale).ceil();
+        let mut add_box = |[x, y, w, h]: [f32; 4], fixed: bool| {
+            let top = if fixed { y } else { y - self.scroll_y };
+            let x0 = ((x * page_scale).floor() - pad).max(0.0) as i32;
+            let y0 = ((top * page_scale).floor() - pad).max(0.0) as i32;
+            let x1 = (((x + w) * page_scale).ceil() + pad).min(self.width_px as f32) as i32;
+            let y1 = (((top + h) * page_scale).ceil() + pad).min(self.height_px as f32) as i32;
+            if x1 > x0 && y1 > y0 {
+                extend_damage(&mut dmg, (x0, y0, x1 - x0, y1 - y0));
+            }
+        };
+        if !damage.mutated_nodes.is_empty() {
+            let mutated_set: HashSet<NodeId> = damage.mutated_nodes.iter().copied().collect();
+            let mut seen: HashSet<NodeId> = HashSet::with_capacity(mutated_set.len());
+            for (boxes, fixed) in [(&layout.boxes, false), (&layout.fixed_boxes, true)] {
+                for b in boxes {
+                    if mutated_set.contains(&b.node) {
+                        seen.insert(b.node);
+                        add_box(b.transformed_border_box(), fixed);
+                        add_box(b.border_box(), fixed);
+                    }
+                }
+            }
+            if seen.len() < mutated_set.len() {
+                all_found = false;
+            }
+        }
+        if let Some(regions) = &damage.transformed {
+            for region in regions {
+                if page.images.get(&region.node).is_some_and(|pic| video_planes(pic).is_some()) {
+                    all_found = false;
+                    break;
+                }
+                add_box(region.before, region.fixed);
+                add_box(region.after, region.fixed);
+            }
+        }
+        if self.live
+            && damage.transformed.is_some()
+            && let Some(events) = &self.page_events
+        {
+            let _ = events.send(RendererScriptEvent::Page(PageEvent::Geometry(
+                page.dom_version,
+                page.dom.nodes.len(),
+                script::element_boxes(layout, self.scroll_y),
+                layout.hit_layout(),
+                self.container_sizes.2.clone(),
+            )));
+        }
+        if !all_found {
+            self.needs_paint = true;
+            self.full_paint = true;
+        } else if let Some(rect) = dmg {
+            self.needs_paint = true;
+            extend_damage(&mut self.paint_damage, rect);
+        }
+        true
+    }
+
     /// Reuse unchanged styles. CSS frames must advance even when video or
     /// pointer input keeps the message queue continuously nonempty.
     fn include_moving_elements(&mut self) {
@@ -4471,7 +4577,9 @@ impl RendererState {
         let moving = self.page.as_ref().and_then(|p| {
             let timeline = p.timeline.borrow();
             let (_, animations) = timeline.as_ref()?;
-            animations.is_active().then(|| animations.moving_nodes().collect::<Vec<_>>())
+            animations
+                .is_active()
+                .then(|| animations.moving_nodes().map(|n| n | slop_style::SHALLOW_ROOT).collect::<Vec<_>>())
         });
         if let Some(roots) = moving {
             self.mark_subtrees(roots);
