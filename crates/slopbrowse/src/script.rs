@@ -3338,6 +3338,7 @@ impl State {
         let mut scan_branch = |start: NodeId, other: Option<NodeId>| -> bool {
             let mut cur = start;
             let mut highest_match: Option<NodeId> = None;
+            let mut shallow_candidates: Vec<NodeId> = Vec::new();
             loop {
                 let focus_target = state == InteractiveState::Focus && cur == start;
                 if cur == Document::ROOT || (!focus_target && other.is_some_and(|o| dom.is_ancestor_or_self(cur, o))) {
@@ -3350,10 +3351,23 @@ impl State {
                         InteractiveState::Focus => focus_target || p.may_match_focus_within(&dom, cur),
                     };
                     if matches_pseudo {
-                        if Some(cur) == doc_el {
-                            return false;
+                        let affects_descendants = dom.shadow_root(cur).is_some()
+                            || match state {
+                                InteractiveState::Hover => p.may_match_anc_hover(&dom, cur),
+                                InteractiveState::Active => p.may_match_anc_active(&dom, cur),
+                                InteractiveState::Focus => {
+                                    p.may_match_anc_focus_within(&dom, cur)
+                                        || (focus_target && p.may_match_anc_focus(&dom, cur))
+                                }
+                            };
+                        if affects_descendants {
+                            if Some(cur) == doc_el {
+                                return false;
+                            }
+                            highest_match = Some(cur);
+                        } else {
+                            shallow_candidates.push(cur);
                         }
-                        highest_match = Some(cur);
                     }
                     let indexed = match state {
                         InteractiveState::Focus => p.collect_has_for_focus(&dom, cur, &mut roots),
@@ -3396,6 +3410,15 @@ impl State {
                 && !roots.contains(&best)
             {
                 roots.push(best);
+            }
+            for c in shallow_candidates {
+                if highest_match.is_some_and(|best| dom.is_ancestor_or_self(best, c)) {
+                    continue;
+                }
+                let sh = c | slop_style::SHALLOW_ROOT;
+                if !roots.contains(&c) && !roots.contains(&sh) {
+                    roots.push(sh);
+                }
             }
             true
         };
@@ -32832,6 +32855,99 @@ mod tests {
         let _ = h.eval_string("document.documentElement.classList.add('locked')");
         assert_eq!(h.eval_string("getComputedStyle(document.documentElement).overflow").as_deref(), Some("hidden"));
         assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+    }
+
+    #[test]
+    fn pseudo_element_animation_finish_preserves_element_style_and_uses_default_timeline() {
+        let html = r#"<!doctype html><html style="font-size: 62.5%;"><head></head><body><div id="box">hi</div></body></html>"#;
+        let mut h = host(html);
+        h.loaded();
+        let _ = h.eval_string(r#"
+            // Simulate a polyfill overwriting `document.timeline` with an undefined currentTime.
+            Object.defineProperty(document, 'timeline', {
+                value: { currentTime: undefined },
+                configurable: true,
+                writable: true,
+            });
+            window.__anim = document.documentElement.animate(
+                [
+                    { opacity: '1', transform: 'none', width: '1100px' },
+                    { opacity: '0', transform: 'matrix(1, 0, 0, 1, 16, 80)', width: '732px' },
+                ],
+                { duration: 1, fill: 'both', pseudoElement: '::view-transition-group(card)' }
+            );
+            window.__vt = document.startViewTransition(() => {
+                document.getElementById('box').textContent = 'updated';
+            });
+            window.__vtDone = false;
+            window.__vt.finished.then(() => { window.__vtDone = true; });
+        "#);
+        for _ in 0..35 {
+            std::thread::sleep(Duration::from_millis(15));
+            h.run_timers();
+            if h.eval_string("String(window.__vtDone && window.__anim.playState === 'finished')").as_deref() == Some("true") {
+                break;
+            }
+        }
+        let res = h.eval_string(r#"
+            [
+                window.__anim.playState,
+                document.documentElement.getAttribute('style'),
+                getComputedStyle(document.documentElement).opacity,
+                getComputedStyle(document.documentElement, '::view-transition-group(card)').opacity,
+                String(window.__vtDone),
+            ].join('|')
+        "#);
+        assert_eq!(res.as_deref(), Some("finished|font-size: 62.5%;|1|0|true"));
+    }
+
+    #[test]
+    fn touch_focus_keeps_subject_only_focus_roots_shallow_and_deepens_ancestor_rules() {
+        let css = r#"
+            #dialog:focus { outline: none; }
+            #player:focus { outline: none; }
+            .card:focus-within .badge { color: rgb(255, 0, 0); }
+            .badge { color: rgb(0, 0, 0); }
+        "#;
+        let html = r#"<!doctype html><html><head></head><body>
+            <div id="player" tabindex="-1"><span id="p1">p</span></div>
+            <div id="dialog" tabindex="-1"><span id="d1">d</span></div>
+            <div id="card" class="card"><button id="btn">go</button><span id="badge" class="badge">b</span></div>
+        </body></html>"#;
+        let mut h = host(html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        h.loaded();
+        assert_eq!(h.eval_string("document.getElementById('badge').getBoundingClientRect(); getComputedStyle(document.getElementById('badge')).color").as_deref(), Some("rgb(0, 0, 0)"));
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+        let _ = h.take_ui_style_dirty();
+
+        // 1. Focusing `#player` then `#dialog` (subject-only `:focus` rules) marks both SHALLOW_ROOT.
+        let _ = h.eval_string("document.getElementById('player').focus()");
+        match h.take_ui_style_dirty() {
+            StyleDirty::Subtrees(roots) => {
+                assert_eq!(roots.len(), 1, "expected player shallow root, got {roots:?}");
+                assert!(roots.iter().all(|&r| r & slop_style::SHALLOW_ROOT != 0), "expected shallow roots, got {roots:?}");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+        let _ = h.eval_string("document.getElementById('dialog').focus()");
+        match h.take_ui_style_dirty() {
+            StyleDirty::Subtrees(roots) => {
+                assert_eq!(roots.len(), 2, "expected player + dialog shallow roots, got {roots:?}");
+                assert!(roots.iter().all(|&r| r & slop_style::SHALLOW_ROOT != 0), "expected shallow roots, got {roots:?}");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+
+        // 2. Focusing `#btn` inside `.card` (ancestor `:focus-within .badge` rule) marks `.card` deep and updates `#badge`.
+        let _ = h.eval_string("document.getElementById('btn').focus()");
+        match h.take_ui_style_dirty() {
+            StyleDirty::Subtrees(roots) => {
+                assert!(roots.iter().any(|&r| r & slop_style::SHALLOW_ROOT == 0), "expected deep root for .card, got {roots:?}");
+            }
+            other => panic!("expected StyleDirty::Subtrees, got {other:?}"),
+        }
+        assert_eq!(h.eval_string("getComputedStyle(document.getElementById('badge')).color").as_deref(), Some("rgb(255, 0, 0)"));
     }
 }
 

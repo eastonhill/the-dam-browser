@@ -13,7 +13,7 @@ Object.defineProperty(globalThis, '__viewTransitionModule', {
   configurable: true,
   value: function viewTransitionModule(deps) {
     'use strict';
-    const { global, DOMException, setActive, setGroups, captureScope, getPseudoStyle, findKeyframes } = deps;
+    const { global, DOMException, defaultTimeline, setActive, setGroups, captureScope, getPseudoStyle, findKeyframes } = deps;
     const promiseThen = Promise.prototype.then;
     const markHandled = p => { promiseThen.call(p, undefined, () => {}); return p; };
     const token = Symbol('internal');
@@ -190,7 +190,7 @@ Object.defineProperty(globalThis, '__viewTransitionModule', {
           const effect = new KeyframeEffectCtor(root, keyframes, {
             duration, delay, easing, iterations, direction, fill, pseudoElement: pseudo,
           });
-          const anim = new AnimationCtor(effect, doc.timeline || global.document.timeline);
+          const anim = new AnimationCtor(effect, defaultTimeline ? defaultTimeline(doc) : (doc.timeline || global.document.timeline));
           if (paused) anim.pause();
           else anim.play();
           anims.push(anim);

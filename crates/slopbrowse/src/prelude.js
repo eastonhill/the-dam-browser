@@ -15999,6 +15999,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
             if (allCovered) {
               a._replaceState = 'removed';
               animations.delete(a);
+              if (a._effect && a._effect.target && a._effect.target._webAnims) a._effect.target._webAnims.delete(a);
               removed.push(a);
               continue;
             }
@@ -16230,7 +16231,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     _fillsForwards() { return this._timing.fill === 'forwards' || this._timing.fill === 'both'; }
     // Show a keyframe's values in the target's style (remembering what was there).
     _apply(frame) {
-      if (!frame || !this.target || !this.target.style) return;
+      if (!frame || !this.target || !this.target.style || this._pseudoElement) return;
       const firstApply = !this._saved;
       const preStyle = firstApply ? (this.target.getAttribute('style') || '') : null;
       this._saved = this._saved || new Map();
@@ -16583,13 +16584,20 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const old = this._effect;
       if (old) {
         old._restore();
+        if (old.target && old.target._webAnims) old.target._webAnims.delete(this);
         if (old._anim === this) old._anim = null;
       }
       if (next && next._anim && next._anim !== this) {
         next._anim.effect = null;
       }
       this._effect = next;
-      if (next) next._anim = this;
+      if (next) {
+        next._anim = this;
+        if (next.target && animations.has(this)) {
+          if (!next.target._webAnims) next.target._webAnims = new Set();
+          next.target._webAnims.add(this);
+        }
+      }
       this._updateFinished(false, false);
       this._schedule();
       if (next && this.currentTime !== null && this.playState !== 'idle') {
@@ -16683,6 +16691,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         this._settleReady(true);
       }
       animations.add(this);
+      if (this._effect && this._effect.target) {
+        if (!this._effect.target._webAnims) this._effect.target._webAnims = new Set();
+        this._effect.target._webAnims.add(this);
+      }
       this._updateFinished(true, false);
       this._schedule();
       if (this._effect && this.currentTime !== null) this._effect._sampleAt(this.currentTime);
@@ -16714,6 +16726,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         this._settleReady(true);
       }
       animations.add(this);
+      if (this._effect && this._effect.target) {
+        if (!this._effect.target._webAnims) this._effect.target._webAnims = new Set();
+        this._effect.target._webAnims.add(this);
+      }
       this._updateFinished(true, false);
       this._schedule();
       if (this._effect && this.playState !== 'idle') this._effect._sampleAt(this.currentTime);
@@ -16860,6 +16876,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         } else {
           this._effect._restore();
           animations.delete(this);
+          if (this._effect.target && this._effect.target._webAnims) this._effect.target._webAnims.delete(this);
         }
       } else {
         animations.delete(this);
@@ -16915,6 +16932,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       this._pending = 'play';
       if (this._replaceState === 'removed') this._replaceState = 'active';
       animations.add(this);
+      if (this._effect && this._effect.target) {
+        if (!this._effect.target._webAnims) this._effect.target._webAnims = new Set();
+        this._effect.target._webAnims.add(this);
+      }
       this._updateFinished(false, false);
       if (this._effect && this.currentTime !== null) this._effect._sampleAt(this.currentTime);
       this._schedulePending();
@@ -17006,7 +17027,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
         const event = new AnimationPlaybackEvent('cancel', { currentTime: null, timelineTime: this._timelineTime() });
         setTimeout(() => this.dispatchEvent(event), 0);
       }
-      if (this._effect) this._effect._restore();
+      if (this._effect) {
+        this._effect._restore();
+        if (this._effect.target && this._effect.target._webAnims) this._effect.target._webAnims.delete(this);
+      }
       this._hold = null;
       this._start = null;
       this._prevTime = null;
@@ -37771,6 +37795,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // View transitions (viewtransition.js): document.startViewTransition() & element.startViewTransition().
   const viewTransitions = global.__viewTransitionModule({
     global, DOMException,
+    defaultTimeline: defaultTimelineForDoc,
     setActive: (target, types) => host.setActiveViewTransition(target._id, types === null ? null : types.join('\0')),
     setGroups: (root, encoded) => host.setViewTransitionGroups(root._id, encoded),
     // Capture rendered elements with a view-transition-name in `doc` or `scopeEl`.

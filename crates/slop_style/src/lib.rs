@@ -3385,6 +3385,67 @@ impl ComputedStyle {
             && self.extra_computed == other.extra_computed
     }
 
+    #[cold]
+    pub fn inherited_diff_summary(&self, other: &Self) -> String {
+        let mut diffs: Vec<String> = Vec::new();
+        let in_xform = |s: &Self| {
+            s.in_transform || (s.has_transform() && s.display != Display::Inline && s.table_column == 0)
+        };
+        if self.display != other.display { diffs.push(format!("display({:?}->{:?})", self.display, other.display)); }
+        if self.table_column != other.table_column { diffs.push("table_column".into()); }
+        if self.legacy_box != other.legacy_box { diffs.push("legacy_box".into()); }
+        if self.container != other.container { diffs.push("container".into()); }
+        if self.container_type != other.container_type { diffs.push("container_type".into()); }
+        if self.container_names != other.container_names { diffs.push("container_names".into()); }
+        if self.contain_size != other.contain_size { diffs.push("contain_size".into()); }
+        if self.contain_layout != other.contain_layout { diffs.push("contain_layout".into()); }
+        if self.contain_paint != other.contain_paint { diffs.push("contain_paint".into()); }
+        if self.contain_style != other.contain_style { diffs.push("contain_style".into()); }
+        if self.content_hidden != other.content_hidden { diffs.push("content_hidden".into()); }
+        if self.content_auto != other.content_auto { diffs.push("content_auto".into()); }
+        if in_xform(self) != in_xform(other) { diffs.push(format!("in_xform({}->{})", in_xform(self), in_xform(other))); }
+        if self.baseline_raise.to_bits() != other.baseline_raise.to_bits() { diffs.push("baseline_raise".into()); }
+        if self.visible != other.visible { diffs.push("visible".into()); }
+        if self.pointer_events != other.pointer_events { diffs.push("pointer_events".into()); }
+        if self.inert != other.inert { diffs.push("inert".into()); }
+        if self.interactivity_inert != other.interactivity_inert { diffs.push("interactivity_inert".into()); }
+        if self.caret_color != other.caret_color || self.caret_color_second != other.caret_color_second || self.caret_color_auto != other.caret_color_auto || self.caret_shape != other.caret_shape || self.caret_animation != other.caret_animation { diffs.push("caret".into()); }
+        if self.user_select_none != other.user_select_none { diffs.push("user_select_none".into()); }
+        if self.cursor != other.cursor || self.cursor_full != other.cursor_full { diffs.push("cursor".into()); }
+        if self.paint_opacity.to_bits() != other.paint_opacity.to_bits() { diffs.push(format!("paint_opacity({}->{})", self.paint_opacity, other.paint_opacity)); }
+        if self.color != other.color || self.color_rich != other.color_rich { diffs.push("color".into()); }
+        if !(Arc::ptr_eq(&self.font_family, &other.font_family) || self.font_family == other.font_family) { diffs.push("font_family".into()); }
+        if self.font_size.to_bits() != other.font_size.to_bits() { diffs.push(format!("font_size({}->{})", self.font_size, other.font_size)); }
+        if self.effective_zoom.to_bits() != other.effective_zoom.to_bits() { diffs.push("effective_zoom".into()); }
+        if self.font_weight != other.font_weight || self.italic != other.italic || self.line_height != other.line_height { diffs.push("font_metrics".into()); }
+        if self.text_align != other.text_align { diffs.push("text_align".into()); }
+        if self.underline != other.underline || self.overline != other.overline || self.line_through != other.line_through || self.decoration_color != other.decoration_color || self.ancestor_decorations != other.ancestor_decorations { diffs.push("text_decor".into()); }
+        if self.accent != other.accent || self.accent_current != other.accent_current { diffs.push("accent".into()); }
+        if self.color_scheme != other.color_scheme { diffs.push(format!("color_scheme({:?}->{:?})", self.color_scheme, other.color_scheme)); }
+        if self.list_marker != other.list_marker || self.list_style != other.list_style || self.list_inside != other.list_inside { diffs.push("list".into()); }
+        if self.white_space != other.white_space || self.word_break != other.word_break || self.writing_mode != other.writing_mode || self.direction != other.direction { diffs.push("text_flow".into()); }
+        if self.scrollbar_thumb != other.scrollbar_thumb || self.scrollbar_track != other.scrollbar_track { diffs.push("scrollbar".into()); }
+        if !(Arc::ptr_eq(&self.custom, &other.custom) || self.custom == other.custom) {
+            let mut changed_cp: Vec<String> = Vec::new();
+            for k in self.custom.names() {
+                if other.custom.get(&k) != self.custom.get(&k) { changed_cp.push(k); }
+            }
+            for k in other.custom.names() {
+                if self.custom.get(&k).is_none() && !changed_cp.contains(&k) { changed_cp.push(k); }
+            }
+            if changed_cp.is_empty() {
+                changed_cp.push("chain_eq_only".into());
+            }
+            changed_cp.truncate(5);
+            diffs.push(format!("custom({:?})", changed_cp));
+        }
+        if self.extra_computed != other.extra_computed { diffs.push("extra_computed".into()); }
+        if diffs.is_empty() && !self.inherited_for_children_eq(other) {
+            diffs.push("other_inherited".into());
+        }
+        diffs.join(",")
+    }
+
     pub fn extra_computed_value(&self, name: &str) -> Option<&str> {
         self.extra_computed.as_ref()?.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
@@ -9347,6 +9408,27 @@ impl PreparedSheets {
         doc.element(node).is_some_and(|el| self.prepared.meta.focus_within_compounds.may_match(doc, node, el))
     }
 
+    /// Whether `node` can match a non-subject (ancestor) `:hover` compound,
+    /// meaning `:hover` changes on `node` can directly restyle descendants.
+    pub fn may_match_anc_hover(&self, doc: &Document, node: NodeId) -> bool {
+        doc.element(node).is_some_and(|el| self.prepared.meta.anc_hover_compounds.may_match(doc, node, el))
+    }
+
+    /// Whether `node` can match a non-subject (ancestor) `:active` compound.
+    pub fn may_match_anc_active(&self, doc: &Document, node: NodeId) -> bool {
+        doc.element(node).is_some_and(|el| self.prepared.meta.anc_active_compounds.may_match(doc, node, el))
+    }
+
+    /// Whether `node` can match a non-subject (ancestor) `:focus` or `:focus-visible` compound.
+    pub fn may_match_anc_focus(&self, doc: &Document, node: NodeId) -> bool {
+        doc.element(node).is_some_and(|el| self.prepared.meta.anc_focus_compounds.may_match(doc, node, el))
+    }
+
+    /// Whether `node` can match a non-subject (ancestor) `:focus-within` compound.
+    pub fn may_match_anc_focus_within(&self, doc: &Document, node: NodeId) -> bool {
+        doc.element(node).is_some_and(|el| self.prepared.meta.anc_focus_within_compounds.may_match(doc, node, el))
+    }
+
     /// Whether changing attribute `name` from `old` to `new` on an element
     /// can affect following siblings via `+` or `~`:
     /// `0` = no siblings affected, `1` = immediate next element sibling only,
@@ -9481,7 +9563,7 @@ impl PreparedSheets {
         if name == "style" {
             return meta.anc_attrs.contains("style");
         }
-        if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
+        if matches!(name, "disabled" | "open" | "dir" | "checked" | "selected" | "lang" | "slot" | "inert") {
             return true;
         }
         meta.anc_attrs.contains(name.to_ascii_lowercase().as_str())
@@ -9543,7 +9625,7 @@ impl PreparedSheets {
         if name == "style" {
             return anc_attr_matches("style", true);
         }
-        if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
+        if matches!(name, "disabled" | "open" | "dir" | "checked" | "selected" | "lang" | "slot" | "inert") {
             return true;
         }
         let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -9575,7 +9657,7 @@ impl PreparedSheets {
         if doc.children(id).is_empty() && doc.shadow_root(id).is_none() {
             return DescendantInvalidation::None;
         }
-        if matches!(name, "disabled" | "open" | "dir" | "hidden" | "checked" | "selected" | "lang" | "slot" | "inert") {
+        if matches!(name, "disabled" | "open" | "dir" | "checked" | "selected" | "lang" | "slot" | "inert") {
             return DescendantInvalidation::WholeSubtree;
         }
         if quirks {
@@ -11898,6 +11980,14 @@ struct SelectorMeta<'a> {
     hover_compounds: PseudoCompoundIndex<'a>,
     active_compounds: PseudoCompoundIndex<'a>,
     focus_within_compounds: PseudoCompoundIndex<'a>,
+    /// Non-subject (ancestor) interactive pseudo compounds so subject-only
+    /// `:hover` / `:active` / `:focus` / `:focus-visible` / `:focus-within`
+    /// changes can restyle only the matched element (`SHALLOW_ROOT`) instead
+    /// of its entire subtree.
+    anc_hover_compounds: PseudoCompoundIndex<'a>,
+    anc_active_compounds: PseudoCompoundIndex<'a>,
+    anc_focus_compounds: PseudoCompoundIndex<'a>,
+    anc_focus_within_compounds: PseudoCompoundIndex<'a>,
 }
 
 struct PseudoCandidate<'a> {
@@ -12251,12 +12341,26 @@ fn scan_selector_meta<'a>(
                 }
                 PseudoClass::Hover => {
                     meta.hover_compounds.insert(sel, idx, enclosing);
+                    if is_anc {
+                        meta.anc_hover_compounds.insert(sel, idx, enclosing);
+                    }
                 }
                 PseudoClass::Active => {
                     meta.active_compounds.insert(sel, idx, enclosing);
+                    if is_anc {
+                        meta.anc_active_compounds.insert(sel, idx, enclosing);
+                    }
+                }
+                PseudoClass::Focus | PseudoClass::FocusVisible => {
+                    if is_anc {
+                        meta.anc_focus_compounds.insert(sel, idx, enclosing);
+                    }
                 }
                 PseudoClass::FocusWithin => {
                     meta.focus_within_compounds.insert(sel, idx, enclosing);
+                    if is_anc {
+                        meta.anc_focus_within_compounds.insert(sel, idx, enclosing);
+                    }
                 }
                 _ => {}
             }
@@ -15131,14 +15235,15 @@ fn restyle_subtrees_prepared(
                 if Some(root) == doc_el {
                     if dbg_restyle {
                         let inh_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.inherited_for_children_eq(n));
-                        let cp_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.custom == n.custom);
-                        let ex_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.extra_computed == n.extra_computed);
-                        let fs_eq = matches!((&old_root, &map.nodes[root]), (Some(o), Some(n)) if o.font_size == n.font_size);
+                        let diff = match (&old_root, &map.nodes[root]) {
+                            (Some(o), Some(n)) => o.inherited_diff_summary(n),
+                            _ => "none".into(),
+                        };
                         let ch_ok = doc.children(root).iter().all(|&c| {
                             doc.element(c).is_none()
                                 || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
                         });
-                        eprintln!("[restyle] fallback reason: doc_el shallow inh_eq={inh_eq} cp_eq={cp_eq} ex_eq={ex_eq} fs_eq={fs_eq} ch_ok={ch_ok}");
+                        eprintln!("[restyle] fallback reason: doc_el shallow inh_eq={inh_eq} diff=[{diff}] ch_ok={ch_ok}");
                     }
                     return None;
                 }
@@ -15992,7 +16097,16 @@ fn restyle_subtrees_prepared(
             let delta = visited.len() - visited_before;
             if delta > 500 {
                 let tag = doc.element(root).map(|e| format!("<{} id={:?} class={:?}>", e.name, e.attr("id").unwrap_or(""), e.attr("class").unwrap_or("").chars().take(40).collect::<String>())).unwrap_or_default();
-                eprintln!("[restyle] BIG subtree root={root} {tag} shallow={} visited={delta}", shallow_set.contains(&root));
+                let is_sh = shallow_set.contains(&root);
+                let extra = if is_sh {
+                    match (&old_root, &map.nodes[root]) {
+                        (Some(o), Some(n)) => format!(" diff=[{}]", o.inherited_diff_summary(n)),
+                        _ => " diff=[opt]".into(),
+                    }
+                } else {
+                    String::new()
+                };
+                eprintln!("[restyle] BIG subtree root={root} {tag} shallow={is_sh} visited={delta}{extra}");
             }
         }
         if root_pending && Some(root) == doc_el && !same_style(&old_root, &map.nodes[root]) {
@@ -24391,5 +24505,58 @@ mod tests {
         doc.set_attribute(host, "class", "recolored");
         assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[host | SHALLOW_ROOT]).is_some());
         assert_eq!(map[light].as_ref().unwrap().color, Color::rgb(9, 8, 7));
+    }
+
+    #[test]
+    fn anc_interactive_pseudo_distinguishes_subject_only_vs_ancestor_rules_and_hidden_attr() {
+        let html = r#"<!doctype html><html><head><style>
+            #dialog:focus { outline: none; }
+            #player:focus-within { border-color: blue; }
+            #player:hover { background: black; }
+            .card:focus-within .badge { color: red; }
+            .card:hover .btn { opacity: 1; }
+            .box[hidden] .child { color: green; }
+        </style></head><body>
+            <div id="dialog"><span id="d1"></span></div>
+            <div id="player"><span id="p1"></span></div>
+            <div id="card" class="card"><span class="badge"></span><button class="btn"></button></div>
+            <div id="box" class="box"><span id="bc" class="child"></span><span id="bu"></span></div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (dialog, player, card, box_el, bc) = (
+            find(&doc, "dialog"),
+            find(&doc, "player"),
+            find(&doc, "card"),
+            find(&doc, "box"),
+            find(&doc, "bc"),
+        );
+
+        // Subject-only rules: ancestor interactive pseudo queries return false.
+        assert!(!prepared.may_match_anc_focus(&doc, dialog));
+        assert!(!prepared.may_match_anc_focus_within(&doc, dialog));
+        assert!(prepared.may_match_focus_within(&doc, player));
+        assert!(!prepared.may_match_anc_focus_within(&doc, player));
+        assert!(prepared.may_match_hover(&doc, player));
+        assert!(!prepared.may_match_anc_hover(&doc, player));
+
+        // Ancestor rules: ancestor interactive pseudo queries return true.
+        assert!(prepared.may_match_anc_focus_within(&doc, card));
+        assert!(prepared.may_match_anc_hover(&doc, card));
+
+        // `hidden` attribute uses targeted invalidation sets instead of unconditional WholeSubtree.
+        doc.set_attribute(dialog, "hidden", "");
+        assert_eq!(
+            prepared.collect_attr_descendant_roots(&doc, dialog, doc.element(dialog).unwrap(), false, "hidden", None, Some("")),
+            DescendantInvalidation::None
+        );
+        doc.set_attribute(box_el, "hidden", "");
+        assert_eq!(
+            prepared.collect_attr_descendant_roots(&doc, box_el, doc.element(box_el).unwrap(), false, "hidden", None, Some("")),
+            DescendantInvalidation::Targeted(vec![bc | SHALLOW_ROOT])
+        );
     }
 }
