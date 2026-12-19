@@ -519,6 +519,34 @@ impl Engine {
         selectors.dedup();
         Hidden { selectors: selectors.into_iter().map(str::to_string).collect() }
     }
+
+    fn has_hiding_key(&self, prefix: u8, name: &str) -> bool {
+        if self.hide_by_name.is_empty() || name.is_empty() {
+            return false;
+        }
+        let mut stack = [0u8; 128];
+        if name.len() < stack.len() {
+            stack[0] = prefix;
+            stack[1..1 + name.len()].copy_from_slice(name.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&stack[..1 + name.len()]) {
+                return self.hide_by_name.contains_key(key);
+            }
+        }
+        let mut key = String::with_capacity(1 + name.len());
+        key.push(prefix as char);
+        key.push_str(name);
+        self.hide_by_name.contains_key(key.as_str())
+    }
+
+    /// Whether any generic cosmetic hiding rule is indexed under `#id`.
+    pub fn has_hiding_id(&self, id: &str) -> bool {
+        self.has_hiding_key(b'#', id)
+    }
+
+    /// Whether any generic cosmetic hiding rule is indexed under `.class`.
+    pub fn has_hiding_class(&self, class: &str) -> bool {
+        self.has_hiding_key(b'.', class)
+    }
 }
 
 /// `host`, then each name above it that still has a dot (`a.b.c`, `b.c`).
@@ -632,5 +660,20 @@ example.com#@#.ad-banner
             let actual = engine.hidden_selectors_for(url, ids.iter().copied(), classes.iter().copied());
             assert_eq!(actual.selectors, expected.selectors, "mismatch for {url}");
         }
+    }
+
+    #[test]
+    fn has_hiding_id_and_class_lookup() {
+        let long_cls = format!("ad-{}", "x".repeat(160));
+        let rules = format!("##.ad-banner\n###sponsored-box\n##.{long_cls}\n");
+        let mut engine = Engine::new();
+        engine.add_list(&rules);
+        assert!(engine.has_hiding_id("sponsored-box"));
+        assert!(!engine.has_hiding_id("header"));
+        assert!(!engine.has_hiding_id(""));
+        assert!(engine.has_hiding_class("ad-banner"));
+        assert!(engine.has_hiding_class(&long_cls));
+        assert!(!engine.has_hiding_class("ytd-video-renderer"));
+        assert!(!engine.has_hiding_class(""));
     }
 }

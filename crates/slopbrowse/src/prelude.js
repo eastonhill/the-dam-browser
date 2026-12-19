@@ -2351,6 +2351,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
           list.push({ observer: reg.observer, options: reg.options, transient: true, source: src });
           moTransients.add(removedId);
           moSubtrees++;
+          if (reg.options.attributes) moAttrSubtrees++;
+          if (reg.options.attributeOldValue) moAttrOld++;
           if (!moDelivery) {
             moDelivery = true;
             microtask(deliverMutations);
@@ -2406,6 +2408,11 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (newlyObserved.length) dom.setObservedBatch(newlyObserved, true);
     if (addedCount) {
       moSubtrees += addedCount;
+      for (let j = 0; j < toAddLen; j++) {
+        const o = toAddRecs[j].options;
+        if (o.attributes) moAttrSubtrees += addedCount;
+        if (o.attributeOldValue) moAttrOld += addedCount;
+      }
       if (!moDelivery) {
         moDelivery = true;
         microtask(deliverMutations);
@@ -2558,7 +2565,23 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   let moCount = 0;
   // How many registrations observe a subtree.
   let moSubtrees = 0;
-  const countSubtrees = () => { moSubtrees = 0; for (const list of moRegistrations.values()) for (const r of list) if (r.options.subtree) moSubtrees++; };
+  let moAttrSubtrees = 0;
+  let moAttrOld = 0;
+  const countSubtrees = () => {
+    moSubtrees = 0;
+    moAttrSubtrees = 0;
+    moAttrOld = 0;
+    for (const list of moRegistrations.values()) {
+      for (const r of list) {
+        const o = r.options;
+        if (o.subtree) {
+          moSubtrees++;
+          if (o.attributes) moAttrSubtrees++;
+        }
+        if (o.attributeOldValue) moAttrOld++;
+      }
+    }
+  };
   class MutationObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.");
@@ -3891,7 +3914,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   const SPECIAL_QUIET_ATTR_TAGS = new Set(['input', 'img', 'source', 'iframe', 'object', 'embed', 'meta', 'details']);
   function changeAttr(el, name, value) {
     const n = typeof name === 'string' ? name : String(name);
-    if (el._kind === 1 && (!domSlowNoDocs || (!(hasMO | hasTopLayer | hasTrustedTypes | hasScopedCE) && (!hasCeObservedAttrs || el._ce !== 'custom') && (value !== null || !attrNodes.has(el))))) {
+    if (el._kind === 1 && (!moAttrSubtrees && (!hasMO || !moRegistrations.has(el._id))) && (!hasCeObservedAttrs || el._ce !== 'custom') && (value !== null || !attrNodes.has(el))) {
       const c0 = n.charCodeAt(0);
       if (n === 'class' || (n.length > 5 && ((c0 === 100 && n.charCodeAt(4) === 45 && n.startsWith('data-')) || (c0 === 97 && n.charCodeAt(4) === 45 && n.startsWith('aria-') && !(ariaRefAttrMap && ariaRefAttrMap.has(n)))))) {
         if (hasGeo && hasShadow) scheduleGeometryCheck();
@@ -3997,7 +4020,8 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
   }
   function changeAttrQuietly(el, name, value, preLower, preLocal, preNs) {
-    scheduleGeometryCheck();
+    if (hasGeo) scheduleGeometryCheck();
+    else { geometryDirty = true; schedulePaintCheck(); }
     if (typeof name !== 'string') name = String(name);
     const id = el._id;
     const local = preLocal !== undefined ? preLocal : (el._localName || el.localName);
@@ -4063,18 +4087,26 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       const t = dom.attrTriple(id, qname);
       if (t) detachAttrNode(el, t[0], t[1], t[2]);
     }
-    if (!watching()) {
-      if (value === null) dom.removeAttr(id, name); else dom.setAttr(id, name, value);
+    const needMO = moAttrSubtrees > 0 || (hasMO && moRegistrations.has(id));
+    const needCE = el._ce === 'custom';
+    if (!needMO && !needCE) {
+      const aname = isHtml ? lowerName : name;
+      if (value === null) dom.removeAttr(id, aname); else dom.setAttr(id, aname, value);
       if (detailsOpenChanged && value !== null) detailsEnsureExclusivity(el, true);
       else if (detailsNameChanged) detailsEnsureExclusivity(el, false);
-      if (hasShadow && (name === 'slot' || (name === 'name' && local === 'slot'))) {
-        if (name === 'slot') maybeCheckSlots(dom.parent(id), true); else maybeCheckSlots(id, true);
+      if (hasShadow && (aname === 'slot' || (aname === 'name' && local === 'slot'))) {
+        if (aname === 'slot') maybeCheckSlots(dom.parent(id), true); else maybeCheckSlots(id, true);
       }
-      if ((name === 'id' || name === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
+      if ((aname === 'id' || aname === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
+      if (hasFormAssociatedCE && isHtml) {
+        if (local === 'fieldset' && aname === 'disabled') faceSyncTree(id);
+        else if (local === 'form' && aname === 'id') faceSyncTree(dom.rootOf(id));
+      }
       return;
     }
     const aname = isHtml ? lowerName : name;
-    const old = dom.getAttr(id, aname);
+    const needOld = value === null || needCE || moAttrOld > 0;
+    const old = needOld ? dom.getAttr(id, aname) : null;
     if (value === null) {
       if (old === null) return;
       dom.removeAttr(id, aname);
@@ -4084,9 +4116,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     if (hasShadow && (aname === 'slot' || (aname === 'name' && local === 'slot'))) {
       if (aname === 'slot') maybeCheckSlots(dom.parent(id), true); else maybeCheckSlots(id, true);
     }
-    queueMutation(id, 'attributes', { attributeName: aname, oldValue: old });
+    if (needMO) queueMutation(id, 'attributes', { attributeName: aname, oldValue: old });
     if ((aname === 'id' || aname === 'name') && value !== null && el.isConnected) exposeNamesOf(el);
-    if (el._ce === 'custom') ceAttributeChanged(el, aname, old, value, null);
+    if (needCE) ceAttributeChanged(el, aname, old, value, null);
     if (hasFormAssociatedCE && isHtml) {
       if (local === 'fieldset' && aname === 'disabled') faceSyncTree(id);
       else if (local === 'form' && aname === 'id') faceSyncTree(dom.rootOf(id));
@@ -7456,9 +7488,10 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   // (InvalidCharacterError), DOM 7.1.
   const TOKEN_SPLIT_RE = /[\t\n\f\r ]+/;
   function hasAsciiSpace(s) {
+    if (s.indexOf(' ') !== -1) return true;
     for (let i = 0, n = s.length; i < n; i++) {
       const c = s.charCodeAt(i);
-      if (c <= 32 && (c === 32 || c === 9 || c === 10 || c === 12 || c === 13)) return true;
+      if (c <= 13 && (c === 9 || c === 10 || c === 12 || c === 13)) return true;
     }
     return false;
   }
@@ -9084,7 +9117,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     animate(keyframes, options) {
       const effect = new KeyframeEffect(this, keyframes, options);
       const hasTimeline = options && typeof options === 'object' && 'timeline' in options;
-      const tl = hasTimeline ? options.timeline : (this.ownerDocument ? this.ownerDocument.timeline : documentTimeline);
+      const tl = hasTimeline ? options.timeline : defaultTimelineForDoc(this.ownerDocument);
       const animation = new Animation(effect, tl);
       if (options && typeof options === 'object' && options.id !== undefined) animation.id = String(options.id);
       animation.play();
@@ -16450,6 +16483,15 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     }
   }
   const documentTimeline = new DocumentTimeline();
+  function defaultTimelineForDoc(doc) {
+    if (!doc || doc === documentObject) return documentTimeline;
+    if (!doc._timeline) {
+      const tl = new DocumentTimeline();
+      timelineDocMap.set(tl, doc);
+      doc._timeline = tl;
+    }
+    return doc._timeline;
+  }
 
   class Animation extends EventTarget {
     constructor(effect = undefined, timeline = undefined) {
@@ -16523,7 +16565,9 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
       this._settled = false;
     }
     _timelineTime() {
-      return this._timeline ? this._timeline.currentTime : null;
+      if (!this._timeline) return null;
+      const t = this._timeline.currentTime;
+      return typeof t === 'number' && Number.isFinite(t) ? t : null;
     }
     get effect() {
       if (!validAnimation.has(this)) throw new TypeError('Illegal invocation');
@@ -17589,13 +17633,7 @@ globalThis.__engineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     get adoptedStyleSheets() { return this._sheets || (this._sheets = makeAdoptedStyleSheets(this, true)); }
     set adoptedStyleSheets(v) { setAdoptedStyleSheets(this, true, v); }
     get timeline() {
-      if (this === documentObject) return documentTimeline;
-      if (!this._timeline) {
-        const tl = new DocumentTimeline();
-        timelineDocMap.set(tl, this);
-        this._timeline = tl;
-      }
-      return this._timeline;
+      return defaultTimelineForDoc(this);
     }
     getAnimations() { return animationsOf(null, false, this); }
     get fonts() { return documentFonts(); }

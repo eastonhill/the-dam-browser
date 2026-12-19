@@ -1900,6 +1900,9 @@ fn resource_element_mask(e: &slop_html::ElementData) -> u8 {
     if e.attr("style").is_some_and(|v| v.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))) {
         m |= UI_RES_BG;
     }
+    if crate::adblock::element_may_hide(e) {
+        m |= UI_RES_SHEETS;
+    }
     m
 }
 
@@ -3537,9 +3540,8 @@ impl State {
             }
         }
         let attr_res = match name {
-            "src" | "srcset" | "sizes" | "loading" | "poster" => UI_RES_IMAGES,
-            "class" | "id" | "media" | "disabled" | "rel" => UI_RES_SHEETS,
-            "href" | "type" => UI_RES_IMAGES | UI_RES_SHEETS,
+            "src" | "srcset" | "sizes" | "loading" | "poster" | "href" | "type" => UI_RES_IMAGES,
+            "class" | "id" if crate::adblock::attr_may_affect_hiding(name, old_val, new_val) => UI_RES_SHEETS,
             _ => 0,
         };
         if attr_res != 0 {
@@ -5108,7 +5110,10 @@ impl State {
             match roots {
                 Some(roots) => {
                     if !roots.is_empty() {
-                        self.style_dirty.borrow_mut().merge_roots(&roots);
+                        let dom = self.dom.borrow();
+                        if self.style_dirty.borrow_mut().merge_roots_with_dom(Some(&dom), &roots) {
+                            self.full_reason.set(std::panic::Location::caller());
+                        }
                         self.geometry_fresh.set(false);
                         self.layout_struct_dirty.set(true);
                     }
@@ -6487,6 +6492,9 @@ impl State {
                                     }
                                 }
                                 None => {
+                                    if !matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
+                                        self.full_reason.set(std::panic::Location::caller());
+                                    }
                                     *self.style_dirty.borrow_mut() = StyleDirty::Full;
                                 }
                             }
@@ -11288,12 +11296,67 @@ impl ScriptHost {
     }
 
     /// The page's style sheets, for computed styles.
+    /// When the new list matches the host's current sheets by `Arc` pointer
+    /// (for example after `refresh_sheets()` already applied an `UNDELIVERED_KEY`
+    /// update mid-turn), keep `last_styles` and `style_dirty` untouched. When
+    /// sheets genuinely changed and `last_styles` is valid, diff them
+    /// incrementally via `sheet_change_roots` instead of forcing a full restyle.
+    #[track_caller]
     pub fn set_sheets(&self, sheets: Vec<slop_style::AuthorSheet>) {
+        {
+            let old = self.state.sheets.borrow();
+            if old.len() == sheets.len()
+                && old.iter().zip(&sheets).all(|(o, n)| {
+                    std::sync::Arc::ptr_eq(&o.sheet, &n.sheet)
+                        && o.media == n.media
+                        && o.scope == n.scope
+                        && o.owner_parent == n.owner_parent
+                })
+            {
+                let signature = sheet_signature(&self.state.dom.borrow());
+                self.state.sheets_checked.set((self.state.version.get(), signature));
+                self.state.sheets_dirty.set(false);
+                return;
+            }
+        }
+        let roots = if self.state.can_restyle_subtrees()
+            && let Some(styles) = self.state.last_styles.borrow().as_ref()
+        {
+            let dom = self.state.dom.borrow();
+            let (width, height) = self.state.viewport.get();
+            let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+            let old = self.state.sheets.borrow().clone();
+            let (target, is_xml) = match_context_for(&self.state, &dom, Document::ROOT);
+            slop_css::selector::with_match_context(target, is_xml, || {
+                slop_style::sheet_change_roots(&old, &sheets, &dom, &env, styles, 256)
+            })
+            .ok()
+        } else {
+            None
+        };
         *self.state.sheets.borrow_mut() = Rc::new(sheets);
         self.state.styles.borrow_mut().clear();
-        self.state.last_styles.borrow_mut().take();
-        *self.state.style_dirty.borrow_mut() = StyleDirty::Full;
-        self.state.layout_struct_dirty.set(true);
+        match roots {
+            Some(roots) => {
+                if !roots.is_empty() {
+                    let dom = self.state.dom.borrow();
+                    if self.state.style_dirty.borrow_mut().merge_roots_with_dom(Some(&dom), &roots) {
+                        self.state.full_reason.set(std::panic::Location::caller());
+                    }
+                    self.state.geometry_fresh.set(false);
+                    self.state.layout_struct_dirty.set(true);
+                }
+            }
+            None => {
+                if !matches!(*self.state.style_dirty.borrow(), StyleDirty::Full) {
+                    self.state.full_reason.set(std::panic::Location::caller());
+                }
+                self.state.last_styles.borrow_mut().take();
+                *self.state.style_dirty.borrow_mut() = StyleDirty::Full;
+                self.state.geometry_fresh.set(false);
+                self.state.layout_struct_dirty.set(true);
+            }
+        }
         // These are the sheets of the document as it is now.
         let signature = sheet_signature(&self.state.dom.borrow());
         self.state.sheets_checked.set((self.state.version.get(), signature));
@@ -32547,6 +32610,129 @@ mod tests {
         assert!(
             !matches!(*h.state.style_dirty.borrow(), StyleDirty::Full),
             "600 child mutations under one container must compact instead of overflowing to StyleDirty::Full"
+        );
+    }
+
+    #[test]
+    fn set_sheets_preserves_last_styles_on_identical_and_incremental_updates() {
+        let html = r#"<!doctype html><html><head></head><body>
+            <div id="a" class="box">a</div>
+            <div id="b" class="other">b</div>
+            <a id="lnk" href="/x">link</a>
+        </body></html>"#;
+        let mut h = host(html);
+        let s1 = slop_style::AuthorSheet::new(slop_css::parse_stylesheet(".box { color: blue; }"), None, None);
+        h.set_sheets(vec![s1.clone()]);
+        h.loaded();
+        let _ = h.eval_string("document.getElementById('a').offsetWidth");
+        assert!(h.state.last_styles.borrow().is_some());
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // 1. Pointer-identical `set_sheets` must keep `last_styles` and stay Clean.
+        h.set_sheets(vec![s1.clone()]);
+        assert!(h.state.last_styles.borrow().is_some());
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // 2. Adding a scoped rule must diff incrementally into Subtrees, not Full.
+        let s2 = slop_style::AuthorSheet::new(slop_css::parse_stylesheet(".other { color: green; }"), None, None);
+        h.set_sheets(vec![s1, s2]);
+        assert!(h.state.last_styles.borrow().is_some(), "incremental set_sheets must keep last_styles");
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Subtrees(ref r) if r.len() == 1),
+            "expected single dirty subtree, got {:?}",
+            *h.state.style_dirty.borrow()
+        );
+
+        // 3. Non-adblock class/id/href mutations must not mark UI_RES_SHEETS.
+        let _ = h.take_ui_resources_dirty_mask();
+        h.eval_string(r#"
+            document.getElementById('a').className = 'box ytd-foo-bar';
+            document.getElementById('lnk').setAttribute('href', '/y');
+        "#);
+        assert_eq!(
+            h.take_ui_resources_dirty_mask() & UI_RES_SHEETS,
+            0,
+            "non-adblock class and non-link href must not trigger UI_RES_SHEETS"
+        );
+    }
+
+    #[test]
+    fn animate_uses_internal_default_timeline_when_document_timeline_overwritten() {
+        let html = r#"<!doctype html><html><body><div id="t">hi</div></body></html>"#;
+        let mut h = host(html);
+        h.loaded();
+        let res = h.eval_string(r#"
+            (() => {
+                // Simulate web-animations-next-lite.min.js overwriting document.timeline.
+                Object.defineProperty(document, 'timeline', {
+                    configurable: true,
+                    get() { return { _animations: [], currentTime: undefined }; },
+                });
+                const el = document.getElementById('t');
+                const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 40 });
+                window.__testAnim = anim;
+                return anim.playState + ':' + (anim.timeline === document.timeline);
+            })()
+        "#);
+        assert_eq!(res.as_deref(), Some("running:false"));
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(15));
+            h.run_timers();
+        }
+        let after = h.eval_string(r#"
+            (() => {
+                const a = window.__testAnim;
+                return [
+                    a.playState,
+                    Number.isFinite(a.startTime),
+                    Number.isFinite(a.currentTime),
+                ].join(',');
+            })()
+        "#);
+        assert_eq!(after.as_deref(), Some("finished,true,true"));
+    }
+
+    #[test]
+    fn change_attr_fast_path_respects_attribute_mutation_observers() {
+        let html = r#"<!doctype html><html><body>
+            <div id="p"><div id="c" class="a"></div></div>
+        </body></html>"#;
+        let mut h = host(html);
+        h.loaded();
+        let res = h.eval_string(r#"
+            (() => {
+                const p = document.getElementById('p');
+                const c = document.getElementById('c');
+                const log = [];
+                // 1. ChildList-only observer: class/data-* changes still mutate DOM without records.
+                const moChild = new MutationObserver(recs => log.push('child:' + recs.length));
+                moChild.observe(p, { childList: true, subtree: true });
+                c.setAttribute('class', 'b');
+                c.setAttribute('data-k', '1');
+                c.setAttribute('aria-label', 'hi');
+                // 2. Subtree attribute observer without attributeOldValue.
+                const moAttr = new MutationObserver(recs => {
+                    for (const r of recs) log.push(r.attributeName + ':' + r.oldValue);
+                });
+                moAttr.observe(p, { attributes: true, subtree: true });
+                c.setAttribute('class', 'c');
+                // 3. Attribute observer WITH attributeOldValue.
+                const moOld = new MutationObserver(recs => {
+                    for (const r of recs) log.push('old:' + r.attributeName + ':' + r.oldValue);
+                });
+                moOld.observe(c, { attributes: true, attributeOldValue: true });
+                c.setAttribute('data-k', '2');
+                c.removeAttribute('aria-label');
+                // Flush via takeRecords.
+                for (const r of moChild.takeRecords()) log.push('child:' + r.type);
+                for (const r of moAttr.takeRecords()) log.push('attr:' + r.attributeName + ':' + r.oldValue);
+                for (const r of moOld.takeRecords()) log.push('old:' + r.attributeName + ':' + r.oldValue);
+                return c.className + '|' + c.getAttribute('data-k') + '|' + c.getAttribute('aria-label') + '|' + log.join(',');
+            })()
+        "#);
+        assert_eq!(
+            res.as_deref(),
+            Some("c|2|null|attr:class:null,attr:data-k:null,attr:aria-label:null,old:data-k:1,old:aria-label:hi")
         );
     }
 }

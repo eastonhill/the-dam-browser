@@ -274,6 +274,43 @@ pub fn hiding_css(dom: &slop_html::Document, url: &Url) -> String {
     engine.hidden_selectors_for(&text, ids, classes).to_css()
 }
 
+/// Whether changing `id` or `class` from `old` to `new` can add or remove any
+/// generic cosmetic hiding rule from [`hiding_css`].
+pub fn attr_may_affect_hiding(name: &str, old: Option<&str>, new: Option<&str>) -> bool {
+    if !enabled() || old == new {
+        return false;
+    }
+    let guard = blocker().engine.read().unwrap_or_else(|e| e.into_inner());
+    match name {
+        "id" => old.is_some_and(|v| guard.has_hiding_id(v)) || new.is_some_and(|v| guard.has_hiding_id(v)),
+        "class" => {
+            let (o, n) = (old.unwrap_or(""), new.unwrap_or(""));
+            let any_changed = |a: &str, b: &str| {
+                a.split_ascii_whitespace()
+                    .any(|c| !b.split_ascii_whitespace().any(|d| d == c) && guard.has_hiding_class(c))
+            };
+            any_changed(o, n) || any_changed(n, o)
+        }
+        _ => false,
+    }
+}
+
+/// Whether inserting `e` can introduce a new generic cosmetic hiding rule in
+/// [`hiding_css`].
+pub fn element_may_hide(e: &slop_html::ElementData) -> bool {
+    if !enabled() || e.attrs.is_empty() {
+        return false;
+    }
+    let id = e.attr("id").filter(|v| !v.is_empty());
+    let cls = e.attr("class").filter(|v| !v.is_empty());
+    if id.is_none() && cls.is_none() {
+        return false;
+    }
+    let guard = blocker().engine.read().unwrap_or_else(|e| e.into_inner());
+    id.is_some_and(|v| guard.has_hiding_id(v))
+        || cls.is_some_and(|v| v.split_ascii_whitespace().any(|c| guard.has_hiding_class(c)))
+}
+
 /// Keys removed from YouTube player/watch JSON responses so in-stream ads
 /// never schedule. Never applied to `data:` URLs (which YouTube uses for its
 /// own ad-blocker self-test).
