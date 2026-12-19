@@ -19,9 +19,13 @@
 //! `avcodec_receive_frame`, libavcodec/avcodec.h) and the option API
 //! (`av_opt_set_int`, `av_opt_get_int`, libavutil/opt.h). FFmpeg's structs
 //! are not declared here; the few fields read or written are at the start
-//! of `AVPacket`, `AVFrame` and `AVCodecParameters`, which has not moved
-//! between libavcodec 59, 60 and 61 (FFmpeg 5.1 to 7.x), the versions
-//! accepted. Everything else goes through functions.
+//! of `AVPacket`, `AVFrame` and `AVCodecParameters`, which sit at the same
+//! byte offsets on 64-bit Linux across libavcodec 59, 60, 61 and 62
+//! (FFmpeg 5.1 to 8.x: in libavutil 60 `AVFrame.key_frame` was removed,
+//! shifting `pict_type`/`sample_aspect_ratio` down by 4 bytes while
+//! 8-byte alignment keeps `pts` at offset 136). `load_version` also checks
+//! freshly allocated `AVFrame` and `AVPacket` defaults at runtime before
+//! accepting a library. Everything else goes through functions.
 
 use slop_media::codec::{AudioDecoder, CodecProvider, ExternalCodec, VideoDecoder};
 #[cfg(target_os = "linux")]
@@ -31,6 +35,7 @@ use std::sync::{Arc, OnceLock};
 
 static BROKER: OnceLock<Arc<dyn CodecProvider>> = OnceLock::new();
 static DISABLED: AtomicBool = AtomicBool::new(false);
+static HWDEC_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Route system codec decoding (H.264/AAC) through an out-of-process broker so
 /// sandboxed renderer processes never `dlopen` `libavcodec` or hardware drivers.
@@ -42,6 +47,14 @@ pub fn set_broker(broker: Arc<dyn CodecProvider>) {
 #[allow(dead_code)]
 pub fn set_disabled(disabled: bool) {
     DISABLED.store(disabled, Ordering::Release);
+}
+
+/// Disable hardware decoder probing (e.g. inside a Landlock/seccomp-sealed
+/// Linux `--media-process` where `/dev/dri/*` and `/dev/nvidia*` are blocked,
+/// avoiding wasted open/fail/replay overhead on every seek or quality switch).
+#[allow(dead_code)]
+pub fn disable_hwdec() {
+    HWDEC_DISABLED.store(true, Ordering::Release);
 }
 
 fn direct_codecs_blocked() -> bool {
@@ -262,8 +275,13 @@ mod ffmpeg {
     }
     const RTLD_NOW: c_int = 2;
 
-    /// libavcodec and the libavutil that goes with it (FFmpeg 7, 6, 5.1).
-    const VERSIONS: [(&CStr, &CStr, u32); 3] = [(c"libavcodec.so.61", c"libavutil.so.59", 61), (c"libavcodec.so.60", c"libavutil.so.58", 60), (c"libavcodec.so.59", c"libavutil.so.57", 59)];
+    /// libavcodec and the libavutil that goes with it (FFmpeg 8, 7, 6, 5.1).
+    const VERSIONS: [(&CStr, &CStr, u32); 4] = [
+        (c"libavcodec.so.62", c"libavutil.so.60", 62),
+        (c"libavcodec.so.61", c"libavutil.so.59", 61),
+        (c"libavcodec.so.60", c"libavutil.so.58", 60),
+        (c"libavcodec.so.59", c"libavutil.so.57", 59),
+    ];
 
     /// `AV_CODEC_ID_H264`, `AV_CODEC_ID_HEVC`, `AV_CODEC_ID_AV1`, `AV_CODEC_ID_AAC` (libavcodec/codec_id.h).
     const CODEC_H264: c_int = 27;
@@ -397,14 +415,54 @@ mod ffmpeg {
                     opt_get_chlayout: sym(util, c"av_opt_get_chlayout").map(|p| t(p)),
                     hwframe_transfer_data: sym(util, c"av_hwframe_transfer_data").map(|p| t(p)),
                 };
+                // Verify struct field offsets against freshly allocated FFmpeg
+                // defaults (`av_frame_alloc` sets format=-1, pts=AV_NOPTS_VALUE;
+                // `av_packet_alloc` sets pts=dts=AV_NOPTS_VALUE, data=NULL, size=0).
+                if !Self::verify_abi(&api) {
+                    return None;
+                }
                 let (h264, aac) = (!(api.find_decoder)(CODEC_H264).is_null(), !(api.find_decoder)(CODEC_AAC).is_null());
                 Some(Ffmpeg { api, h264, aac })
+            }
+        }
+
+        unsafe fn verify_abi(api: &Api) -> bool {
+            if !cfg!(target_pointer_width = "64") {
+                return false;
+            }
+            unsafe {
+                let mut frame = (api.frame_alloc)();
+                if frame.is_null() {
+                    return false;
+                }
+                let frame_ok = frame.byte_add(FRAME_WIDTH).cast::<c_int>().read() == 0
+                    && frame.byte_add(FRAME_HEIGHT).cast::<c_int>().read() == 0
+                    && frame.byte_add(FRAME_SAMPLES).cast::<c_int>().read() == 0
+                    && frame.byte_add(FRAME_FORMAT).cast::<c_int>().read() == -1
+                    && frame.byte_add(FRAME_PTS).cast::<i64>().read() == NO_PTS;
+                (api.frame_free)(&mut frame);
+                if !frame_ok {
+                    return false;
+                }
+                let mut pkt = (api.packet_alloc)();
+                if pkt.is_null() {
+                    return false;
+                }
+                let pkt_ok = pkt.byte_add(PACKET_PTS).cast::<i64>().read() == NO_PTS
+                    && pkt.byte_add(PACKET_DTS).cast::<i64>().read() == NO_PTS
+                    && pkt.byte_add(PACKET_DATA).cast::<*const u8>().read().is_null()
+                    && pkt.byte_add(PACKET_SIZE).cast::<c_int>().read() == 0
+                    && pkt.byte_add(PACKET_FLAGS).cast::<c_int>().read() == 0;
+                (api.packet_free)(&mut pkt);
+                pkt_ok
             }
         }
     }
 
     fn hw_disabled() -> bool {
-        std::env::var_os("SLOP_NO_HWDEC").is_some_and(|v| !v.is_empty() && v != "0") || slop_gpu::GpuRenderer::disabled_by_env()
+        HWDEC_DISABLED.load(Ordering::Acquire)
+            || std::env::var_os("SLOP_NO_HWDEC").is_some_and(|v| !v.is_empty() && v != "0")
+            || slop_gpu::GpuRenderer::disabled_by_env()
     }
 
     fn debug_hwdec() -> bool {

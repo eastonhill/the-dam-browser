@@ -129,6 +129,14 @@ pub fn run_media_process_cli(args: &[String]) -> ! {
     // Activate OS process sandbox (`GpuMedia`: no_new_privs + Landlock +
     // seccomp-bpf + W^X on Linux; Job Object + process mitigations on Windows).
     let sandbox_summary = crate::multiprocess::lockdown_or_exit(slop_sandbox::SandboxPolicy::GpuMedia, "slopbrowse-media");
+    // On Linux, `GpuMedia` Landlock + seccomp seals `/dev/dri/*` and
+    // `/dev/nvidia*`, so probing `*_cuvid` / `*_qsv` / `*_v4l2m2m` always fails
+    // on the first packet and replays buffered samples on CPU. Skip straight to
+    // multithreaded FFmpeg software decoding once the sandbox is active.
+    #[cfg(target_os = "linux")]
+    if !sandbox_summary.contains("disabled") {
+        crate::sysdec::disable_hwdec();
+    }
 
     let Ok((tx, rx)) = start_channel(transport, "media-ipc") else {
         std::process::exit(2);

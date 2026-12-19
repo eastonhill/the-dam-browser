@@ -68,6 +68,33 @@ fn blend_over(dst: u32, sr: u32, sg: u32, sb: u32, a: u32) -> u32 {
     (out_a << 24) | (div255(sr * a + dr * inv) << 16) | (div255(sg * a + dg * inv) << 8) | div255(sb * a + db * inv)
 }
 
+/// Porter-Duff SrcOver of an opaque `0x00RRGGBB` pixel at straight `alpha`
+/// over `dst` (matching `draw_rgba` bit-for-bit).
+#[inline(always)]
+pub fn blend_over_rgb(dst: u32, src_rgb: Color, alpha: u8) -> u32 {
+    match alpha {
+        0 => dst,
+        255 => src_rgb,
+        a => blend_over(dst, (src_rgb >> 16) & 0xff, (src_rgb >> 8) & 0xff, src_rgb & 0xff, a as u32),
+    }
+}
+
+#[inline(always)]
+fn yuv_rgb(y: i32, cr: i32, cg: i32, cb: i32) -> Color {
+    let r = ((y + cr) >> 8).clamp(0, 255) as u8;
+    let g = ((y + cg) >> 8).clamp(0, 255) as u8;
+    let b = ((y + cb) >> 8).clamp(0, 255) as u8;
+    rgb(r, g, b)
+}
+
+#[inline(always)]
+fn yuv_blend(dst: u32, y: i32, cr: i32, cg: i32, cb: i32, alpha: u32) -> u32 {
+    let r = ((y + cr) >> 8).clamp(0, 255) as u32;
+    let g = ((y + cg) >> 8).clamp(0, 255) as u32;
+    let b = ((y + cb) >> 8).clamp(0, 255) as u32;
+    blend_over(dst, r, g, b, alpha)
+}
+
 pub struct Canvas {
     pub width: usize,
     pub height: usize,
@@ -482,6 +509,373 @@ impl Canvas {
                         continue;
                     }
                     *dst = blend_over(*dst, s[0] as u32, s[1] as u32, s[2] as u32, a);
+                }
+            }
+        }
+    }
+
+    /// Draw an 8-bit planar YUV 4:2:0 video frame (BT.601 limited range) directly
+    /// onto the canvas, scaling `(src_w, src_h)` to `(full_w, full_h)` placed at
+    /// `(full_x, full_y)` and clipped to `(dst_x, dst_y, dst_w, dst_h)` plus the
+    /// active canvas clip and damage limit — zero intermediate RGBA allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_yuv420_scaled(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        u_plane: &[u8],
+        v_plane: &[u8],
+        uv_stride: usize,
+        src_w: usize,
+        src_h: usize,
+        full_x: i32,
+        full_y: i32,
+        full_w: usize,
+        full_h: usize,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: usize,
+        dst_h: usize,
+        alpha: u8,
+    ) {
+        if src_w == 0 || src_h == 0 || full_w == 0 || full_h == 0 || dst_w == 0 || dst_h == 0 || alpha == 0 {
+            return;
+        }
+        let (dx0, dx1, dy0, dy1) = self.clipped(dst_x, dst_y, dst_w.min(i32::MAX as usize) as i32, dst_h.min(i32::MAX as usize) as i32);
+        let (fx0, fx1, fy0, fy1) = self.clipped(full_x, full_y, full_w.min(i32::MAX as usize) as i32, full_h.min(i32::MAX as usize) as i32);
+        let (x0, x1, y0, y1) = (dx0.max(fx0), dx1.min(fx1), dy0.max(fy0), dy1.min(fy1));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sx_start = (x0 as i32 - full_x) as usize;
+        let len = x1 - x0;
+        let alpha_u = alpha as u32;
+
+        if src_w == full_w && src_h == full_h {
+            let sy_end = (y1 as i32 - full_y) as usize;
+            let sx_end = sx_start + len;
+            let y_ok = (sy_end - 1) * y_stride + sx_end <= y_plane.len();
+            let c_need = ((sy_end - 1) >> 1) * uv_stride + ((sx_end + 1) >> 1);
+            let uv_ok = c_need <= u_plane.len().min(v_plane.len());
+            if y_ok && uv_ok {
+                for py in y0..y1 {
+                    let sy = (py as i32 - full_y) as usize;
+                    let yr = &y_plane[sy * y_stride + sx_start..sy * y_stride + sx_end];
+                    let crow = (sy >> 1) * uv_stride;
+                    let ur = &u_plane[crow..];
+                    let vr = &v_plane[crow..];
+                    let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                    let mut i = 0usize;
+                    if ((sx_start + i) & 1) != 0 && i < len {
+                        let c = (sx_start + i) >> 1;
+                        let u = i32::from(ur[c]) - 128;
+                        let v = i32::from(vr[c]) - 128;
+                        let y = (i32::from(yr[i]) - 16) * 298;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
+                        i += 1;
+                    }
+                    if alpha == 255 {
+                        while i + 1 < len {
+                            let c = (sx_start + i) >> 1;
+                            let u = i32::from(ur[c]) - 128;
+                            let v = i32::from(vr[c]) - 128;
+                            let cr = 409 * v + 128;
+                            let cg = -100 * u - 208 * v + 128;
+                            let cb = 516 * u + 128;
+                            let yl0 = (i32::from(yr[i]) - 16) * 298;
+                            let yl1 = (i32::from(yr[i + 1]) - 16) * 298;
+                            dst_row[i] = yuv_rgb(yl0, cr, cg, cb);
+                            dst_row[i + 1] = yuv_rgb(yl1, cr, cg, cb);
+                            i += 2;
+                        }
+                    } else {
+                        while i + 1 < len {
+                            let c = (sx_start + i) >> 1;
+                            let u = i32::from(ur[c]) - 128;
+                            let v = i32::from(vr[c]) - 128;
+                            let cr = 409 * v + 128;
+                            let cg = -100 * u - 208 * v + 128;
+                            let cb = 516 * u + 128;
+                            let yl0 = (i32::from(yr[i]) - 16) * 298;
+                            let yl1 = (i32::from(yr[i + 1]) - 16) * 298;
+                            dst_row[i] = yuv_blend(dst_row[i], yl0, cr, cg, cb, alpha_u);
+                            dst_row[i + 1] = yuv_blend(dst_row[i + 1], yl1, cr, cg, cb, alpha_u);
+                            i += 2;
+                        }
+                    }
+                    if i < len {
+                        let c = (sx_start + i) >> 1;
+                        let u = i32::from(ur[c]) - 128;
+                        let v = i32::from(vr[c]) - 128;
+                        let y = (i32::from(yr[i]) - 16) * 298;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
+                    }
+                }
+            } else {
+                for py in y0..y1 {
+                    let sy = (py as i32 - full_y) as usize;
+                    let (yrow, crow) = (sy * y_stride, (sy >> 1) * uv_stride);
+                    let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let sx = sx_start + i;
+                        let y = (i32::from(y_plane.get(yrow + sx).copied().unwrap_or(128)) - 16) * 298;
+                        let u = i32::from(u_plane.get(crow + (sx >> 1)).copied().unwrap_or(128)) - 128;
+                        let v = i32::from(v_plane.get(crow + (sx >> 1)).copied().unwrap_or(128)) - 128;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
+                    }
+                }
+            }
+            return;
+        }
+
+        let max_fx = ((src_w - 1) as u64) * 256;
+        let max_fy = ((src_h - 1) as u64) * 256;
+        let x_lut: Vec<(usize, usize, i32, usize)> = (sx_start..sx_start + len)
+            .map(|dx| {
+                let fx = ((dx as u64 * (src_w as u64) * 256) / (full_w as u64)).min(max_fx) as usize;
+                let sx0 = fx >> 8;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                let xf = (fx & 0xff) as i32;
+                (sx0, sx1, xf, sx0 >> 1)
+            })
+            .collect();
+        let c_min_row = (src_w + 1) >> 1;
+        let uv_len = u_plane.len().min(v_plane.len());
+        for py in y0..y1 {
+            let dy = (py as i32 - full_y) as usize;
+            let fy = ((dy as u64 * (src_h as u64) * 256) / (full_h as u64)).min(max_fy) as usize;
+            let sy0 = fy >> 8;
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let yf = (fy & 0xff) as i32;
+            let yrow0 = sy0 * y_stride;
+            let yrow1 = sy1 * y_stride;
+            let crow = (sy0 >> 1) * uv_stride;
+            let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+            if yrow1 + src_w <= y_plane.len() && crow + c_min_row <= uv_len {
+                let yr0 = &y_plane[yrow0..yrow0 + src_w];
+                let yr1 = &y_plane[yrow1..yrow1 + src_w];
+                let ur = &u_plane[crow..];
+                let vr = &v_plane[crow..];
+                if alpha == 255 {
+                    for (dst, &(sx0, sx1, xf, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                        let y00 = i32::from(yr0[sx0]);
+                        let y01 = i32::from(yr0[sx1]);
+                        let y10 = i32::from(yr1[sx0]);
+                        let y11 = i32::from(yr1[sx1]);
+                        let top = (y00 << 8) + (y01 - y00) * xf;
+                        let bot = (y10 << 8) + (y11 - y10) * xf;
+                        let y_sample = (top + (((bot - top) * yf) >> 8) + 128) >> 8;
+                        let y = (y_sample - 16) * 298;
+                        let u = i32::from(ur[cx]) - 128;
+                        let v = i32::from(vr[cx]) - 128;
+                        *dst = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                    }
+                } else {
+                    for (dst, &(sx0, sx1, xf, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                        let y00 = i32::from(yr0[sx0]);
+                        let y01 = i32::from(yr0[sx1]);
+                        let y10 = i32::from(yr1[sx0]);
+                        let y11 = i32::from(yr1[sx1]);
+                        let top = (y00 << 8) + (y01 - y00) * xf;
+                        let bot = (y10 << 8) + (y11 - y10) * xf;
+                        let y_sample = (top + (((bot - top) * yf) >> 8) + 128) >> 8;
+                        let y = (y_sample - 16) * 298;
+                        let u = i32::from(ur[cx]) - 128;
+                        let v = i32::from(vr[cx]) - 128;
+                        *dst = yuv_blend(*dst, y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
+                    }
+                }
+            } else {
+                for (dst, &(sx0, _, _, cx)) in dst_row.iter_mut().zip(&x_lut) {
+                    let y = (i32::from(y_plane.get(yrow0 + sx0).copied().unwrap_or(16)) - 16) * 298;
+                    let u = i32::from(u_plane.get(crow + cx).copied().unwrap_or(128)) - 128;
+                    let v = i32::from(v_plane.get(crow + cx).copied().unwrap_or(128)) - 128;
+                    let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                    *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
+                }
+            }
+        }
+    }
+
+    /// Draw an 8-bit semi-planar NV12 video frame (BT.601 limited range) directly
+    /// onto the canvas, scaling `(src_w, src_h)` to `(full_w, full_h)` placed at
+    /// `(full_x, full_y)` and clipped to `(dst_x, dst_y, dst_w, dst_h)` plus the
+    /// active canvas clip and damage limit — zero intermediate RGBA allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_nv12_scaled(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        src_w: usize,
+        src_h: usize,
+        full_x: i32,
+        full_y: i32,
+        full_w: usize,
+        full_h: usize,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: usize,
+        dst_h: usize,
+        alpha: u8,
+    ) {
+        if src_w == 0 || src_h == 0 || full_w == 0 || full_h == 0 || dst_w == 0 || dst_h == 0 || alpha == 0 {
+            return;
+        }
+        let (dx0, dx1, dy0, dy1) = self.clipped(dst_x, dst_y, dst_w.min(i32::MAX as usize) as i32, dst_h.min(i32::MAX as usize) as i32);
+        let (fx0, fx1, fy0, fy1) = self.clipped(full_x, full_y, full_w.min(i32::MAX as usize) as i32, full_h.min(i32::MAX as usize) as i32);
+        let (x0, x1, y0, y1) = (dx0.max(fx0), dx1.min(fx1), dy0.max(fy0), dy1.min(fy1));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sx_start = (x0 as i32 - full_x) as usize;
+        let len = x1 - x0;
+        let alpha_u = alpha as u32;
+
+        if src_w == full_w && src_h == full_h {
+            let sy_end = (y1 as i32 - full_y) as usize;
+            let sx_end = sx_start + len;
+            let y_ok = (sy_end - 1) * y_stride + sx_end <= y_plane.len();
+            let uv_need = ((sy_end - 1) >> 1) * uv_stride + ((sx_end + 1) & !1);
+            if y_ok && uv_need <= uv_plane.len() {
+                for py in y0..y1 {
+                    let sy = (py as i32 - full_y) as usize;
+                    let yr = &y_plane[sy * y_stride + sx_start..sy * y_stride + sx_end];
+                    let uvr = &uv_plane[(sy >> 1) * uv_stride..];
+                    let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                    let mut i = 0usize;
+                    if ((sx_start + i) & 1) != 0 && i < len {
+                        let uvx = ((sx_start + i) >> 1) * 2;
+                        let u = i32::from(uvr[uvx]) - 128;
+                        let v = i32::from(uvr[uvx + 1]) - 128;
+                        let y = (i32::from(yr[i]) - 16) * 298;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
+                        i += 1;
+                    }
+                    if alpha == 255 {
+                        while i + 1 < len {
+                            let uvx = ((sx_start + i) >> 1) * 2;
+                            let u = i32::from(uvr[uvx]) - 128;
+                            let v = i32::from(uvr[uvx + 1]) - 128;
+                            let cr = 409 * v + 128;
+                            let cg = -100 * u - 208 * v + 128;
+                            let cb = 516 * u + 128;
+                            let yl0 = (i32::from(yr[i]) - 16) * 298;
+                            let yl1 = (i32::from(yr[i + 1]) - 16) * 298;
+                            dst_row[i] = yuv_rgb(yl0, cr, cg, cb);
+                            dst_row[i + 1] = yuv_rgb(yl1, cr, cg, cb);
+                            i += 2;
+                        }
+                    } else {
+                        while i + 1 < len {
+                            let uvx = ((sx_start + i) >> 1) * 2;
+                            let u = i32::from(uvr[uvx]) - 128;
+                            let v = i32::from(uvr[uvx + 1]) - 128;
+                            let cr = 409 * v + 128;
+                            let cg = -100 * u - 208 * v + 128;
+                            let cb = 516 * u + 128;
+                            let yl0 = (i32::from(yr[i]) - 16) * 298;
+                            let yl1 = (i32::from(yr[i + 1]) - 16) * 298;
+                            dst_row[i] = yuv_blend(dst_row[i], yl0, cr, cg, cb, alpha_u);
+                            dst_row[i + 1] = yuv_blend(dst_row[i + 1], yl1, cr, cg, cb, alpha_u);
+                            i += 2;
+                        }
+                    }
+                    if i < len {
+                        let uvx = ((sx_start + i) >> 1) * 2;
+                        let u = i32::from(uvr[uvx]) - 128;
+                        let v = i32::from(uvr[uvx + 1]) - 128;
+                        let y = (i32::from(yr[i]) - 16) * 298;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        dst_row[i] = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(dst_row[i], y, cr, cg, cb, alpha_u) };
+                    }
+                }
+            } else {
+                for py in y0..y1 {
+                    let sy = (py as i32 - full_y) as usize;
+                    let (yrow, crow) = (sy * y_stride, (sy >> 1) * uv_stride);
+                    let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let sx = sx_start + i;
+                        let y = (i32::from(y_plane.get(yrow + sx).copied().unwrap_or(128)) - 16) * 298;
+                        let uv_idx = crow + (sx >> 1) * 2;
+                        let u = i32::from(uv_plane.get(uv_idx).copied().unwrap_or(128)) - 128;
+                        let v = i32::from(uv_plane.get(uv_idx + 1).copied().unwrap_or(128)) - 128;
+                        let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                        *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
+                    }
+                }
+            }
+            return;
+        }
+
+        let max_fx = ((src_w - 1) as u64) * 256;
+        let max_fy = ((src_h - 1) as u64) * 256;
+        let x_lut: Vec<(usize, usize, i32, usize)> = (sx_start..sx_start + len)
+            .map(|dx| {
+                let fx = ((dx as u64 * (src_w as u64) * 256) / (full_w as u64)).min(max_fx) as usize;
+                let sx0 = fx >> 8;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                let xf = (fx & 0xff) as i32;
+                (sx0, sx1, xf, (sx0 >> 1) * 2)
+            })
+            .collect();
+        let uv_min_row = (src_w + 1) & !1;
+        for py in y0..y1 {
+            let dy = (py as i32 - full_y) as usize;
+            let fy = ((dy as u64 * (src_h as u64) * 256) / (full_h as u64)).min(max_fy) as usize;
+            let sy0 = fy >> 8;
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let yf = (fy & 0xff) as i32;
+            let yrow0 = sy0 * y_stride;
+            let yrow1 = sy1 * y_stride;
+            let crow = (sy0 >> 1) * uv_stride;
+            let dst_row = &mut self.pixels[py * self.width + x0..py * self.width + x1];
+            if yrow1 + src_w <= y_plane.len() && crow + uv_min_row <= uv_plane.len() {
+                let yr0 = &y_plane[yrow0..yrow0 + src_w];
+                let yr1 = &y_plane[yrow1..yrow1 + src_w];
+                let uvr = &uv_plane[crow..];
+                if alpha == 255 {
+                    for (dst, &(sx0, sx1, xf, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                        let y00 = i32::from(yr0[sx0]);
+                        let y01 = i32::from(yr0[sx1]);
+                        let y10 = i32::from(yr1[sx0]);
+                        let y11 = i32::from(yr1[sx1]);
+                        let top = (y00 << 8) + (y01 - y00) * xf;
+                        let bot = (y10 << 8) + (y11 - y10) * xf;
+                        let y_sample = (top + (((bot - top) * yf) >> 8) + 128) >> 8;
+                        let y = (y_sample - 16) * 298;
+                        let u = i32::from(uvr[uvx]) - 128;
+                        let v = i32::from(uvr[uvx + 1]) - 128;
+                        *dst = yuv_rgb(y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                    }
+                } else {
+                    for (dst, &(sx0, sx1, xf, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                        let y00 = i32::from(yr0[sx0]);
+                        let y01 = i32::from(yr0[sx1]);
+                        let y10 = i32::from(yr1[sx0]);
+                        let y11 = i32::from(yr1[sx1]);
+                        let top = (y00 << 8) + (y01 - y00) * xf;
+                        let bot = (y10 << 8) + (y11 - y10) * xf;
+                        let y_sample = (top + (((bot - top) * yf) >> 8) + 128) >> 8;
+                        let y = (y_sample - 16) * 298;
+                        let u = i32::from(uvr[uvx]) - 128;
+                        let v = i32::from(uvr[uvx + 1]) - 128;
+                        *dst = yuv_blend(*dst, y, 409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128, alpha_u);
+                    }
+                }
+            } else {
+                for (dst, &(sx0, _, _, uvx)) in dst_row.iter_mut().zip(&x_lut) {
+                    let y = (i32::from(y_plane.get(yrow0 + sx0).copied().unwrap_or(16)) - 16) * 298;
+                    let u = i32::from(uv_plane.get(crow + uvx).copied().unwrap_or(128)) - 128;
+                    let v = i32::from(uv_plane.get(crow + uvx + 1).copied().unwrap_or(128)) - 128;
+                    let (cr, cg, cb) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+                    *dst = if alpha == 255 { yuv_rgb(y, cr, cg, cb) } else { yuv_blend(*dst, y, cr, cg, cb, alpha_u) };
                 }
             }
         }
@@ -1473,6 +1867,117 @@ mod tests {
                     let exp_adv = pen - 6.25;
                     assert!((got_adv - exp_adv).abs() < 1e-4, "advance mismatch for {text:?}: got={got_adv} exp={exp_adv}");
                     assert_eq!(got.pixels, expected.pixels, "pixel mismatch for {text:?} alpha={alpha} max_x={max_x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_yuv420_and_nv12_scaled_match_rgba_reference_bit_for_bit() {
+        let (sw, sh) = (35usize, 23usize);
+        let y_stride = sw + 5;
+        let cw = (sw + 1) >> 1;
+        let ch = (sh + 1) >> 1;
+        let uv_stride = cw + 3;
+        let nv12_uv_stride = cw * 2 + 4;
+
+        let mut y_plane = vec![16u8; sh * y_stride];
+        let mut u_plane = vec![128u8; ch * uv_stride];
+        let mut v_plane = vec![128u8; ch * uv_stride];
+        let mut nv12_uv = vec![128u8; ch * nv12_uv_stride];
+        for r in 0..sh {
+            for c in 0..sw {
+                y_plane[r * y_stride + c] = ((r * 7 + c * 11 + 16) % 220 + 16) as u8;
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                let u = ((r * 13 + c * 17 + 40) % 200 + 28) as u8;
+                let v = ((r * 19 + c * 5 + 70) % 200 + 28) as u8;
+                u_plane[r * uv_stride + c] = u;
+                v_plane[r * uv_stride + c] = v;
+                nv12_uv[r * nv12_uv_stride + c * 2] = u;
+                nv12_uv[r * nv12_uv_stride + c * 2 + 1] = v;
+            }
+        }
+
+        let make_ref_rgba = |dw: usize, dh: usize| -> Vec<u8> {
+            let mut rgba = vec![255u8; dw * dh * 4];
+            if dw == sw && dh == sh {
+                for r in 0..sh {
+                    for c in 0..sw {
+                        let y = (i32::from(y_plane[r * y_stride + c]) - 16) * 298;
+                        let u = i32::from(u_plane[(r >> 1) * uv_stride + (c >> 1)]) - 128;
+                        let v = i32::from(v_plane[(r >> 1) * uv_stride + (c >> 1)]) - 128;
+                        let o = (r * dw + c) * 4;
+                        rgba[o] = ((y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                        rgba[o + 1] = ((y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                        rgba[o + 2] = ((y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+                    }
+                }
+            } else {
+                for dy in 0..dh {
+                    let fy = ((dy as u64 * sh as u64 * 256) / dh as u64).min(((sh - 1) as u64) * 256) as usize;
+                    let sy0 = fy >> 8;
+                    let sy1 = (sy0 + 1).min(sh - 1);
+                    let yf = (fy & 0xff) as i32;
+                    for dx in 0..dw {
+                        let fx = ((dx as u64 * sw as u64 * 256) / dw as u64).min(((sw - 1) as u64) * 256) as usize;
+                        let sx0 = fx >> 8;
+                        let sx1 = (sx0 + 1).min(sw - 1);
+                        let xf = (fx & 0xff) as i32;
+                        let y00 = i32::from(y_plane[sy0 * y_stride + sx0]);
+                        let y01 = i32::from(y_plane[sy0 * y_stride + sx1]);
+                        let y10 = i32::from(y_plane[sy1 * y_stride + sx0]);
+                        let y11 = i32::from(y_plane[sy1 * y_stride + sx1]);
+                        let top = (y00 << 8) + (y01 - y00) * xf;
+                        let bot = (y10 << 8) + (y11 - y10) * xf;
+                        let ys = (top + (((bot - top) * yf) >> 8) + 128) >> 8;
+                        let y = (ys - 16) * 298;
+                        let u = i32::from(u_plane[(sy0 >> 1) * uv_stride + (sx0 >> 1)]) - 128;
+                        let v = i32::from(v_plane[(sy0 >> 1) * uv_stride + (sx0 >> 1)]) - 128;
+                        let o = (dy * dw + dx) * 4;
+                        rgba[o] = ((y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                        rgba[o + 1] = ((y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                        rgba[o + 2] = ((y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            rgba
+        };
+
+        for (full_w, full_h) in [(sw, sh), (60, 40), (19, 13)] {
+            let ref_rgba = make_ref_rgba(full_w, full_h);
+            for alpha in [255u8, 180u8] {
+                for clip in [None, Some((7, 5, 29, 19))] {
+                    let mut c_ref = Canvas::new(80, 60);
+                    let mut c_yuv = Canvas::new(80, 60);
+                    let mut c_nv12 = Canvas::new(80, 60);
+                    for c in [&mut c_ref, &mut c_yuv, &mut c_nv12] {
+                        c.clear(rgb(17, 33, 55));
+                        c.set_clip(clip);
+                    }
+                    // Crop inside full rect to exercise odd/even sx_start offsets.
+                    let (fx, fy) = (4i32, 3i32);
+                    let (dx, dy, dw, dh) = (7i32, 5i32, full_w.saturating_sub(5), full_h.saturating_sub(4));
+                    let cx = (dx - fx) as usize;
+                    let cy = (dy - fy) as usize;
+                    let mut cropped = vec![0u8; dw * dh * 4];
+                    for r in 0..dh {
+                        let s = ((cy + r) * full_w + cx) * 4;
+                        cropped[r * dw * 4..(r + 1) * dw * 4].copy_from_slice(&ref_rgba[s..s + dw * 4]);
+                    }
+                    c_ref.draw_rgba(&cropped, dw, dh, dx, dy, alpha);
+                    c_yuv.draw_yuv420_scaled(
+                        &y_plane, y_stride, &u_plane, &v_plane, uv_stride,
+                        sw, sh, fx, fy, full_w, full_h, dx, dy, dw, dh, alpha,
+                    );
+                    c_nv12.draw_nv12_scaled(
+                        &y_plane, y_stride, &nv12_uv, nv12_uv_stride,
+                        sw, sh, fx, fy, full_w, full_h, dx, dy, dw, dh, alpha,
+                    );
+                    assert_eq!(c_yuv.pixels, c_ref.pixels, "yuv420 mismatch {full_w}x{full_h} alpha={alpha} clip={clip:?}");
+                    assert_eq!(c_nv12.pixels, c_ref.pixels, "nv12 mismatch {full_w}x{full_h} alpha={alpha} clip={clip:?}");
                 }
             }
         }

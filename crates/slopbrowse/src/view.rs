@@ -3155,6 +3155,122 @@ fn paint_list_indexed(
                     scaled.place(*node, visible);
                     continue;
                 }
+                // Direct zero-allocation YUV420 / NV12 -> Canvas fast path for
+                // software-painted video frames (skips per-frame RGBA heap
+                // allocation, `ScaledImages` thumbnail cache churn, and the
+                // extra `draw_rgba` memory pass; rounded corners only save and
+                // mask the four tiny r×r corner patches).
+                if let DisplayItem::Image { node, radii, full, alpha, .. } = item
+                    && images.preview.is_none_or(|(id, _)| id != *node)
+                    && let Some(p) = images.nodes.and_then(|m| m.get(node))
+                    && p.vector.is_none()
+                    && p.image.rgba.is_empty()
+                    && (p.yuv.is_some() || p.nv12.is_some())
+                {
+                    let (fx, fy) = (to_x(full[0]).round(), to_y(full[1]).round());
+                    let (fw, fh) = (to_x(full[0] + full[2]).round() - fx, to_y(full[1] + full[3]).round() - fy);
+                    let whole = (fw.clamp(1.0, 16384.0) as u32, fh.clamp(1.0, 16384.0) as u32);
+                    let crop = [(x0 - fx) as i32, (y0 - fy) as i32, w as i32, h as i32];
+                    let radii_px = radii.map(|r| (r * scale).round() as i32);
+                    let crop_in_bounds = crop[0] >= 0
+                        && crop[1] >= 0
+                        && crop[0].saturating_add(crop[2]) <= whole.0 as i32
+                        && crop[1].saturating_add(crop[3]) <= whole.1 as i32;
+                    if crop_in_bounds && (*alpha == 255 || radii_px == [0; 4]) {
+                        let mut saved_corners: Vec<(usize, u8, i32, i32, (i32, i32, i32, i32), Vec<u32>)> = Vec::new();
+                        if radii_px != [0; 4] {
+                            let (cw, ch) = (w as usize, h as usize);
+                            let fitted = slop_svg::fit_radii(cw as f32, ch as f32, radii_px.map(|r| r.max(0) as f32));
+                            let corners = [
+                                (fitted[0].ceil() as usize, 0usize, 0usize, 0u8),
+                                (fitted[1].ceil() as usize, 1usize, 0usize, 1u8),
+                                (fitted[2].ceil() as usize, 1usize, 1usize, 2u8),
+                                (fitted[3].ceil() as usize, 0usize, 1usize, 3u8),
+                            ];
+                            let cclip = canvas.clip();
+                            for (r_px, right, bottom, q) in corners {
+                                if r_px == 0 || r_px > cw || r_px > ch {
+                                    continue;
+                                }
+                                let (mw, mh) = {
+                                    let m = scaled.mask(MaskKey::Corner(r_px as i32, q));
+                                    (m.w, m.h)
+                                };
+                                let ox = x0 as i32 + if right == 0 { 0 } else { (cw - mw) as i32 };
+                                let oy = y0 as i32 + if bottom == 0 { 0 } else { (ch - mh) as i32 };
+                                let vis = intersect((ox, oy, mw as i32, mh as i32), cclip);
+                                if vis.2 <= 0 || vis.3 <= 0 {
+                                    continue;
+                                }
+                                let mut bg = Vec::with_capacity((vis.2 as usize) * (vis.3 as usize));
+                                for py in vis.1..vis.1 + vis.3 {
+                                    let row = py as usize * canvas.width;
+                                    bg.extend_from_slice(&canvas.pixels[row + vis.0 as usize..row + (vis.0 + vis.2) as usize]);
+                                }
+                                saved_corners.push((r_px, q, ox, oy, vis, bg));
+                            }
+                        }
+                        if let Some(yuv) = &p.yuv {
+                            canvas.draw_yuv420_scaled(
+                                &yuv.y,
+                                yuv.y_stride,
+                                &yuv.u,
+                                &yuv.v,
+                                yuv.uv_stride,
+                                yuv.width as usize,
+                                yuv.height as usize,
+                                fx as i32,
+                                fy as i32,
+                                whole.0 as usize,
+                                whole.1 as usize,
+                                x0 as i32,
+                                y0 as i32,
+                                w as usize,
+                                h as usize,
+                                *alpha,
+                            );
+                        } else if let Some(nv12) = &p.nv12 {
+                            canvas.draw_nv12_scaled(
+                                &nv12.y,
+                                nv12.y_stride,
+                                &nv12.uv,
+                                nv12.uv_stride,
+                                nv12.width as usize,
+                                nv12.height as usize,
+                                fx as i32,
+                                fy as i32,
+                                whole.0 as usize,
+                                whole.1 as usize,
+                                x0 as i32,
+                                y0 as i32,
+                                w as usize,
+                                h as usize,
+                                *alpha,
+                            );
+                        }
+                        for (r_px, q, ox, oy, vis, bg) in saved_corners {
+                            let m = scaled.mask(MaskKey::Corner(r_px as i32, q));
+                            let (vw, vh) = (vis.2 as usize, vis.3 as usize);
+                            for dy in 0..vh {
+                                let py = vis.1 + dy as i32;
+                                let my = (py - oy) as usize;
+                                let dst_row = py as usize * canvas.width + vis.0 as usize;
+                                let m_row = my * m.w + (vis.0 - ox) as usize;
+                                let bg_row = dy * vw;
+                                for dx in 0..vw {
+                                    let cov = m.coverage[m_row + dx];
+                                    if cov < 255 {
+                                        let vid_px = canvas.pixels[dst_row + dx];
+                                        canvas.pixels[dst_row + dx] = slop_gfx::blend_over_rgb(bg[bg_row + dx], vid_px, cov);
+                                    }
+                                }
+                            }
+                        }
+                        let visible = intersect((x0 as i32, y0 as i32, w as i32, h as i32), canvas.clip());
+                        scaled.place(*node, visible);
+                        continue;
+                    }
+                }
                 let mut owned_override: Option<Image> = None;
                 let image = match item {
                     DisplayItem::Image { node, radii, full, .. } => images.nodes.and_then(|m| m.get(node)).map(|p| {

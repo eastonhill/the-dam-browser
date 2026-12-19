@@ -892,6 +892,46 @@ impl VideoPicture {
 /// 8-bit semi-planar NV12 (BT.601, limited range) to RGBA, chroma upsampled by repetition.
 pub fn nv12_to_image(y_plane: &[u8], y_stride: usize, uv_plane: &[u8], uv_stride: usize, width: usize, height: usize) -> Image {
     let mut rgba = vec![255u8; width * height * 4];
+    if width == 0 || height == 0 {
+        return Image { width: width as u32, height: height as u32, rgba };
+    }
+    let y_need = (height - 1) * y_stride + width;
+    let uv_need = ((height - 1) >> 1) * uv_stride + ((width + 1) & !1);
+    if y_plane.len() >= y_need && uv_plane.len() >= uv_need {
+        for row in 0..height {
+            let yr = &y_plane[row * y_stride..row * y_stride + width];
+            let uvr = &uv_plane[(row >> 1) * uv_stride..];
+            let out_row = &mut rgba[row * width * 4..(row + 1) * width * 4];
+            let pairs = width >> 1;
+            for p in 0..pairs {
+                let u = i32::from(uvr[p * 2]) - 128;
+                let v = i32::from(uvr[p * 2 + 1]) - 128;
+                let cr = 409 * v + 128;
+                let cg = -100 * u - 208 * v + 128;
+                let cb = 516 * u + 128;
+                let y0 = (i32::from(yr[p * 2]) - 16) * 298;
+                let y1 = (i32::from(yr[p * 2 + 1]) - 16) * 298;
+                let o = p * 8;
+                out_row[o] = ((y0 + cr) >> 8).clamp(0, 255) as u8;
+                out_row[o + 1] = ((y0 + cg) >> 8).clamp(0, 255) as u8;
+                out_row[o + 2] = ((y0 + cb) >> 8).clamp(0, 255) as u8;
+                out_row[o + 4] = ((y1 + cr) >> 8).clamp(0, 255) as u8;
+                out_row[o + 5] = ((y1 + cg) >> 8).clamp(0, 255) as u8;
+                out_row[o + 6] = ((y1 + cb) >> 8).clamp(0, 255) as u8;
+            }
+            if (width & 1) != 0 {
+                let col = width - 1;
+                let u = i32::from(uvr[(col >> 1) * 2]) - 128;
+                let v = i32::from(uvr[(col >> 1) * 2 + 1]) - 128;
+                let y = (i32::from(yr[col]) - 16) * 298;
+                let o = col * 4;
+                out_row[o] = ((y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                out_row[o + 1] = ((y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                out_row[o + 2] = ((y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            }
+        }
+        return Image { width: width as u32, height: height as u32, rgba };
+    }
     for row in 0..height {
         let (yrow, crow) = (row * y_stride, (row / 2) * uv_stride);
         for col in 0..width {
@@ -913,6 +953,48 @@ pub fn nv12_to_image(y_plane: &[u8], y_stride: usize, uv_plane: &[u8], uv_stride
 /// to RGBA, chroma upsampled by repetition.
 pub fn yuv420_to_image(planes: [&[u8]; 3], strides: [usize; 2], width: usize, height: usize) -> Image {
     let mut rgba = vec![255u8; width * height * 4];
+    if width == 0 || height == 0 {
+        return Image { width: width as u32, height: height as u32, rgba };
+    }
+    let y_need = (height - 1) * strides[0] + width;
+    let c_need = ((height - 1) >> 1) * strides[1] + ((width + 1) >> 1);
+    if planes[0].len() >= y_need && planes[1].len() >= c_need && planes[2].len() >= c_need {
+        for row in 0..height {
+            let yr = &planes[0][row * strides[0]..row * strides[0] + width];
+            let crow = (row >> 1) * strides[1];
+            let ur = &planes[1][crow..];
+            let vr = &planes[2][crow..];
+            let out_row = &mut rgba[row * width * 4..(row + 1) * width * 4];
+            let pairs = width >> 1;
+            for p in 0..pairs {
+                let u = i32::from(ur[p]) - 128;
+                let v = i32::from(vr[p]) - 128;
+                let cr = 409 * v + 128;
+                let cg = -100 * u - 208 * v + 128;
+                let cb = 516 * u + 128;
+                let y0 = (i32::from(yr[p * 2]) - 16) * 298;
+                let y1 = (i32::from(yr[p * 2 + 1]) - 16) * 298;
+                let o = p * 8;
+                out_row[o] = ((y0 + cr) >> 8).clamp(0, 255) as u8;
+                out_row[o + 1] = ((y0 + cg) >> 8).clamp(0, 255) as u8;
+                out_row[o + 2] = ((y0 + cb) >> 8).clamp(0, 255) as u8;
+                out_row[o + 4] = ((y1 + cr) >> 8).clamp(0, 255) as u8;
+                out_row[o + 5] = ((y1 + cg) >> 8).clamp(0, 255) as u8;
+                out_row[o + 6] = ((y1 + cb) >> 8).clamp(0, 255) as u8;
+            }
+            if (width & 1) != 0 {
+                let col = width - 1;
+                let u = i32::from(ur[col >> 1]) - 128;
+                let v = i32::from(vr[col >> 1]) - 128;
+                let y = (i32::from(yr[col]) - 16) * 298;
+                let o = col * 4;
+                out_row[o] = ((y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                out_row[o + 1] = ((y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                out_row[o + 2] = ((y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            }
+        }
+        return Image { width: width as u32, height: height as u32, rgba };
+    }
     for row in 0..height {
         let (yrow, crow) = (row * strides[0], (row / 2) * strides[1]);
         for col in 0..width {
