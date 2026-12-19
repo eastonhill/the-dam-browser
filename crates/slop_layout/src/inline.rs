@@ -3859,7 +3859,7 @@ impl<'b> Engine<'_, 'b> {
                     let cx = x + w / 2.0;
                     let cy = top + line_height / 2.0;
                     let matrix = upright_counter_matrix(style.writing_mode, scale_x);
-                    self.items.push(DisplayItem::PushTransform(crate::Transform {
+                    self.items.push(DisplayItem::PushTransform(Box::new(crate::Transform {
                         node: None,
                         owner: None,
                         bounds: [x, top, w, line_height],
@@ -3877,7 +3877,7 @@ impl<'b> Engine<'_, 'b> {
                         preserve_3d: false,
                         backface_hidden: false,
                         parent_persp: None,
-                    }));
+                    })));
                     self.items.push(DisplayItem::Text {
                         x: cx - nat_w / 2.0,
                         baseline: cy + (m.ascent - m.descent) / 2.0,
@@ -3921,7 +3921,7 @@ impl<'b> Engine<'_, 'b> {
                             if !is_ws || has_marks {
                                 let cx = pen + cell_w / 2.0;
                                 let gw = self.measure(font, &cl, size);
-                                self.items.push(DisplayItem::PushTransform(crate::Transform {
+                                self.items.push(DisplayItem::PushTransform(Box::new(crate::Transform {
                                     node: None,
                                     owner: None,
                                     bounds: [pen, top, cell_w, line_height],
@@ -3939,7 +3939,7 @@ impl<'b> Engine<'_, 'b> {
                                     preserve_3d: false,
                                     backface_hidden: false,
                                     parent_persp: None,
-                                }));
+                                })));
                                 self.items.push(DisplayItem::Text {
                                     x: cx - gw / 2.0,
                                     baseline: cy + (m.ascent - m.descent) / 2.0,

@@ -849,17 +849,28 @@ impl<'a> Builder<'a> {
         }
         self.collect_element(node, &style, &mut c, link, None, depth);
         let kind = if style.display == Display::TableCell {
-            let span = |name: &str, default: usize| self.doc.element(node).and_then(|e| e.attr(name)).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+            let (colspan, rowspan) = match self.doc.element(node) {
+                Some(e) if !e.attrs.is_empty() => {
+                    let cs = e.attr("colspan").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+                    let rs = e.attr("rowspan").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).min(65534);
+                    (cs, rs)
+                }
+                _ => (1, 1),
+            };
             // rowspan=0 means "to the end of the table" (kept as 0 until the grid is built).
-            Kind::Cell { colspan: span("colspan", 1).clamp(1, 1000), rowspan: span("rowspan", 1).min(65534), col: 0 }
+            Kind::Cell { colspan, rowspan, col: 0 }
         } else {
             Kind::Block
         };
         let mut block = BlockBox { node: Some(node), style, kind, content: c.finish(self), marker };
-        if let Some(letter) = self.styles.first_letter.get(&node) {
+        if !self.styles.first_letter.is_empty()
+            && let Some(letter) = self.styles.first_letter.get(&node)
+        {
             first_letter(&mut block.content, letter, &|n| self.styles.first_letter.contains_key(&n));
         }
-        if let Some(line) = self.styles.first_line.get(&node) {
+        if !self.styles.first_line.is_empty()
+            && let Some(line) = self.styles.first_line.get(&node)
+        {
             first_line(&mut block.content, line, &|n| self.styles.first_line.contains_key(&n));
         }
         block
@@ -1086,7 +1097,9 @@ impl<'a> Builder<'a> {
 
     /// The contents of an element: `::before`, its children, `::after`.
     fn collect_element(&self, node: NodeId, style: &Rc<ComputedStyle>, c: &mut Collector, link: Option<NodeId>, background: Option<Color>, depth: usize) {
-        self.pseudo(self.styles.before.get(&node), c, link, background);
+        if !self.styles.before.is_empty() {
+            self.pseudo(self.styles.before.get(&node), c, link, background);
+        }
         let kids = self.kids(node);
         // HTML §15.5.8: `<details>` lays out its first `<summary>` child first
         // (or a default disclosure label), followed by its `::details-content`
@@ -1151,7 +1164,9 @@ impl<'a> Builder<'a> {
         } else {
             self.collect(&kids, style, c, link, background, depth);
         }
-        self.pseudo(self.styles.after.get(&node), c, link, background);
+        if !self.styles.after.is_empty() {
+            self.pseudo(self.styles.after.get(&node), c, link, background);
+        }
     }
 
     /// Walk `nodes`, adding inline items and block boxes.
@@ -1205,7 +1220,9 @@ impl<'a> Builder<'a> {
             }
             match &self.doc.node(child).data {
                 NodeData::Text(t) => {
-                    if let Some(segs) = self.styles.highlights.get(&child).filter(|s| !s.is_empty()) {
+                    if !self.styles.highlights.is_empty()
+                        && let Some(segs) = self.styles.highlights.get(&child).filter(|s| !s.is_empty())
+                    {
                         push_highlighted_text(c, t, style, link, background, segs);
                     } else {
                         push_text(c, t, style, link, background);
@@ -1493,7 +1510,9 @@ impl<'a> Builder<'a> {
                 items.push(self.pseudo_box(&ps, link));
             }
         };
-        pseudo_item(self.styles.before.get(&node), pending, items);
+        if !self.styles.before.is_empty() {
+            pseudo_item(self.styles.before.get(&node), pending, items);
+        }
         for &child in self.kids(node).iter() {
             match &self.doc.node(child).data {
                 NodeData::Text(t) => {
@@ -1570,7 +1589,9 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        pseudo_item(self.styles.after.get(&node), pending, items);
+        if !self.styles.after.is_empty() {
+            pseudo_item(self.styles.after.get(&node), pending, items);
+        }
     }
 
     fn attr_size(&self, node: NodeId) -> (Option<f32>, Option<f32>) {
@@ -1950,16 +1971,35 @@ impl<'a> Builder<'a> {
                             group_rows.push((row, Some(group.clone())));
                         }
                     };
-                    let mut group_flat: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::new();
-                    self.flatten_table_children(&self.kids(child), &cs, depth + 1, &mut group_flat);
-                    for (r, rpstyle) in group_flat {
-                        match self.style(r).cloned() {
-                            Some(rs) if rs.display == Display::TableRow => {
-                                flush_loose(&mut loose, &mut group_rows);
-                                group_rows.push((make_row(r, rs), Some(group.clone())));
+                    let gkids = self.kids(child);
+                    let has_contents = gkids.iter().any(|&k| {
+                        matches!(self.doc.node(k).data, NodeData::Element(_))
+                            && self.style(k).is_some_and(|s| s.display == Display::Contents)
+                    });
+                    group_rows.reserve(gkids.len());
+                    if !has_contents {
+                        for &r in gkids.iter() {
+                            match self.style(r) {
+                                Some(rs) if rs.display == Display::TableRow => {
+                                    flush_loose(&mut loose, &mut group_rows);
+                                    group_rows.push((make_row(r, rs.clone()), Some(group.clone())));
+                                }
+                                Some(rs) if rs.display == Display::None => {}
+                                _ => loose.push((r, cs.clone())),
                             }
-                            Some(rs) if rs.display == Display::None => {}
-                            _ => loose.push((r, rpstyle)),
+                        }
+                    } else {
+                        let mut group_flat: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::with_capacity(gkids.len());
+                        self.flatten_table_children(&gkids, &cs, depth + 1, &mut group_flat);
+                        for (r, rpstyle) in group_flat {
+                            match self.style(r).cloned() {
+                                Some(rs) if rs.display == Display::TableRow => {
+                                    flush_loose(&mut loose, &mut group_rows);
+                                    group_rows.push((make_row(r, rs), Some(group.clone())));
+                                }
+                                Some(rs) if rs.display == Display::None => {}
+                                _ => loose.push((r, rpstyle)),
+                            }
                         }
                     }
                     flush_loose(&mut loose, &mut group_rows);
@@ -2061,9 +2101,55 @@ impl<'a> Builder<'a> {
     }
 
     fn build_cells(&self, row: NodeId, depth: usize, link: Option<NodeId>) -> Vec<BlockBox> {
-        let Some(style) = self.style(row).cloned() else { return Vec::new() };
-        let mut flat: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::new();
-        self.flatten_table_children(&self.kids(row), &style, depth, &mut flat);
+        let Some(style) = self.style(row) else { return Vec::new() };
+        if depth > MAX_DEPTH {
+            return Vec::new();
+        }
+        let rkids = self.kids(row);
+        let has_contents = rkids.iter().any(|&k| {
+            matches!(self.doc.node(k).data, NodeData::Element(_))
+                && self.style(k).is_some_and(|s| s.display == Display::Contents)
+        });
+        if !has_contents {
+            let mut cells = Vec::with_capacity(rkids.len());
+            let mut loose: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::new();
+            let flush = |loose: &mut Vec<(NodeId, Rc<ComputedStyle>)>, cells: &mut Vec<BlockBox>| {
+                if loose.is_empty() {
+                    return;
+                }
+                let cell = self.anonymous_styled(loose, style, depth + 1, link, Kind::Cell { colspan: 1, rowspan: 1, col: 0 });
+                loose.clear();
+                if !matches!(&cell.content, Content::Blocks(v) if v.is_empty()) {
+                    cells.push(cell);
+                }
+            };
+            for &child in rkids.iter() {
+                match &self.doc.node(child).data {
+                    NodeData::Text(t) => {
+                        if !t.trim().is_empty() || !loose.is_empty() {
+                            loose.push((child, style.clone()));
+                        }
+                    }
+                    NodeData::Element(_) => {
+                        let Some(cs) = self.style(child) else { continue };
+                        match cs.display {
+                            Display::None => {}
+                            Display::TableCell => {
+                                flush(&mut loose, &mut cells);
+                                cells.push(self.build_block(child, cs.clone(), depth, link));
+                            }
+                            _ => loose.push((child, style.clone())),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            flush(&mut loose, &mut cells);
+            return cells;
+        }
+        let style = style.clone();
+        let mut flat: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::with_capacity(rkids.len());
+        self.flatten_table_children(&rkids, &style, depth, &mut flat);
         self.cells_of_styled(&flat, &style, depth, link)
     }
 

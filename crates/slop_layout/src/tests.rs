@@ -4841,3 +4841,38 @@ fn multiline_ascii_fast_path_and_flex_column_skip_pass1() {
     assert!((main_b[2] - 500.0).abs() < 0.5 && (main_b[3] - 350.0).abs() < 0.5, "main box should be 500x350, got {main_b:?}");
     assert_eq!(r.scrollers.get(&main_n), Some(&ScrollOffset::new(0.0, 130.0)), "main scroller max_y should be 480-350=130");
 }
+
+#[test]
+fn display_item_stays_compact_and_post_phase_fast_paths_preserve_geometry() {
+    assert!(
+        std::mem::size_of::<DisplayItem>() <= 144,
+        "DisplayItem grew to {} bytes (keep rare large variants like Transform boxed)",
+        std::mem::size_of::<DisplayItem>()
+    );
+    // Tail fixed overlay + sticky header + clipped overflow + border-collapse table:
+    // exercises place_fixed tail splice, sparse right_extent, clip_areas, resolve_layers,
+    // and flat collapse_borders / build_cells fast paths.
+    let (doc, r) = render(
+        "<style>\
+         body{margin:0}\
+         table{width:300px;border-collapse:collapse}\
+         th{position:sticky;top:0;z-index:5;background:#222;border:1px solid #444}\
+         td{border:1px solid #333;padding:4px}\
+         .clip{width:120px;overflow:hidden}\
+         .wide{width:500px;height:20px}\
+         .toast{position:fixed;bottom:4px;right:4px;width:80px;height:20px;z-index:20}\
+         </style>\
+         <table><thead><tr><th>A</th><th>B</th></tr></thead>\
+         <tbody><tr><td id=c0>x</td><td id=c1>y</td></tr>\
+         <tr><td id=c2>z</td><td id=c3>w</td></tr></tbody></table>\
+         <div class=clip><div class=wide></div></div>\
+         <div id=toast class=toast>ok</div>",
+        400.0,
+    );
+    assert!(r.width <= 400.5, "clipped .wide must not inflate right_extent: width={}", r.width);
+    assert!(r.items.iter().any(|i| matches!(i, DisplayItem::PushFixed)), "fixed toast must be placed");
+    assert!(!r.items.iter().any(|i| matches!(i, DisplayItem::FixedSlot(_) | DisplayItem::PushLayer { .. } | DisplayItem::PopLayer)));
+    let c0 = r.boxes.iter().find(|b| b.node == node_of(&doc, "c0")).unwrap().border_box();
+    let c3 = r.boxes.iter().find(|b| b.node == node_of(&doc, "c3")).unwrap().border_box();
+    assert!(c3[0] > c0[0] && c3[1] > c0[1], "table grid slots must remain ordered: c0={c0:?} c3={c3:?}");
+}

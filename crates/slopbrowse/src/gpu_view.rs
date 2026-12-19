@@ -2434,7 +2434,7 @@ impl<'a> FrameBuilder<'a> {
                                 ..plane.template.clone()
                             };
                             let mut wrapped = Vec::with_capacity(plane.items.len() + 2);
-                            wrapped.push(DisplayItem::PushTransform(flat_t));
+                            wrapped.push(DisplayItem::PushTransform(Box::new(flat_t)));
                             wrapped.extend(plane.items.iter().cloned());
                             wrapped.push(DisplayItem::PopTransform);
                             self.bake_items(ops, fonts, &wrapped, images, scale, spatial, fixed_spatial, clips, false, bounds_override, in_offscreen);

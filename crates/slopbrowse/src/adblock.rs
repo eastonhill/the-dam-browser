@@ -255,10 +255,13 @@ pub fn hiding_css(dom: &slop_html::Document, url: &Url) -> String {
         return String::new();
     }
     // The classes and ids the page has: generic rules for others are left out.
-    let mut ids: HashSet<&str> = HashSet::new();
-    let mut classes: HashSet<&str> = HashSet::new();
+    let mut ids: HashSet<&str, std::hash::BuildHasherDefault<slop_style::values::FastHasher>> = Default::default();
+    let mut classes: HashSet<&str, std::hash::BuildHasherDefault<slop_style::values::FastHasher>> = Default::default();
     for n in dom.composed_descendants(slop_html::Document::ROOT) {
         let Some(e) = dom.element(n) else { continue };
+        if e.attrs.is_empty() {
+            continue;
+        }
         if let Some(id) = e.attr("id").filter(|id| !id.is_empty()) {
             ids.insert(id);
         }

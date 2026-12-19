@@ -992,7 +992,7 @@ impl<'b> Engine<'_, 'b> {
             && s.background.iter().any(|l| l.blend_mode != slop_style::BlendMode::Normal)
             && (s.mask.is_empty() || mask_group);
         if bg_blended {
-            self.items.push(DisplayItem::PushTransform(crate::isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
+            self.items.push(DisplayItem::PushTransform(Box::new(crate::isolating_transform([0.0; 4], slop_style::BlendMode::Normal))));
         }
         let bg = if emit && paint_bg && !skip_bg_color && !local_bg_color && (s.mask.is_empty() || mask_group) {
             let bg = self.background_for(b.node, &s, s.background_color, bx + color_inset[3], y + color_inset[0], (width - color_inset[1] - color_inset[3]).max(0.0), 0.0);
@@ -2805,7 +2805,7 @@ impl<'b> Engine<'_, 'b> {
                     } else {
                         [0.0, 0.0]
                     };
-                    *transform = Some(crate::Transform {
+                    *transform = Some(Box::new(crate::Transform {
                         node: compositor_layer.then_some(b.node).flatten(),
                         owner: b.node,
                         bounds: [bx, y, width, height],
@@ -2841,7 +2841,7 @@ impl<'b> Engine<'_, 'b> {
                         preserve_3d: eff_preserve_3d,
                         backface_hidden: s.backface_hidden,
                         parent_persp,
-                    });
+                    }));
                 }
             }
             if let Some(outer) = outer_stack.take() {

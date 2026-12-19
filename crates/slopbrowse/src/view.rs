@@ -7121,7 +7121,7 @@ mod scrollbar_tests {
         };
         let items = vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: 0xffffff, alpha: 255, node: None },
-            DisplayItem::PushTransform(t),
+            DisplayItem::PushTransform(Box::new(t)),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0, color: 0x00ff00, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ];
@@ -7195,7 +7195,7 @@ mod scrollbar_tests {
         // Multiply: red (0xff0000) * lime (0x00ff00) = black (0x000000).
         let mul = run(vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0xff0000, alpha: 255, node: None },
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::Multiply)),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::Multiply))),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0x00ff00, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ]);
@@ -7203,7 +7203,7 @@ mod scrollbar_tests {
         // Screen: red + lime = yellow (0xffff00).
         let scr = run(vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0xff0000, alpha: 255, node: None },
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::Screen)),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::Screen))),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0x00ff00, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ]);
@@ -7211,7 +7211,7 @@ mod scrollbar_tests {
         // Difference: white - red = cyan (0x00ffff).
         let diff = run(vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0xffffff, alpha: 255, node: None },
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::Difference)),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::Difference))),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0xff0000, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ]);
@@ -7219,7 +7219,7 @@ mod scrollbar_tests {
         // PlusLighter: 0x400000 + 0x400000 = 0x800000.
         let plus = run(vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0x400000, alpha: 255, node: None },
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::PlusLighter)),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::PlusLighter))),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0x400000, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ]);
@@ -7227,8 +7227,8 @@ mod scrollbar_tests {
         // Isolation: an isolated group prevents inner multiply from blending with the red backdrop behind it.
         let iso = run(vec![
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0xff0000, alpha: 255, node: None },
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::Normal)),
-            DisplayItem::PushTransform(mk_t(slop_style::BlendMode::Multiply)),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::Normal))),
+            DisplayItem::PushTransform(Box::new(mk_t(slop_style::BlendMode::Multiply))),
             DisplayItem::Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0, color: 0x00ff00, alpha: 255, node: None },
             DisplayItem::PopTransform,
             DisplayItem::PopTransform,
@@ -7397,11 +7397,11 @@ mod video_hole_tests {
             parent_persp: None,
         };
         let items = vec![
-            DisplayItem::PushTransform(mk_tf(slop_style::IDENTITY_4X4, true)),
-            DisplayItem::PushTransform(mk_tf(rot_y(s, c), false)),
+            DisplayItem::PushTransform(Box::new(mk_tf(slop_style::IDENTITY_4X4, true))),
+            DisplayItem::PushTransform(Box::new(mk_tf(rot_y(s, c), false))),
             DisplayItem::Rect { x: 100.0, y: 50.0, w: 100.0, h: 100.0, color: 0xff0000, alpha: 255, node: None },
             DisplayItem::PopTransform,
-            DisplayItem::PushTransform(mk_tf(rot_y(-s, c), false)),
+            DisplayItem::PushTransform(Box::new(mk_tf(rot_y(-s, c), false))),
             DisplayItem::Rect { x: 100.0, y: 50.0, w: 100.0, h: 100.0, color: 0x00ff00, alpha: 255, node: None },
             DisplayItem::PopTransform,
             DisplayItem::PopTransform,
@@ -7535,7 +7535,7 @@ mod video_hole_tests {
             parent_persp: None,
         };
         let items = vec![
-            DisplayItem::PushTransform(mk(Some(0.5), None)),
+            DisplayItem::PushTransform(Box::new(mk(Some(0.5), None))),
             DisplayItem::Rect { x: 20.0, y: 20.0, w: 60.0, h: 40.0, color: 0x0000ff, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ];
@@ -7564,7 +7564,7 @@ mod video_hole_tests {
             DisplayItem::PopScroll,
             DisplayItem::PopClip,
             // Pure 2D translate layer painted via direct zero-clone scroll_x/scroll_y offset.
-            DisplayItem::PushTransform(slop_layout::Transform {
+            DisplayItem::PushTransform(Box::new(slop_layout::Transform {
                 node: None,
                 owner: Some(9),
                 bounds: [150.0, 20.0, 30.0, 20.0],
@@ -7582,7 +7582,7 @@ mod video_hole_tests {
                 preserve_3d: false,
                 backface_hidden: false,
                 parent_persp: None,
-            }),
+            })),
             DisplayItem::Rect { x: 150.0, y: 20.0, w: 30.0, h: 20.0, color: 0x00aa00, alpha: 255, node: None },
             DisplayItem::PopTransform,
         ];

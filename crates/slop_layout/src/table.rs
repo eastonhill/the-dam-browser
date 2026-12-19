@@ -2166,16 +2166,18 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
     if nrows.saturating_mul(ncols) > 4_000_000 {
         return table.clone();
     }
-    // Which cell (row, index) takes each slot.
-    let mut grid: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; ncols]; nrows];
-    let mut cells: Vec<(usize, usize, usize, usize, usize, Rc<ComputedStyle>)> = Vec::new();
+    // Which cell (row, index) takes each slot (flat row-major grid avoids `nrows` heap allocs).
+    let mut grid: Vec<Option<(usize, usize)>> = vec![None; nrows * ncols];
+    let mut cells: Vec<(usize, usize, usize, usize, usize, Rc<ComputedStyle>)> = Vec::with_capacity(nrows.saturating_mul(ncols).min(65536));
     for (ri, row) in rows.iter().enumerate() {
         let Content::Blocks(list) = &row.content else { continue };
         for (ci, c) in list.iter().enumerate() {
             let Kind::Cell { colspan, rowspan, col } = c.kind else { continue };
             let (c1, r1) = ((col + colspan).min(ncols), (ri + rowspan).min(nrows));
-            for slots in &mut grid[ri..r1] {
-                for slot in &mut slots[col.min(c1)..c1] {
+            let c_start = col.min(c1);
+            for r in ri..r1 {
+                let row_off = r * ncols;
+                for slot in &mut grid[row_off + c_start..row_off + c1] {
                     slot.get_or_insert((ri, ci));
                 }
             }
@@ -2190,17 +2192,33 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
     };
     let group = |ri: usize| groups.get(ri).and_then(|g| g.as_ref());
     let group_starts = |ri: usize| group(ri).is_some_and(|g| ri == 0 || group(ri - 1).is_none_or(|p| p.id != g.id));
-    let group_ends = |ri: usize| group(ri).is_some_and(|g| group(ri + 1).is_none_or(|n| n.id != g.id));
-    // The edges (`side` of their style) of the distinct cells in some slots,
-    // skipping `me`. A cell takes a contiguous run of slots along a row or a
-    // column, so comparing with the previous one finds repeats.
-    let neighbours = |best: &mut Best, slots: &mut dyn Iterator<Item = (usize, usize)>, me: (usize, usize), side: usize| {
+    let group_ends = |ri: usize| group(ri).is_some_and(|g| ri + 1 == nrows || group(ri + 1).is_none_or(|n| n.id != g.id));
+    // Direct non-dyn neighbour scans along a row slice or column slice.
+    let neighbours_row = |best: &mut Best, r: usize, c0: usize, c1: usize, me: (usize, usize), side: usize| {
+        if r >= nrows {
+            return;
+        }
+        let row_slice = &grid[r * ncols..r * ncols + ncols];
         let mut previous = None;
-        for (r, c) in slots {
-            if let Some(Some(id)) = grid.get(r).and_then(|row| row.get(c)) {
-                if *id != me && previous != Some(*id) {
-                    previous = Some(*id);
-                    best.push(edge(style_of(*id), side, 6));
+        for &slot in &row_slice[c0.min(ncols)..c1.min(ncols)] {
+            if let Some(id) = slot {
+                if id != me && previous != Some(id) {
+                    previous = Some(id);
+                    best.push(edge(style_of(id), side, 6));
+                }
+            }
+        }
+    };
+    let neighbours_col = |best: &mut Best, r0: usize, r1: usize, c: usize, me: (usize, usize), side: usize| {
+        if c >= ncols {
+            return;
+        }
+        let mut previous = None;
+        for r in r0.min(nrows)..r1.min(nrows) {
+            if let Some(id) = grid[r * ncols + c] {
+                if id != me && previous != Some(id) {
+                    previous = Some(id);
+                    best.push(edge(style_of(id), side, 6));
                 }
             }
         }
@@ -2232,7 +2250,7 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
         // Block-start: the cells in the preceding row first, then this cell, its row and group.
         let mut top = Best::default();
         if ri > 0 {
-            neighbours(&mut top, &mut (c0..c1).map(|c| (ri - 1, c)), me, be);
+            neighbours_row(&mut top, ri - 1, c0, c1, me, be);
         }
         top.push(edge(s, bs, 6));
         if ri > 0 {
@@ -2256,7 +2274,7 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
         // Block-end: this cell, then the cells in the following row.
         let mut bottom = Best::default();
         bottom.push(edge(s, be, 6));
-        neighbours(&mut bottom, &mut (c0..c1).map(|c| (last + 1, c)), me, bs);
+        neighbours_row(&mut bottom, last + 1, c0, c1, me, bs);
         bottom.push(edge(&rows[last].style, be, 5));
         if last + 1 < nrows {
             bottom.push(edge(&rows[last + 1].style, bs, 5));
@@ -2279,7 +2297,7 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
         // the rows, groups and table.
         let mut left = Best::default();
         if c0 > 0 {
-            neighbours(&mut left, &mut (ri..r1).map(|r| (r, c0 - 1)), me, ie);
+            neighbours_col(&mut left, ri, r1, c0 - 1, me, ie);
         }
         left.push(edge(s, is, 6));
         left.extend(column(c0).map(|s| edge(s, is, 3)));
@@ -2301,7 +2319,7 @@ pub(crate) fn collapse_borders(table: &Rc<ComputedStyle>, rows: &mut [BlockBox],
         // Inline-end: this cell, then the cells in the following column.
         let mut right = Best::default();
         right.push(edge(s, ie, 6));
-        neighbours(&mut right, &mut (ri..r1).map(|r| (r, c1)), me, is);
+        neighbours_col(&mut right, ri, r1, c1, me, is);
         right.extend(column(c1 - 1).map(|s| edge(s, ie, 3)));
         right.extend(column(c1).map(|s| edge(s, is, 3)));
         if col_group_ends(c1 - 1) {

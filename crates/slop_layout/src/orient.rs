@@ -677,7 +677,7 @@ impl<'b> crate::Engine<'_, 'b> {
                         radii: [0.0; 4],
                         layers: Default::default(),
                         opacity: 1.0,
-                        items: vec![crate::DisplayItem::PushTransform(crate::Transform { node: None, owner: None, bounds: phys, origin: [x0, y0], matrix: back, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None }), image, crate::DisplayItem::PopTransform],
+                        items: vec![crate::DisplayItem::PushTransform(Box::new(crate::Transform { node: None, owner: None, bounds: phys, origin: [x0, y0], matrix: back, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None })), image, crate::DisplayItem::PopTransform],
                         mask: None,
                         edges: [[0.0; 4]; 2],
                     };
@@ -705,7 +705,7 @@ impl<'b> crate::Engine<'_, 'b> {
                 *area = own_area;
                 *edges = own_edges;
                 let tiles = std::mem::take(items);
-                items.push(crate::DisplayItem::PushTransform(crate::Transform { node: None, owner: None, bounds: phys_paint, origin: [x0, y0], matrix: back, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None }));
+                items.push(crate::DisplayItem::PushTransform(Box::new(crate::Transform { node: None, owner: None, bounds: phys_paint, origin: [x0, y0], matrix: back, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None })));
                 items.extend(tiles);
                 items.push(crate::DisplayItem::PopTransform);
             }
@@ -775,7 +775,7 @@ impl<'b> crate::Engine<'_, 'b> {
             }
         }
         if let crate::DisplayItem::PushLayer { transform, .. } = &mut self.items[layer_at] {
-            *transform = Some(crate::Transform { node: None, owner: None, bounds: [bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]], origin: [x0, y0], matrix, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None });
+            *transform = Some(Box::new(crate::Transform { node: None, owner: None, bounds: [bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]], origin: [x0, y0], matrix, matrix3d: None, translate: [0.0, 0.0], opacity: None, filter: None, blur: 0.0, shadow: None, blend_mode: slop_style::BlendMode::Normal, clip_polygon: None, mask: None, preserve_3d: false, backface_hidden: false, parent_persp: None }));
         }
         if let Some(outer) = outer_stack {
             self.leave_layer(outer);

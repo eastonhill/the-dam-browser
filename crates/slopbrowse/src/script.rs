@@ -1650,37 +1650,51 @@ fn is_media_element(e: &slop_html::ElementData) -> bool {
     e.is_html("video") || e.is_html("audio") || e.is_html("source")
 }
 
-fn is_resource_element(e: &slop_html::ElementData) -> bool {
-    matches!(
-        e.name.as_str(),
-        "img" | "link" | "style" | "video" | "audio" | "source" | "picture" | "image" | "iframe" | "object" | "embed"
-    ) || e.attr("style").is_some_and(|v| v.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url(")))
+pub const UI_RES_IMAGES: u8 = 1;
+pub const UI_RES_SHEETS: u8 = 2;
+pub const UI_RES_BG: u8 = 4;
+pub const UI_RES_ALL: u8 = UI_RES_IMAGES | UI_RES_SHEETS | UI_RES_BG;
+
+fn resource_element_mask(e: &slop_html::ElementData) -> u8 {
+    let mut m = match e.name.as_str() {
+        "img" | "video" | "audio" | "source" | "picture" | "image" | "iframe" | "object" | "embed" => UI_RES_IMAGES,
+        "link" | "style" => UI_RES_SHEETS,
+        _ => 0,
+    };
+    if e.attr("style").is_some_and(|v| v.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))) {
+        m |= UI_RES_BG;
+    }
+    m
 }
 
-fn subtree_media_and_resources(dom: &Document, id: NodeId) -> (bool, bool) {
-    let mut res = false;
+fn subtree_media_and_resources(dom: &Document, id: NodeId) -> (bool, u8) {
+    let mut media = false;
+    let mut res = 0u8;
     if let Some(e) = dom.element(id) {
         if is_media_element(e) {
-            return (true, true);
+            media = true;
+            res |= UI_RES_IMAGES;
         }
-        if is_resource_element(e) {
-            res = true;
-        }
+        res |= resource_element_mask(e);
     }
     if dom.nodes[id].children.is_empty() && dom.shadow_root(id).is_none() {
-        return (false, res);
+        return (media, res);
     }
     for n in dom.composed_descendants(id) {
         if let Some(e) = dom.element(n) {
-            if is_media_element(e) {
-                return (true, true);
+            if !media && is_media_element(e) {
+                media = true;
+                res |= UI_RES_IMAGES;
             }
-            if !res && is_resource_element(e) {
-                res = true;
+            if res != UI_RES_ALL {
+                res |= resource_element_mask(e);
+            }
+            if media && res == UI_RES_ALL {
+                break;
             }
         }
     }
-    (false, res)
+    (media, res)
 }
 
 /// Attributes that can affect layout geometry directly (not solely through
@@ -1952,10 +1966,10 @@ struct State {
     /// Incremental style dirty scope for the window UI thread (reset only on
     /// `take_ui_style_dirty`, independent of mid-turn `ensure_geometry` runs).
     ui_style_dirty: RefCell<StyleDirty>,
-    /// Whether DOM changes since the last `take_ui_resources_dirty` could have
-    /// added or modified images, inline `url(...)` backgrounds, stylesheets, or
-    /// class/id adblock targets (false for pure inline `style="transform:..."`).
-    ui_resources_dirty: Cell<bool>,
+    /// Bitmask of UI resource categories (`UI_RES_*`) that DOM changes since
+    /// the last `take_ui_resources_dirty_mask` could have affected: images,
+    /// stylesheets/adblock targets, or inline `url(...)` backgrounds.
+    ui_resources_dirty: Cell<u8>,
     /// Counts DOM changes, so live collections know when to look again.
     version: Cell<u64>,
     /// Counts mutations that can affect the main document's styles or layout
@@ -2939,7 +2953,7 @@ impl State {
         self.dirty.set(true);
         self.styles_dirty.set(true);
         *self.ui_style_dirty.borrow_mut() = StyleDirty::Full;
-        self.ui_resources_dirty.set(true);
+        self.ui_resources_dirty.set(UI_RES_ALL);
         self.sheets_dirty.set(true);
         self.styles.borrow_mut().clear();
         self.last_styles.borrow_mut().take();
@@ -3186,13 +3200,19 @@ impl State {
         // CSS rule literally contains a `[style...]` attribute selector.
         if name == "style" && !p.uses_attr("style") {
             if new_val.is_some_and(|v| v.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))) {
-                self.ui_resources_dirty.set(true);
+                self.ui_resources_dirty.set(self.ui_resources_dirty.get() | UI_RES_BG);
             }
             self.touch_subtrees_with_dom(Some(dom), &[id | slop_style::SHALLOW_ROOT]);
             return;
         }
-        if matches!(name, "src" | "srcset" | "sizes" | "type" | "loading" | "poster" | "href" | "class" | "id" | "media" | "disabled" | "rel") {
-            self.ui_resources_dirty.set(true);
+        let attr_res = match name {
+            "src" | "srcset" | "sizes" | "loading" | "poster" => UI_RES_IMAGES,
+            "class" | "id" | "media" | "disabled" | "rel" => UI_RES_SHEETS,
+            "href" | "type" => UI_RES_IMAGES | UI_RES_SHEETS,
+            _ => 0,
+        };
+        if attr_res != 0 {
+            self.ui_resources_dirty.set(self.ui_resources_dirty.get() | attr_res);
         }
         // A class or id that no selector names changes no style.
         let quirks = dom.quirks_mode;
@@ -3329,24 +3349,24 @@ impl State {
         }
         let (has_media, has_resources) = if let Some(c) = child {
             if is_text {
-                (false, false)
+                (false, 0u8)
             } else {
                 subtree_media_and_resources(dom, c)
             }
         } else if !fragment.is_empty() {
             let mut m = false;
-            let mut r = false;
+            let mut r = 0u8;
             for &c in fragment {
                 let (cm, cr) = subtree_media_and_resources(dom, c);
                 m |= cm;
                 r |= cr;
-                if m && r {
+                if m && r == UI_RES_ALL {
                     break;
                 }
             }
             (m, r)
         } else {
-            (false, false)
+            (false, 0u8)
         };
         if has_media {
             self.media_scan.set(true);
@@ -3374,8 +3394,8 @@ impl State {
             let mut has_roots = Vec::new();
             if p.collect_has_for_tree(dom, parent, child, &mut has_roots) && has_roots.is_empty() {
                 self.version.set(self.version.get() + 1);
-                if has_resources {
-                    self.ui_resources_dirty.set(true);
+                if has_resources != 0 {
+                    self.ui_resources_dirty.set(self.ui_resources_dirty.get() | has_resources);
                 }
                 return;
             }
@@ -3522,8 +3542,8 @@ impl State {
             return;
         }
         self.layout_struct_dirty.set(true);
-        if has_resources {
-            self.ui_resources_dirty.set(true);
+        if has_resources != 0 {
+            self.ui_resources_dirty.set(self.ui_resources_dirty.get() | has_resources);
         }
         if roots.is_empty() {
             // A removal no remaining style can notice: the boxes change,
@@ -4588,7 +4608,7 @@ impl State {
         self.bump_main();
         self.dirty.set(true);
         self.styles_dirty.set(true);
-        self.ui_resources_dirty.set(true);
+        self.ui_resources_dirty.set(self.ui_resources_dirty.get() | UI_RES_SHEETS);
         self.sheets_dirty.set(true);
         self.styles.borrow_mut().clear();
         self.miss_time.set(Duration::ZERO);
@@ -6575,7 +6595,7 @@ impl ScriptHost {
             external_style_rev: Cell::new(0),
             styles_dirty: Cell::new(false),
             ui_style_dirty: RefCell::new(StyleDirty::Clean),
-            ui_resources_dirty: Cell::new(false),
+            ui_resources_dirty: Cell::new(0),
             version: Cell::new(0),
             main_version: Cell::new(0),
             detached_version: Cell::new(0),
@@ -6848,7 +6868,7 @@ impl ScriptHost {
         host.state.dirty.set(false);
         host.state.styles_dirty.set(false);
         *host.state.ui_style_dirty.borrow_mut() = StyleDirty::Clean;
-        host.state.ui_resources_dirty.set(false);
+        host.state.ui_resources_dirty.set(0);
         host.state.listening.set(false);
         host
     }
@@ -9149,8 +9169,14 @@ impl ScriptHost {
 
     /// Whether DOM changes since the last call could have added or modified
     /// images, inline `url(...)` backgrounds, stylesheets, or adblock targets.
+    #[cfg(test)]
     pub fn take_ui_resources_dirty(&self) -> bool {
-        self.state.ui_resources_dirty.replace(false)
+        self.take_ui_resources_dirty_mask() != 0
+    }
+
+    /// Bitmask (`UI_RES_*`) of resource categories dirtied since the last call.
+    pub fn take_ui_resources_dirty_mask(&self) -> u8 {
+        self.state.ui_resources_dirty.replace(0)
     }
 
     /// Where a script wants the browser to go, if anywhere.
@@ -10078,20 +10104,20 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
                 && !value.is_empty();
             if !same_text && !text_only && !children.is_empty() {
                 let mut had_media = false;
-                let mut had_res = false;
+                let mut had_res = 0u8;
                 for &c in children {
                     let (cm, cr) = subtree_media_and_resources(&dom, c);
                     had_media |= cm;
                     had_res |= cr;
-                    if had_media && had_res {
+                    if had_media && had_res == UI_RES_ALL {
                         break;
                     }
                 }
                 if had_media {
                     st.media_scan.set(true);
                 }
-                if had_res {
-                    st.ui_resources_dirty.set(true);
+                if had_res != 0 {
+                    st.ui_resources_dirty.set(st.ui_resources_dirty.get() | had_res);
                 }
             }
             let mut changed = if !same_text && !text_only && !affects_styles {
@@ -12426,18 +12452,18 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let had_sheet = connected && has_style_or_link(&dom, id);
         let (mut has_media, mut has_resources) = if connected && !dom.nodes[id].children.is_empty() {
             let mut m = false;
-            let mut r = false;
+            let mut r = 0u8;
             for &c in dom.children(id) {
                 let (cm, cr) = subtree_media_and_resources(&dom, c);
                 m |= cm;
                 r |= cr;
-                if m && r {
+                if m && r == UI_RES_ALL {
                     break;
                 }
             }
             (m, r)
         } else {
-            (false, false)
+            (false, 0u8)
         };
         let has_content = |d: &Document, p: NodeId| {
             d.children(p).iter().any(|&c| match &d.nodes[c].data {
@@ -12464,7 +12490,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut has_sheet = had_sheet;
         let mut has_named = false;
         let need_named = connected;
-        if need_inline || need_inert || need_ce_attr || need_named_details || (connected && (!has_sheet || !has_media || !has_resources)) || need_named {
+        if need_inline || need_inert || need_ce_attr || need_named_details || (connected && (!has_sheet || !has_media || has_resources != UI_RES_ALL)) || need_named {
             let mut scan_node = |n: NodeId| {
                 if let Some(e) = dom.element(n) {
                     if connected {
@@ -12473,9 +12499,10 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                         }
                         if !has_media && is_media_element(e) {
                             has_media = true;
-                            has_resources = true;
-                        } else if !has_resources && is_resource_element(e) {
-                            has_resources = true;
+                            has_resources |= UI_RES_IMAGES;
+                        }
+                        if has_resources != UI_RES_ALL {
+                            has_resources |= resource_element_mask(e);
                         }
                     }
                     let check_details = need_named_details && e.is_html("details");
@@ -12527,8 +12554,8 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             if has_media {
                 st.media_scan.set(true);
             }
-            if has_resources {
-                st.ui_resources_dirty.set(true);
+            if has_resources != 0 {
+                st.ui_resources_dirty.set(st.ui_resources_dirty.get() | has_resources);
             }
             changed_nodes.extend_from_slice(dom.children(id));
             if changed_nodes.is_empty() {
@@ -12563,7 +12590,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         let mut need_named_details = !st.has_named_details.get();
         let mut has_sheet = false;
         let mut has_media = false;
-        let mut has_resources = false;
+        let mut has_resources = 0u8;
         let mut has_named = false;
         let need_named = connected;
         if need_inline || need_inert || need_ce_attr || need_named_details || connected {
@@ -12575,9 +12602,10 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
                         }
                         if !has_media && is_media_element(e) {
                             has_media = true;
-                            has_resources = true;
-                        } else if !has_resources && is_resource_element(e) {
-                            has_resources = true;
+                            has_resources |= UI_RES_IMAGES;
+                        }
+                        if has_resources != UI_RES_ALL {
+                            has_resources |= resource_element_mask(e);
                         }
                     }
                     let check_details = need_named_details && e.is_html("details");
@@ -12626,8 +12654,8 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
             if has_media {
                 st.media_scan.set(true);
             }
-            if has_resources {
-                st.ui_resources_dirty.set(true);
+            if has_resources != 0 {
+                st.ui_resources_dirty.set(st.ui_resources_dirty.get() | has_resources);
             }
             let single = (inserted.len() == 1).then_some(inserted[0]);
             let is_comment = single.is_some_and(|c| matches!(dom.nodes[c].data, NodeData::Comment(_)));
@@ -12979,7 +13007,7 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         drop(dom);
         if connected && !top && st.can_restyle_subtrees() {
             st.layout_struct_dirty.set(true);
-            st.ui_resources_dirty.set(true);
+            st.ui_resources_dirty.set(UI_RES_ALL);
             st.touch_subtrees(&[id]);
         } else if connected {
             st.touch();
@@ -26040,9 +26068,16 @@ mod tests {
         assert!(matches!(h.take_ui_style_dirty(), StyleDirty::Subtrees(ref r) if r.len() == 1));
         assert!(!h.take_ui_resources_dirty());
 
-        // Inline background url(...) DOES mark resources dirty so the image gets fetched.
+        // Inline background url(...) DOES mark only UI_RES_BG dirty so the image gets fetched
+        // without re-scanning stylesheets or <img> tags.
         h.eval_string("document.getElementById('bar').style.backgroundImage = 'url(thumb.jpg)'");
-        assert!(h.take_ui_resources_dirty());
+        assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_BG);
+
+        // Changing <img src> marks only UI_RES_IMAGES dirty, not sheets or inline bg.
+        h.eval_string("const im = document.createElement('img'); document.body.appendChild(im);");
+        assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_IMAGES);
+        h.eval_string("document.querySelector('img').setAttribute('src', 'a.png')");
+        assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_IMAGES);
     }
 
     #[test]

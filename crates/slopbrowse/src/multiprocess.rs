@@ -5399,7 +5399,7 @@ fn serve_renderer_scripts(
     let mut applied_input = 0;
     let mut pending_snapshot = false;
     let mut pending_style_dirty = script::StyleDirty::Clean;
-    let mut pending_resources_dirty = false;
+    let mut pending_resources_dirty = 0u8;
     let mut last_snapshot: Option<Instant> = None;
     let mut last_user_input_at: Option<Instant> = None;
     let mut pending_canvases: HashMap<NodeId, Picture> = HashMap::new();
@@ -5418,7 +5418,7 @@ fn serve_renderer_scripts(
             return;
         }
         let wait = host.next_timer().map_or(Duration::from_secs(3600), |due| due.saturating_duration_since(Instant::now()));
-        let snap_interval = if !pending_resources_dirty && matches!(pending_style_dirty, script::StyleDirty::Full) && host.dom().nodes.len() > 2000 {
+        let snap_interval = if pending_resources_dirty == 0 && matches!(pending_style_dirty, script::StyleDirty::Full) && host.dom().nodes.len() > 2000 {
             Duration::from_millis(120)
         } else {
             Duration::from_millis(30)
@@ -5866,7 +5866,7 @@ fn serve_renderer_scripts(
         if turn_dirty {
             pending_snapshot = true;
             pending_style_dirty.merge(host.take_ui_style_dirty());
-            pending_resources_dirty |= host.take_ui_resources_dirty();
+            pending_resources_dirty |= host.take_ui_resources_dirty_mask();
             pending_canvases.extend(canvases);
         } else if !canvases.is_empty() {
             let frames: Vec<(NodeId, Picture)> = canvases.into_iter().collect();
@@ -5880,7 +5880,7 @@ fn serve_renderer_scripts(
         }
         let interactive = from_user || last_user_input_at.is_some_and(|t| t.elapsed() < Duration::from_millis(200));
         let due_soon = host.next_timer().is_some_and(|due| due.saturating_duration_since(Instant::now()) < Duration::from_millis(5));
-        let snap_interval = if !interactive && !pending_resources_dirty && matches!(pending_style_dirty, script::StyleDirty::Full) && host.dom().nodes.len() > 2000 {
+        let snap_interval = if !interactive && pending_resources_dirty == 0 && matches!(pending_style_dirty, script::StyleDirty::Full) && host.dom().nodes.len() > 2000 {
             Duration::from_millis(120)
         } else {
             Duration::from_millis(30)
@@ -5925,7 +5925,7 @@ fn serve_renderer_scripts(
                 }
                 script::StyleDirty::Full => snap_style_label = "full",
             }
-            let resources_dirty = std::mem::replace(&mut pending_resources_dirty, false);
+            let resources_dirty = std::mem::replace(&mut pending_resources_dirty, 0);
             last_snapshot = Some(Instant::now());
             let dom_version = host.dom_version();
             let t_clone = Instant::now();
@@ -5940,12 +5940,13 @@ fn serve_renderer_scripts(
             let sheets_undelivered = known_sheets.borrow().as_ref().is_some_and(|s| s.key.last().is_some_and(|k| k == UNDELIVERED_KEY));
             let t_sheets = Instant::now();
             let mut deferred_lazy: Vec<(NodeId, Url)> = Vec::new();
-            let sheets = if resources_dirty || sheets_undelivered {
+            if resources_dirty & script::UI_RES_IMAGES != 0 {
                 // Prune detached nodes (including inside detached subtrees) from
                 // `seen_images` so SPA navigations never leak up to MAX_IMAGES.
                 seen_images.retain(|(n, _)| *n < dom.nodes.len() && crate::is_node_connected(&dom, *n));
                 let mut to_fetch: Vec<(NodeId, Url)> = Vec::new();
                 for (node, img_url) in images_to_fetch_with_csp(&dom, &doc_url, &base, &mut loaded.image_sources, &csp) {
+                    loaded.image_sources.insert(node, img_url.clone());
                     let img_url_str = img_url.to_string();
                     if !seen_images.insert((node, img_url_str.clone())) {
                         continue;
@@ -5975,60 +5976,62 @@ fn serve_renderer_scripts(
                     prioritize_images_for_viewport(&mut to_fetch, rect_of, scrolled_to, vh);
                     spawn_image_waves(client.clone(), wake.clone(), navigation_id, loaded.options.clone(), to_fetch);
                 }
+            }
+            let sheets = if (resources_dirty & script::UI_RES_SHEETS != 0) || sheets_undelivered {
                 let fresh = style_sheets_with_csp(&client, &dom, &doc_url, &base, &loaded.options, known_sheets.borrow_mut().take(), &csp);
                 let sheets = fresh.new.then(|| fresh.sheets.clone());
                 if let Some(s) = &sheets {
                     host.set_sheets(s.clone());
                 }
                 *known_sheets.borrow_mut() = Some(fresh);
-                // Fetch only newly added inline `background-image: url(...)` URLs
-                // (e.g. YouTube seek-bar storyboard previews and posters) without
-                // re-styling the whole document or re-fetching already-seen URLs.
-                if resources_dirty {
-                    let mut new_bgs: Vec<(String, Url)> = Vec::new();
-                    for n in dom.composed_descendants(slop_html::Document::ROOT) {
-                        let Some(style_attr) = dom.element(n).and_then(|e| e.attr("style")) else { continue };
-                        if !style_attr.contains("url(") {
-                            continue;
-                        }
-                        let mut rest = style_attr;
-                        while let Some(pos) = rest.find("url(") {
-                            rest = &rest[pos + 4..];
-                            let Some(end) = rest.find(')') else { break };
-                            let raw = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
-                            rest = &rest[end + 1..];
-                            if raw.is_empty() || raw.starts_with('#') || !seen_backgrounds.insert(raw.to_string()) {
-                                continue;
-                            }
-                            if let Ok(u) = base.join(raw) {
-                                let u = csp.upgrade_url(&u);
-                                if csp.allows_image(&doc_url, &u) {
-                                    new_bgs.push((raw.to_string(), u));
-                                }
-                            }
-                        }
-                    }
-                    if !new_bgs.is_empty() {
-                        let bg_c = client.clone();
-                        let bg_w = wake.clone();
-                        let bg_o = loaded.options.clone();
-                        std::thread::spawn(move || {
-                            let backgrounds: HashMap<String, Picture> = parallel(&new_bgs, |(key, img_url)| {
-                                fetch_picture(&bg_c, img_url, &bg_o).map(|pic| (key.clone(), pic))
-                            })
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                            if !backgrounds.is_empty() {
-                                let _ = bg_w.send(RendererWake::BackgroundsReady { navigation_id, backgrounds });
-                            }
-                        });
-                    }
-                }
                 sheets
             } else {
                 None
             };
+            // Fetch only newly added inline `background-image: url(...)` URLs
+            // (e.g. YouTube seek-bar storyboard previews and posters) without
+            // re-styling the whole document or re-fetching already-seen URLs.
+            if resources_dirty & script::UI_RES_BG != 0 {
+                let mut new_bgs: Vec<(String, Url)> = Vec::new();
+                for n in dom.composed_descendants(slop_html::Document::ROOT) {
+                    let Some(style_attr) = dom.element(n).and_then(|e| e.attr("style")) else { continue };
+                    if !style_attr.contains("url(") {
+                        continue;
+                    }
+                    let mut rest = style_attr;
+                    while let Some(pos) = rest.find("url(") {
+                        rest = &rest[pos + 4..];
+                        let Some(end) = rest.find(')') else { break };
+                        let raw = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                        rest = &rest[end + 1..];
+                        if raw.is_empty() || raw.starts_with('#') || !seen_backgrounds.insert(raw.to_string()) {
+                            continue;
+                        }
+                        if let Ok(u) = base.join(raw) {
+                            let u = csp.upgrade_url(&u);
+                            if csp.allows_image(&doc_url, &u) {
+                                new_bgs.push((raw.to_string(), u));
+                            }
+                        }
+                    }
+                }
+                if !new_bgs.is_empty() {
+                    let bg_c = client.clone();
+                    let bg_w = wake.clone();
+                    let bg_o = loaded.options.clone();
+                    std::thread::spawn(move || {
+                        let backgrounds: HashMap<String, Picture> = parallel(&new_bgs, |(key, img_url)| {
+                            fetch_picture(&bg_c, img_url, &bg_o).map(|pic| (key.clone(), pic))
+                        })
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if !backgrounds.is_empty() {
+                            let _ = bg_w.send(RendererWake::BackgroundsReady { navigation_id, backgrounds });
+                        }
+                    });
+                }
+            }
             snap_sheets_ms = t_sheets.elapsed().as_secs_f64() * 1000.0;
             if perf {
                 p_sheets_ms += snap_sheets_ms;

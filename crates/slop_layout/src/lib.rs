@@ -110,7 +110,7 @@ pub enum DisplayItem {
     /// `fixed`: a `position: fixed` box, which no clip or sticky box
     /// outside it applies to; its layer comes out between `PushFixed` and
     /// `PopFixed`.
-    PushLayer { z: i32, order: u32, transform: Option<Transform>, escapes: bool, context: bool, fixed: bool },
+    PushLayer { z: i32, order: u32, transform: Option<Box<Transform>>, escapes: bool, context: bool, fixed: bool },
     /// Everything up to the matching `PopFixed` is `position: fixed`
     /// content, in viewport coordinates: painters draw it unscrolled, and
     /// outside the clips open around it.
@@ -122,7 +122,7 @@ pub enum DisplayItem {
     FixedSlot(u32),
     /// Everything up to the matching `PopTransform` is drawn mapped through
     /// `matrix` about `origin`; `bounds` is the box it belongs to.
-    PushTransform(Transform),
+    PushTransform(Box<Transform>),
     PopTransform,
     /// Everything up to `PopSticky` is a `position: sticky` box at `box_rect`
     /// (`[x, y, w, h]`), constrained to `cb_rect` (`[x, y, w, h]`), with
@@ -723,9 +723,47 @@ impl ScrollOffset {
 /// the link's area).
 /// (Called during layout, before `clip_areas`: the boxes are unclipped.)
 pub(crate) fn right_extent<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a LinkArea>, first: usize) -> f32 {
-    // At each item index: `None` if hidden (inside a transform or empty clip),
-    // otherwise `Some((clip_left, clip_right))` active at that point.
-    let mut bounds: Vec<Option<(f32, f32)>> = Vec::with_capacity(items.len() + 1);
+    let mut right = 0.0f32;
+    let item_span = |item: &DisplayItem| -> Option<(f32, f32)> {
+        match item {
+            DisplayItem::Rect { x, w, .. }
+            | DisplayItem::RoundRect { x, w, .. }
+            | DisplayItem::Border { x, w, .. }
+            | DisplayItem::Image { x, w, .. }
+            | DisplayItem::Svg { x, w, .. }
+            | DisplayItem::Picture { x, w, .. }
+            | DisplayItem::Gradient { x, w, .. }
+            | DisplayItem::GapRule { x, w, .. } => Some((*x, *x + *w)),
+            DisplayItem::Backgrounds { paint, .. } => Some((paint[0], paint[0] + paint[2])),
+            // CSS Backgrounds 3 §6.4: `border-image-outset` does not trigger scrolling.
+            DisplayItem::BorderImage(bi) => Some((bi.x, bi.x + bi.w)),
+            _ => None,
+        }
+    };
+    let has_brackets = items.iter().any(|i| {
+        matches!(
+            i,
+            DisplayItem::PushClip { .. } | DisplayItem::PushTransform(_) | DisplayItem::PushLayer { transform: Some(_), .. }
+        )
+    });
+    if !has_brackets {
+        for item in items {
+            if let Some((_, r)) = item_span(item) {
+                right = right.max(r);
+            }
+        }
+        for b in areas {
+            if b.w > 0.0 && b.h > 0.0 {
+                if b.at.checked_sub(first).is_some_and(|i| i <= items.len()) {
+                    right = right.max(b.x + b.w);
+                }
+            }
+        }
+        return right;
+    }
+    // Sparse change-point segments: active horizontal clip/transform state only
+    // changes at bracket items, avoiding an O(items.len()) allocation.
+    let mut segs: Vec<(usize, Option<(f32, f32)>)> = Vec::with_capacity(64);
     let mut transform_depth = 0u32;
     enum Frame {
         Clip(f32, f32),
@@ -735,13 +773,13 @@ pub(crate) fn right_extent<'a>(items: &[DisplayItem], areas: impl Iterator<Item 
     let mut stack: Vec<Frame> = Vec::new();
     let mut clip_left = f32::NEG_INFINITY;
     let mut clip_right = f32::INFINITY;
-    let mut right = 0.0f32;
     let current = |td: u32, cl: f32, cr: f32| -> Option<(f32, f32)> {
         if td > 0 || cr <= cl { None } else { Some((cl, cr)) }
     };
-    for item in items {
-        let cur = current(transform_depth, clip_left, clip_right);
-        bounds.push(cur);
+    let mut cur = current(transform_depth, clip_left, clip_right);
+    segs.push((0, cur));
+    for (idx, item) in items.iter().enumerate() {
+        let mut changed = false;
         match item {
             DisplayItem::PushClip { x, w, h, .. } => {
                 stack.push(Frame::Clip(clip_left, clip_right));
@@ -752,15 +790,18 @@ pub(crate) fn right_extent<'a>(items: &[DisplayItem], areas: impl Iterator<Item 
                     clip_left = clip_left.max(*x);
                     clip_right = clip_right.min(*x + *w);
                 }
+                changed = true;
             }
             DisplayItem::PushTransform(_) => {
                 stack.push(Frame::Transform);
                 transform_depth += 1;
+                changed = true;
             }
             DisplayItem::PushLayer { transform, .. } => {
                 if transform.is_some() {
                     stack.push(Frame::Transform);
                     transform_depth += 1;
+                    changed = true;
                 } else {
                     stack.push(Frame::Noop);
                 }
@@ -771,28 +812,18 @@ pub(crate) fn right_extent<'a>(items: &[DisplayItem], areas: impl Iterator<Item 
                     Some(Frame::Clip(l, r)) => {
                         clip_left = l;
                         clip_right = r;
+                        changed = true;
                     }
-                    Some(Frame::Transform) => transform_depth = transform_depth.saturating_sub(1),
+                    Some(Frame::Transform) => {
+                        transform_depth = transform_depth.saturating_sub(1);
+                        changed = true;
+                    }
                     Some(Frame::Noop) | None => {}
                 }
             }
             _ => {
                 if let Some((cl, cr)) = cur {
-                    let span = match item {
-                        DisplayItem::Rect { x, w, .. }
-                        | DisplayItem::RoundRect { x, w, .. }
-                        | DisplayItem::Border { x, w, .. }
-                        | DisplayItem::Image { x, w, .. }
-                        | DisplayItem::Svg { x, w, .. }
-                        | DisplayItem::Picture { x, w, .. }
-                        | DisplayItem::Gradient { x, w, .. }
-                        | DisplayItem::GapRule { x, w, .. } => Some((*x, *x + *w)),
-                        DisplayItem::Backgrounds { paint, .. } => Some((paint[0], paint[0] + paint[2])),
-                        // CSS Backgrounds 3 §6.4: `border-image-outset` does not trigger scrolling.
-                        DisplayItem::BorderImage(bi) => Some((bi.x, bi.x + bi.w)),
-                        _ => None,
-                    };
-                    if let Some((l, r)) = span {
+                    if let Some((l, r)) = item_span(item) {
                         if r > cl && l < cr {
                             right = right.max(r.min(cr));
                         }
@@ -800,11 +831,30 @@ pub(crate) fn right_extent<'a>(items: &[DisplayItem], areas: impl Iterator<Item 
                 }
             }
         }
+        if changed {
+            let next = current(transform_depth, clip_left, clip_right);
+            if next != cur {
+                cur = next;
+                segs.push((idx + 1, cur));
+            }
+        }
     }
-    bounds.push(current(transform_depth, clip_left, clip_right));
+    let max_idx = items.len();
+    let mut cur_seg = 0usize;
     for b in areas {
         if b.w > 0.0 && b.h > 0.0 {
-            if let Some(Some((cl, cr))) = b.at.checked_sub(first).and_then(|i| bounds.get(i).copied()) {
+            let Some(i) = b.at.checked_sub(first).filter(|&i| i <= max_idx) else { continue };
+            if !(segs[cur_seg].0 <= i && (cur_seg + 1 == segs.len() || i < segs[cur_seg + 1].0)) {
+                if cur_seg + 1 < segs.len()
+                    && segs[cur_seg + 1].0 <= i
+                    && (cur_seg + 2 == segs.len() || i < segs[cur_seg + 2].0)
+                {
+                    cur_seg += 1;
+                } else {
+                    cur_seg = segs.partition_point(|s| s.0 <= i).saturating_sub(1);
+                }
+            }
+            if let Some((cl, cr)) = segs[cur_seg].1 {
                 let (l, r) = (b.x, b.x + b.w);
                 if r > cl && l < cr {
                     right = right.max(r.min(cr));
@@ -2723,7 +2773,7 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
     // blending against the white viewport canvas.
     let transparent = background.a < 255;
     if !background.is_visible() && has_blended_descendant(&items) {
-        items.insert(0, DisplayItem::PushTransform(isolating_transform([0.0, 0.0, width, height], slop_style::BlendMode::Normal)));
+        items.insert(0, DisplayItem::PushTransform(Box::new(isolating_transform([0.0, 0.0, width, height], slop_style::BlendMode::Normal))));
         items.push(DisplayItem::PopTransform);
     }
     let background = if background.is_visible() { background } else { Color::WHITE };
@@ -2976,18 +3026,25 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
     segs.push((0, None, None, None));
     let mut stack: Vec<(Clip, Clip)> = Vec::new();
     let mut xstack: Vec<XformState> = Vec::new();
-    let mut shape_stack: Vec<(Vec<HitClip>, Vec<HitClip>)> = Vec::new();
+    let mut shape_stack: Vec<Option<(Vec<HitClip>, Vec<HitClip>)>> = Vec::new();
     let mut cur: (Clip, Clip) = (None, None);
     let mut cur_x: XformState = None;
     let mut cur_shapes: (Vec<HitClip>, Vec<HitClip>) = (Vec::new(), Vec::new());
     let mut cached_shapes: ShapeClips = None;
     let mut shapes_dirty = false;
+    let push_shapes = |ss: &mut Vec<Option<(Vec<HitClip>, Vec<HitClip>)>>, cs: &(Vec<HitClip>, Vec<HitClip>)| {
+        if cs.0.is_empty() && cs.1.is_empty() {
+            ss.push(None);
+        } else {
+            ss.push(Some(cs.clone()));
+        }
+    };
     for (i, item) in items.iter().enumerate() {
         let changed = match item {
             DisplayItem::PushClip { x, y, w, h, radii, corner_shape, positioned } => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
-                shape_stack.push(cur_shapes.clone());
+                push_shapes(&mut shape_stack, &cur_shapes);
                 cur = (cut(cur.0, *x, *y, *w, *h), if *positioned { cut(cur.1, *x, *y, *w, *h) } else { cur.1 });
                 if radii[0] < 0.0 || radii.iter().any(|&r| r > 0.0) {
                     let hc = HitClip::RoundedRect {
@@ -3010,10 +3067,16 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
             DisplayItem::PushLayer { transform, escapes, .. } => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
-                shape_stack.push(cur_shapes.clone());
+                push_shapes(&mut shape_stack, &cur_shapes);
                 let inner = if transform.is_some() { None } else if *escapes { cur.1 } else { cur.0 };
                 cur = (inner, inner);
-                let mut base_shapes = if *escapes { cur_shapes.1.clone() } else { cur_shapes.0.clone() };
+                let mut base_shapes = if *escapes {
+                    if cur_shapes.1.is_empty() { Vec::new() } else { cur_shapes.1.clone() }
+                } else if cur_shapes.0.is_empty() {
+                    Vec::new()
+                } else {
+                    cur_shapes.0.clone()
+                };
                 if let Some(t) = transform {
                     // Only CSS transforms (`owner.is_some()`) belong in hit/geometry
                     // transforms; writing-mode orthogonal turns (`owner: None`) already
@@ -3029,21 +3092,29 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
                         });
                     }
                 }
-                cur_shapes = (base_shapes.clone(), base_shapes);
-                shapes_dirty = true;
+                let had_shapes = !cur_shapes.0.is_empty() || !cur_shapes.1.is_empty();
+                let has_new_shapes = !base_shapes.is_empty();
+                cur_shapes = if has_new_shapes {
+                    (base_shapes.clone(), base_shapes)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if had_shapes || has_new_shapes {
+                    shapes_dirty = true;
+                }
                 true
             }
             DisplayItem::PushSticky { .. } => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
-                shape_stack.push(cur_shapes.clone());
+                push_shapes(&mut shape_stack, &cur_shapes);
                 cur = (None, None);
                 true
             }
             DisplayItem::PushTransform(t) => {
                 stack.push(cur);
                 xstack.push(cur_x.clone());
-                shape_stack.push(cur_shapes.clone());
+                push_shapes(&mut shape_stack, &cur_shapes);
                 cur = (None, None);
                 if t.owner.is_some() {
                     cur_x = Some(HitTransform::push(cur_x, t));
@@ -3063,8 +3134,11 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
             DisplayItem::PopClip | DisplayItem::PopLayer | DisplayItem::PopSticky | DisplayItem::PopTransform => {
                 cur = stack.pop().unwrap_or((None, None));
                 cur_x = xstack.pop().unwrap_or(None);
-                cur_shapes = shape_stack.pop().unwrap_or_default();
-                shapes_dirty = true;
+                let had_shapes = !cur_shapes.0.is_empty() || !cur_shapes.1.is_empty();
+                cur_shapes = shape_stack.pop().flatten().unwrap_or_default();
+                if had_shapes || !cur_shapes.0.is_empty() || !cur_shapes.1.is_empty() {
+                    shapes_dirty = true;
+                }
                 true
             }
             _ => false,
@@ -3124,23 +3198,35 @@ fn clip_areas<'a>(items: &[DisplayItem], areas: impl Iterator<Item = &'a mut Lin
 /// Put the layers of fixed boxes where the boxes were met (their
 /// `FixedSlot`), also those met inside other fixed boxes. Layers that are
 /// placed are taken out of `layers`.
-fn place_fixed(items: Vec<DisplayItem>, layers: &mut Vec<(u32, Vec<DisplayItem>)>) -> Vec<DisplayItem> {
-    if layers.is_empty() && !items.iter().any(|i| matches!(i, DisplayItem::FixedSlot(_))) {
+fn place_fixed(mut items: Vec<DisplayItem>, layers: &mut Vec<(u32, Vec<DisplayItem>)>) -> Vec<DisplayItem> {
+    let Some(first_slot) = items.iter().position(|i| matches!(i, DisplayItem::FixedSlot(_))) else {
+        return items;
+    };
+    // Common case: a single fixed overlay/toast/log appended at the very end of
+    // the page — splice in-place without reallocating or copying the whole list.
+    if first_slot + 1 == items.len() {
+        if let Some(DisplayItem::FixedSlot(id)) = items.pop() {
+            if let Some(i) = layers.iter().position(|l| l.0 == id) {
+                let layer = layers.remove(i).1;
+                items.extend(place_fixed(layer, layers));
+            }
+        }
         return items;
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    let tail = items.split_off(first_slot);
+    items.reserve(tail.len());
+    for item in tail {
         match item {
             DisplayItem::FixedSlot(id) => {
                 if let Some(i) = layers.iter().position(|l| l.0 == id) {
                     let layer = layers.remove(i).1;
-                    out.extend(place_fixed(layer, layers));
+                    items.extend(place_fixed(layer, layers));
                 }
             }
-            other => out.push(other),
+            other => items.push(other),
         }
     }
-    out
+    items
 }
 
 /// Put positioned layers into paint order (CSS 2.1 appendix E, simplified).
@@ -3196,13 +3282,16 @@ pub(crate) fn isolating_transform(bounds: [f32; 4], blend_mode: slop_style::Blen
 
 /// One layer's items in paint order. For a layer that is not a stacking
 /// context: its own content only, and the layers in it apart, for the
-/// context around it to sort with its own.
+/// context around it to sort with its own. The returned `bool` reports
+/// whether the resolved output contains any non-normal blended descendant,
+/// avoiding O(N) rescans via `has_blended_descendant`.
 #[allow(clippy::type_complexity)]
-fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_context: bool, hint_cap: usize) -> (Vec<DisplayItem>, Vec<((i32, u32), Vec<DisplayItem>)>) {
+fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_context: bool, hint_cap: usize) -> (Vec<DisplayItem>, Vec<((i32, u32), Vec<DisplayItem>)>, bool) {
     let mut own = Vec::new();
     let mut content = Vec::with_capacity(hint_cap);
     let mut layers: Vec<((i32, u32), Vec<DisplayItem>)> = Vec::new();
     let mut seen_marker = !nested;
+    let mut has_blend = false;
     // Clips and sticky brackets open at this point of the content: layers
     // lifted out of them must still be clipped (overflow: hidden clips
     // positioned descendants) and move with a sticky ancestor.
@@ -3212,31 +3301,39 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
             DisplayItem::PopLayer if nested => break,
             DisplayItem::PopLayer => {}
             DisplayItem::PushLayer { z, order, transform, escapes, context, fixed } => {
-                let (mut inner, lifted) = resolve_context(it, true, context, 0);
+                let (mut inner, lifted, inner_has_blend) = resolve_context(it, true, context, 0);
                 // Fast path when no open clips/scroll/sticky brackets wrap this layer
                 // (the common case on pages with hundreds of positioned/filtered cards):
                 // avoid allocating temporary wrapper `Vec`s.
                 let need_isolate = transform.is_none()
                     && context
-                    && (fixed || !matches!(inner.first(), Some(DisplayItem::PushTransform(t)) if t.blend_mode != slop_style::BlendMode::Normal))
-                    && has_blended_descendant(&inner);
+                    && inner_has_blend
+                    && (fixed || !matches!(inner.first(), Some(DisplayItem::PushTransform(t)) if t.blend_mode != slop_style::BlendMode::Normal));
+                let layer_blended = inner_has_blend || transform.as_deref().is_some_and(|t| t.blend_mode != slop_style::BlendMode::Normal);
+                if layer_blended {
+                    has_blend = true;
+                }
                 if open.is_empty() || fixed {
-                    if fixed {
-                        inner.insert(0, DisplayItem::PushFixed);
-                        inner.push(DisplayItem::PopFixed);
-                    }
-                    if let Some(t) = transform {
-                        inner.insert(0, DisplayItem::PushTransform(t));
-                        inner.push(DisplayItem::PopTransform);
-                    } else if need_isolate {
-                        inner.insert(0, DisplayItem::PushTransform(isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
-                        inner.push(DisplayItem::PopTransform);
+                    let prefix_count = usize::from(fixed) + usize::from(transform.is_some() || need_isolate);
+                    if prefix_count > 0 {
+                        inner.reserve(prefix_count * 2);
+                        if fixed {
+                            inner.insert(0, DisplayItem::PushFixed);
+                            inner.push(DisplayItem::PopFixed);
+                        }
+                        if let Some(t) = transform {
+                            inner.insert(0, DisplayItem::PushTransform(t));
+                            inner.push(DisplayItem::PopTransform);
+                        } else if need_isolate {
+                            inner.insert(0, DisplayItem::PushTransform(Box::new(isolating_transform([0.0; 4], slop_style::BlendMode::Normal))));
+                            inner.push(DisplayItem::PopTransform);
+                        }
                     }
                     layers.push(((if context { z } else { 0 }, order), inner));
                     layers.extend(lifted);
                 } else {
-                    let mut open_prefix: Vec<DisplayItem> = Vec::with_capacity(open.len());
-                    let mut open_suffix: Vec<DisplayItem> = Vec::with_capacity(open.len());
+                    let mut open_prefix: Vec<DisplayItem> = Vec::with_capacity(open.len() + 1);
+                    let mut open_suffix: Vec<DisplayItem> = Vec::with_capacity(open.len() + 1);
                     for clip in &open {
                         if let DisplayItem::PushSticky { .. } = clip {
                             open_prefix.push(clip.clone());
@@ -3252,29 +3349,47 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
                         }
                     }
                     open_suffix.reverse();
-                    let mut inner_prefix = open_prefix.clone();
-                    let mut inner_suffix = Vec::with_capacity(open_suffix.len() + 1);
-                    if let Some(t) = transform {
-                        inner_prefix.push(DisplayItem::PushTransform(t));
-                        inner_suffix.push(DisplayItem::PopTransform);
-                    } else if need_isolate {
-                        inner_prefix.push(DisplayItem::PushTransform(isolating_transform([0.0; 4], slop_style::BlendMode::Normal)));
-                        inner_suffix.push(DisplayItem::PopTransform);
-                    }
-                    inner_suffix.extend(open_suffix.iter().cloned());
-                    if !inner_prefix.is_empty() {
-                        inner.splice(0..0, inner_prefix);
-                    }
-                    if !inner_suffix.is_empty() {
-                        inner.extend(inner_suffix);
-                    }
-                    layers.push(((if context { z } else { 0 }, order), inner));
-                    for (key, mut items) in lifted {
-                        if !open_prefix.is_empty() {
-                            items.splice(0..0, open_prefix.iter().cloned());
-                            items.extend(open_suffix.iter().cloned());
+                    if lifted.is_empty() {
+                        if let Some(t) = transform {
+                            open_prefix.push(DisplayItem::PushTransform(t));
+                            open_suffix.insert(0, DisplayItem::PopTransform);
+                        } else if need_isolate {
+                            open_prefix.push(DisplayItem::PushTransform(Box::new(isolating_transform([0.0; 4], slop_style::BlendMode::Normal))));
+                            open_suffix.insert(0, DisplayItem::PopTransform);
                         }
-                        layers.push((key, items));
+                        if !open_prefix.is_empty() {
+                            open_prefix.reserve(inner.len() + open_suffix.len());
+                            open_prefix.extend(inner);
+                            open_prefix.extend(open_suffix);
+                            inner = open_prefix;
+                        }
+                        layers.push(((if context { z } else { 0 }, order), inner));
+                    } else {
+                        let mut wrapped = Vec::with_capacity(open_prefix.len() + inner.len() + open_suffix.len() + 2);
+                        wrapped.extend(open_prefix.iter().cloned());
+                        if let Some(t) = transform {
+                            wrapped.push(DisplayItem::PushTransform(t));
+                            wrapped.extend(inner);
+                            wrapped.push(DisplayItem::PopTransform);
+                        } else if need_isolate {
+                            wrapped.push(DisplayItem::PushTransform(Box::new(isolating_transform([0.0; 4], slop_style::BlendMode::Normal))));
+                            wrapped.extend(inner);
+                            wrapped.push(DisplayItem::PopTransform);
+                        } else {
+                            wrapped.extend(inner);
+                        }
+                        wrapped.extend(open_suffix.iter().cloned());
+                        layers.push(((if context { z } else { 0 }, order), wrapped));
+                        for (key, mut items) in lifted {
+                            if !open_prefix.is_empty() {
+                                let mut lw = Vec::with_capacity(open_prefix.len() + items.len() + open_suffix.len());
+                                lw.extend(open_prefix.iter().cloned());
+                                lw.extend(items);
+                                lw.extend(open_suffix.iter().cloned());
+                                items = lw;
+                            }
+                            layers.push((key, items));
+                        }
                     }
                 }
             }
@@ -3290,6 +3405,12 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
                     DisplayItem::PopClip | DisplayItem::PopSticky | DisplayItem::PopScroll => {
                         open.pop();
                     }
+                    DisplayItem::PushTransform(t) if t.blend_mode != slop_style::BlendMode::Normal => {
+                        has_blend = true;
+                    }
+                    DisplayItem::Backgrounds { items: bg_items, .. } if !has_blend && has_blended_descendant(bg_items) => {
+                        has_blend = true;
+                    }
                     _ => {}
                 }
                 content.push(other)
@@ -3300,10 +3421,10 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
         // Not a stacking context: this layer's own content, and its layers
         // for the context around it.
         if own.is_empty() {
-            return (content, layers);
+            return (content, layers, has_blend);
         }
         own.extend(content);
-        return (own, layers);
+        return (own, layers, has_blend);
     }
     layers.sort_by_key(|l| l.0);
     let split = layers.iter().position(|l| l.0 .0 >= 0).unwrap_or(layers.len());
@@ -3324,7 +3445,7 @@ fn resolve_context(it: &mut std::vec::IntoIter<DisplayItem>, nested: bool, is_co
     for (_, l) in positive {
         out.extend(l);
     }
-    (out, Vec::new())
+    (out, Vec::new(), has_blend)
 }
 
 fn margin(s: &Size, basis: f32) -> f32 {
@@ -5962,7 +6083,7 @@ impl<'b> Engine<'_, 'b> {
             let (fy, sy, ny) = span(y0, th, tile_extent[1], tile_extent[3], layer.repeat.1, layer.fill.1, ay, ah);
             let layer_blended = layer.blend_mode != slop_style::BlendMode::Normal;
             if layer_blended {
-                out.push(DisplayItem::PushTransform(isolating_transform(paint, layer.blend_mode)));
+                out.push(DisplayItem::PushTransform(Box::new(isolating_transform(paint, layer.blend_mode))));
             }
             if layer.clip == BOX_BORDER_AREA {
                 // Clip to the 4 non-overlapping border strips around the padding box.

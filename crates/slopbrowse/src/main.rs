@@ -2092,6 +2092,13 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// Panics inside individual items are caught and replaced with `R::default()`,
 /// preserving exact 1-to-1 index alignment with `inputs`.
 pub(crate) fn parallel<T: Sync, R: Send + Default>(inputs: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    if inputs.len() == 1 {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&inputs[0]))).unwrap_or_default();
+        return vec![out];
+    }
     let next = AtomicUsize::new(0);
     let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..FETCH_THREADS.min(inputs.len()))
@@ -3073,8 +3080,26 @@ struct Resources {
 /// render their logo `<img>` inside a shadow root, and it is laid out and
 /// painted like any other, so it must be fetched too.
 fn image_elements(dom: &slop_html::Document) -> impl Iterator<Item = slop_html::NodeId> + '_ {
-    dom.composed_descendants(slop_html::Document::ROOT)
-        .filter(|&n| dom.element(n).is_some_and(|e| e.is_html("img") || e.is_html("video") && e.attr("poster").is_some() || e.is_html("embed") && e.attr("src").is_some() || e.is_html("object") && e.attr("data").is_some()) || external_use(dom, n).is_some())
+    dom.composed_descendants(slop_html::Document::ROOT).filter(|&n| {
+        let Some(e) = dom.element(n) else { return false };
+        match e.namespace {
+            slop_html::Namespace::Html => {
+                e.name == "img"
+                    || (e.name == "video" && e.attr("poster").is_some())
+                    || (e.name == "embed" && e.attr("src").is_some())
+                    || (e.name == "object" && e.attr("data").is_some())
+            }
+            slop_html::Namespace::Svg => {
+                e.name == "use"
+                    && e.attr("href")
+                        .or(e.attr("xlink:href"))
+                        .map(str::trim)
+                        .and_then(|h| h.split_once('#').map_or(Some(h), |(d, _)| Some(d)))
+                        .is_some_and(|d| !d.is_empty())
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The file an SVG `<use>` draws from, when it is another one: the part of
@@ -3638,22 +3663,29 @@ fn style_sheets_with_csp(client: &Client, dom: &slop_html::Document, doc_url: &U
     let mut scopes: Vec<(Option<slop_html::NodeId>, Option<slop_html::NodeId>)> = Vec::new();
     for n in dom.composed_descendants(slop_html::Document::ROOT) {
         let Some(e) = dom.element(n) else { continue };
-        if dom.disabled_sheets.contains(&n) {
+        let is_style = e.name == "style";
+        let is_link = !is_style && e.name == "link";
+        if !is_style && !is_link {
             continue;
         }
-        let scope = shadow_scope(dom, n);
-        let nonce = e.attr("nonce");
-        if is_style_element(e) {
+        if !dom.disabled_sheets.is_empty() && dom.disabled_sheets.contains(&n) {
+            continue;
+        }
+        if is_style && is_style_element(e) {
+            let scope = shadow_scope(dom, n);
+            let nonce = e.attr("nonce");
             let text = dom.text_content(n);
             if csp.allows_inline_style(nonce, Some(&text)) {
                 let owner_parent = if e.attr("data-adopted").is_some() && scope.is_none() { None } else { dom.parent(n) };
                 scopes.push((scope, owner_parent));
                 sources.push(Source::Inline(text, e.attr("media").map(str::to_string)));
             }
-        } else if e.is_html("link") {
+        } else if is_link && e.is_html("link") {
             let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
             if rels.contains(&"stylesheet") && !rels.contains(&"alternate") {
+                let scope = shadow_scope(dom, n);
+                let nonce = e.attr("nonce");
                 let href = e
                     .attr("href")
                     .and_then(|h| base.join(h.trim()).ok())
@@ -4722,7 +4754,7 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
     let mut last_audible = false;
     let mut pending_snapshot = false;
     let mut pending_style_dirty = script::StyleDirty::Clean;
-    let mut pending_resources_dirty = false;
+    let mut pending_resources_dirty = 0u8;
     let mut pending_canvases: HashMap<slop_html::NodeId, Picture> = HashMap::new();
     let mut seen_inline_backgrounds: std::collections::HashSet<String> = loaded.page.backgrounds.keys().cloned().collect();
     loop {
@@ -5081,7 +5113,7 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
         if dom_dirty {
             pending_snapshot = true;
             pending_style_dirty.merge(host.take_ui_style_dirty());
-            pending_resources_dirty |= host.take_ui_resources_dirty();
+            pending_resources_dirty |= host.take_ui_resources_dirty_mask();
             pending_canvases.extend(canvases);
         } else if !canvases.is_empty() {
             // Canvas-only animation frame (WebGL / 2D canvas): bypass full DOM
@@ -5101,14 +5133,14 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
         if ready_to_send {
             pending_snapshot = false;
             let style_dirty = std::mem::take(&mut pending_style_dirty);
-            let resources_dirty = std::mem::replace(&mut pending_resources_dirty, false);
+            let resources_dirty = std::mem::replace(&mut pending_resources_dirty, 0);
             last_snapshot = Some(Instant::now());
             let snap = Instant::now();
             let dom_version = host.dom_version();
             let dom = host.dom().clone();
             let mut images = std::mem::take(&mut pending_canvases);
             let sheets_undelivered = known_sheets.borrow().as_ref().is_some_and(|s| s.key.last().is_some_and(|k| k == UNDELIVERED_KEY));
-            let sheets = if resources_dirty || sheets_undelivered {
+            if resources_dirty & script::UI_RES_IMAGES != 0 {
                 // Reuse images already decoded by `canvas_js::loadImage`; fetch the rest in the background.
                 let mut to_fetch = Vec::new();
                 for (node, img_url) in images_to_fetch_with_csp(&dom, &doc_url, &base, &mut loaded.image_sources, &csp) {
@@ -5129,7 +5161,11 @@ fn serve(mut loaded: Loaded, events: mpsc::Receiver<PageEvent>, proxy: &EventLoo
                     multiprocess::prioritize_images_for_viewport(&mut to_fetch, rect_of, scrolled_to, vh);
                     image_loader.request(to_fetch);
                 }
+            }
+            if resources_dirty & script::UI_RES_BG != 0 {
                 image_loader.request_inline_backgrounds(&dom, &doc_url, &base, &mut seen_inline_backgrounds, &csp);
+            }
+            let sheets = if (resources_dirty & script::UI_RES_SHEETS != 0) || sheets_undelivered {
                 // Scripts add and change <style> and <link> elements as they go.
                 let fresh = style_sheets_with_csp(client, &dom, &doc_url, &base, &loaded.options, known_sheets.borrow_mut().take(), &csp);
                 let sheets = fresh.new.then(|| fresh.sheets.clone());
