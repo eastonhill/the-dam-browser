@@ -512,7 +512,7 @@ impl Renderer<'_> {
                             (Some(s), None)
                         } else {
                             let href = attr(self.doc, child, "href").or(attr(self.doc, child, "xlink:href")).unwrap_or("").trim();
-                            let target = href.strip_prefix('#').and_then(|id| self.ids.get(&crate::decode_fragment(id))).copied();
+                            let target = href.strip_prefix('#').and_then(|id| self.id_node(&crate::decode_fragment(id)));
                             let pl = target.and_then(|t| {
                                 let tspec = self.specified(t);
                                 tspec

@@ -619,31 +619,94 @@ impl PageRules {
         page
     }
 
+    /// Look up a `by_key` entry using a stack-allocated ASCII-lowercased key
+    /// (`prefix` is `Some(b'#')`, `Some(b'.')`, or `None`).
+    #[inline]
+    fn get_by_key(&self, prefix: Option<u8>, raw: &str) -> Option<&[usize]> {
+        if self.by_key.is_empty() {
+            return None;
+        }
+        let extra = usize::from(prefix.is_some());
+        if raw.len() + extra <= 64 {
+            let mut buf = [0u8; 64];
+            if let Some(p) = prefix {
+                buf[0] = p;
+            }
+            for (dst, &b) in buf[extra..extra + raw.len()].iter_mut().zip(raw.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII lowercase preserves UTF-8 validity.
+            let key = unsafe { std::str::from_utf8_unchecked(&buf[..extra + raw.len()]) };
+            self.by_key.get(key).map(Vec::as_slice)
+        } else {
+            let mut key = String::with_capacity(raw.len() + extra);
+            if let Some(p) = prefix {
+                key.push(p as char);
+            }
+            for c in raw.chars() {
+                key.push(c.to_ascii_lowercase());
+            }
+            self.by_key.get(&key).map(Vec::as_slice)
+        }
+    }
+
     /// The rules that may match `node`, in cascade order, into `out`.
     fn candidates(&self, doc: &Document, node: NodeId, out: &mut Vec<usize>) {
         out.clear();
         let Some(e) = doc.element(node) else { return };
-        out.extend_from_slice(&self.universal);
-        let mut add = |key: String| {
-            if let Some(v) = self.by_key.get(&key) {
+        if !self.universal.is_empty() {
+            out.extend_from_slice(&self.universal);
+        }
+        if !self.by_key.is_empty() {
+            if let Some(id) = e.attr("id") {
+                if let Some(v) = self.get_by_key(Some(b'#'), id) {
+                    out.extend_from_slice(v);
+                }
+            }
+            if let Some(classes) = e.attr("class") {
+                for class in classes.split_ascii_whitespace() {
+                    if let Some(v) = self.get_by_key(Some(b'.'), class) {
+                        out.extend_from_slice(v);
+                    }
+                }
+            }
+            if let Some(v) = self.get_by_key(None, &e.name) {
                 out.extend_from_slice(v);
             }
-        };
-        if let Some(id) = e.attr("id") {
-            add(format!("#{}", id.to_ascii_lowercase()));
         }
-        for class in e.attr("class").unwrap_or("").split_ascii_whitespace() {
-            add(format!(".{}", class.to_ascii_lowercase()));
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
         }
-        add(e.name.to_ascii_lowercase());
-        out.sort_unstable();
-        out.dedup();
     }
 
     /// The rules matching `node` with their specificity, in cascade order.
     fn matching<'r>(&'r self, doc: &Document, node: NodeId, out: &mut Vec<((u32, u32, u32), &'r [Declaration])>) {
         if self.rules.is_empty() {
             return;
+        }
+        let Some(e) = doc.element(node) else { return };
+        // Ultra-fast skip when no universal rules exist and no id/class/tag key matches.
+        if self.universal.is_empty() {
+            let mut any = self.get_by_key(None, &e.name).is_some();
+            if !any {
+                if let Some(id) = e.attr("id") {
+                    any = self.get_by_key(Some(b'#'), id).is_some();
+                }
+            }
+            if !any {
+                if let Some(classes) = e.attr("class") {
+                    for class in classes.split_ascii_whitespace() {
+                        if self.get_by_key(Some(b'.'), class).is_some() {
+                            any = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !any {
+                return;
+            }
         }
         let mut candidates = Vec::new();
         self.candidates(doc, node, &mut candidates);
@@ -1072,6 +1135,7 @@ fn resolve_fragment_view(
 thread_local! {
     static SVG_TIMES: std::cell::RefCell<HashMap<NodeId, f32>> = std::cell::RefCell::new(HashMap::new());
     static SVG_VIEWPORT: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    static SVG_BASE_LAYER: std::cell::RefCell<Option<Vec<[f32; 4]>>> = const { std::cell::RefCell::new(None) };
 }
 
 struct ViewportGuard((f32, f32));
@@ -1313,7 +1377,68 @@ enum Paint {
     ContextFill,
     ContextStroke,
     /// A paint server by id, with an optional fallback.
-    Url(String, Fallback),
+    Url(std::rc::Rc<str>, Fallback),
+}
+
+/// Compact map of specified SVG presentation/CSS properties for one element.
+/// Avoids SipHash `HashMap` allocation and `String` clones for borrowed
+/// presentation attributes (the common case for shapes).
+#[derive(Default)]
+pub(crate) struct Spec<'a> {
+    entries: Vec<(&'static str, std::borrow::Cow<'a, str>)>,
+}
+
+impl<'a> Spec<'a> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        Spec { entries: Vec::with_capacity(cap) }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        self.entries.iter().find(|&&(k, _)| k == key).map(|(_, v)| v.as_ref())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn retain(&mut self, mut f: impl FnMut(&&'static str, &mut std::borrow::Cow<'a, str>) -> bool) {
+        self.entries.retain_mut(|(k, v)| f(&*k, v));
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.iter().any(|&(k, _)| k == key)
+    }
+
+    #[inline]
+    pub(crate) fn has_animation(&self) -> bool {
+        self.entries.iter().any(|&(k, _)| k.starts_with("animation"))
+    }
+
+    #[inline]
+    fn insert_if_absent(&mut self, key: &'static str, val: std::borrow::Cow<'a, str>) {
+        if !self.contains_key(key) {
+            self.entries.push((key, val));
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &'static str, val: std::borrow::Cow<'a, str>) {
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *slot = val;
+        } else {
+            self.entries.push((key, val));
+        }
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut std::borrow::Cow<'a, str>> {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1571,6 +1696,63 @@ fn color_of(v: &str, current: Color) -> Option<Color> {
             }
         }
     }
+    if let Some(rest) = t.strip_prefix("rgb(").or_else(|| t.strip_prefix("RGB(")).and_then(|s| s.strip_suffix(')')) {
+        let mut parts = rest.split(',');
+        if let (Some(rs), Some(gs), Some(bs), None) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+            let parse_chan = |s: &str| -> Option<u8> {
+                let s = s.trim();
+                if let Some(p) = s.strip_suffix('%') {
+                    let v = p.trim().parse::<f32>().ok()?;
+                    v.is_finite().then(|| (v * 2.55).round().clamp(0.0, 255.0) as u8)
+                } else {
+                    let v = s.parse::<f32>().ok()?;
+                    v.is_finite().then(|| v.round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            if let (Some(r), Some(g), Some(b)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs)) {
+                return Some(Color::rgb(r, g, b));
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix("rgba(").or_else(|| t.strip_prefix("RGBA(")).and_then(|s| s.strip_suffix(')')) {
+        let mut parts = rest.split(',');
+        if let (Some(rs), Some(gs), Some(bs), Some(as_), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            let parse_chan = |s: &str| -> Option<u8> {
+                let s = s.trim();
+                if let Some(p) = s.strip_suffix('%') {
+                    let v = p.trim().parse::<f32>().ok()?;
+                    v.is_finite().then(|| (v * 2.55).round().clamp(0.0, 255.0) as u8)
+                } else {
+                    let v = s.parse::<f32>().ok()?;
+                    v.is_finite().then(|| v.round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            let parse_a = |s: &str| -> Option<u8> {
+                let s = s.trim();
+                let a = if let Some(p) = s.strip_suffix('%') {
+                    p.trim().parse::<f32>().ok()? / 100.0
+                } else {
+                    s.parse::<f32>().ok()?
+                };
+                a.is_finite().then(|| (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+            };
+            if let (Some(r), Some(g), Some(b), Some(a)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs), parse_a(as_)) {
+                return Some(Color { r, g, b, a });
+            }
+        }
+    }
+    if t.eq_ignore_ascii_case("black") {
+        return Some(Color::BLACK);
+    }
+    if t.eq_ignore_ascii_case("white") {
+        return Some(Color::rgb(255, 255, 255));
+    }
+    if t.eq_ignore_ascii_case("transparent") {
+        return Some(Color { r: 0, g: 0, b: 0, a: 0 });
+    }
+    if t.eq_ignore_ascii_case("currentcolor") {
+        return Some(current);
+    }
     let decl = slop_css::parse_declarations(&format!("x: {v}")).pop()?;
     match parse_color(&decl.value)? {
         ColorValue::Color(c) => Some(c),
@@ -1580,55 +1762,49 @@ fn color_of(v: &str, current: Color) -> Option<Color> {
 
 fn paint(v: &str) -> Option<Paint> {
     let v = v.trim();
-    let lower = v.to_ascii_lowercase();
-    if lower == "none" || lower == "transparent" {
+    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") {
         return Some(Paint::None);
     }
-    if lower == "currentcolor" {
+    if v.eq_ignore_ascii_case("currentcolor") {
         return Some(Paint::CurrentColor);
     }
-    if lower == "context-fill" {
+    if v.eq_ignore_ascii_case("context-fill") {
         return Some(Paint::ContextFill);
     }
-    if lower == "context-stroke" {
+    if v.eq_ignore_ascii_case("context-stroke") {
         return Some(Paint::ContextStroke);
     }
-    if lower.starts_with("url(") {
+    if v.len() >= 4 && v.as_bytes()[..4].eq_ignore_ascii_case(b"url(") {
         let close = v.find(')')?;
         let id = v[4..close].trim().trim_matches(|c| c == '"' || c == '\'');
         let id = decode_fragment(id.rsplit('#').next().unwrap_or(id));
         let rest = v[close + 1..].trim();
         let fallback = if rest.is_empty() {
             Fallback::None
+        } else if rest.eq_ignore_ascii_case("none") || rest.eq_ignore_ascii_case("transparent") {
+            Fallback::Transparent
+        } else if rest.eq_ignore_ascii_case("currentcolor") {
+            Fallback::CurrentColor
         } else {
-            let rlower = rest.to_ascii_lowercase();
-            if rlower == "none" || rlower == "transparent" {
-                Fallback::Transparent
-            } else if rlower == "currentcolor" {
-                Fallback::CurrentColor
-            } else {
-                let decl = slop_css::parse_declarations(&format!("x: {rest}")).pop()?;
-                match parse_color(&decl.value)? {
-                    ColorValue::Color(c) => Fallback::Color(c),
-                    ColorValue::CurrentColor => Fallback::CurrentColor,
-                }
-            }
+            color_of(rest, Color::BLACK).map(Fallback::Color)?
         };
-        return Some(Paint::Url(id, fallback));
+        return Some(Paint::Url(std::rc::Rc::from(id), fallback));
     }
     color_of(v, Color::BLACK).map(Paint::Color)
 }
 
 fn paint_opacity(v: &str) -> Option<PaintOpacity> {
-    let lower = v.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "context-fill-opacity" => Some(PaintOpacity::ContextFill),
-        "context-stroke-opacity" => Some(PaintOpacity::ContextStroke),
-        _ => opacity(v).map(PaintOpacity::Value),
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("context-fill-opacity") {
+        return Some(PaintOpacity::ContextFill);
     }
+    if v.eq_ignore_ascii_case("context-stroke-opacity") {
+        return Some(PaintOpacity::ContextStroke);
+    }
+    opacity(v).map(PaintOpacity::Value)
 }
 
-fn geom_length_in(spec: &HashMap<&'static str, String>, name: &str, reference: f32, font_size: f32) -> Option<f32> {
+fn geom_length_in(spec: &Spec<'_>, name: &str, reference: f32, font_size: f32) -> Option<f32> {
     let v = spec.get(name)?.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("auto") {
         return None;
@@ -1636,15 +1812,15 @@ fn geom_length_in(spec: &HashMap<&'static str, String>, name: &str, reference: f
     length_with_font(v, reference, font_size)
 }
 
-fn non_neg_length_in(spec: &HashMap<&'static str, String>, name: &str, reference: f32, font_size: f32) -> Option<f32> {
+fn non_neg_length_in(spec: &Spec<'_>, name: &str, reference: f32, font_size: f32) -> Option<f32> {
     geom_length_in(spec, name, reference, font_size).filter(|&v| v >= 0.0 && v.is_finite())
 }
 
-fn geom_length(spec: &HashMap<&'static str, String>, name: &str, reference: f32) -> Option<f32> {
+fn geom_length(spec: &Spec<'_>, name: &str, reference: f32) -> Option<f32> {
     geom_length_in(spec, name, reference, 16.0)
 }
 
-fn non_neg_length(spec: &HashMap<&'static str, String>, name: &str, reference: f32) -> Option<f32> {
+fn non_neg_length(spec: &Spec<'_>, name: &str, reference: f32) -> Option<f32> {
     non_neg_length_in(spec, name, reference, 16.0)
 }
 
@@ -1843,7 +2019,8 @@ struct Renderer<'a> {
     /// The per-document state (ids, rules, caches) of the other files drawn
     /// from, kept while not in use so each is prepared once per render.
     others: HashMap<*const Svg, Renderer<'a>>,
-    ids: HashMap<String, NodeId>,
+    ids: std::cell::RefCell<HashMap<String, NodeId>>,
+    ids_populated: std::cell::Cell<bool>,
     /// Premultiplied RGBA layers; the first is the output.
     layers: Vec<Vec<[f32; 4]>>,
     /// For each layer, the pixels drawn so far (x0 y0 x1 y1): compositing a
@@ -1912,91 +2089,203 @@ enum Decoded {
 
 impl<'a> Renderer<'a> {
     fn new(doc: &'a Document, svg: NodeId, options: &Options<'a>, width: usize, height: usize) -> Renderer<'a> {
-        let mut ids = HashMap::new();
-        for n in doc.descendants(Document::ROOT) {
-            if let Some(id) = attr(doc, n, "id") {
-                ids.entry(id.to_string()).or_insert(n);
+        let mut own_sheets: Vec<Stylesheet> = Vec::new();
+        let mut has_smil = false;
+        for n in doc.descendants(svg) {
+            let Some(e) = doc.element(n) else { continue };
+            match e.name.as_str() {
+                "style" => own_sheets.push(slop_css::parse_stylesheet(&doc.text_content(n))),
+                "set" | "animate" | "animateColor" | "animateTransform" | "animateMotion" => has_smil = true,
+                _ => {}
             }
         }
-        let own: Vec<Stylesheet> = doc
-            .descendants(svg)
-            .filter(|&n| doc.element(n).is_some_and(|e| e.name == "style"))
-            .map(|n| slop_css::parse_stylesheet(&doc.text_content(n)))
-            .collect();
-        let own = PageRules::new(&own.iter().collect::<Vec<_>>());
+        let own = if own_sheets.is_empty() {
+            PageRules::default()
+        } else {
+            PageRules::new(&own_sheets.iter().collect::<Vec<_>>())
+        };
         let keyframes = match options.page {
             Some(page) if own.keyframes.is_empty() => std::borrow::Cow::Borrowed(&page.keyframes),
             Some(page) => std::borrow::Cow::Owned(page.keyframes.clone().into_iter().chain(own.keyframes.clone()).collect()),
             None => std::borrow::Cow::Owned(own.keyframes.clone()),
         };
-        let (smil, smil_attrs) = animate::smil_values_at(doc, svg, &ids, svg_time(svg));
-        Renderer { doc, vars: options.vars, page: options.page, own, external: options.external, foreign: false, others: HashMap::new(), ids, layers: vec![vec![[0.0; 4]; width * height]], dirty: vec![CLEAN], spare: Vec::new(), anchors: Vec::new(), open_anchors: Vec::new(), offscreen: 0, width, height, viewports: Vec::new(), clip_mode: false, active: Vec::new(), hosts: Vec::new(), paint_contexts: Vec::new(), budget: std::cell::Cell::new(WORK_BUDGET), keyframes, smil, smil_attrs, decoded: HashMap::new(), rendered: HashMap::new(), paths: Default::default(), gradients: Default::default(), mask: Mask::new(0, 0), spare_filter: Default::default(), depth: 0, peak_layers: 1, peak_results: Default::default() }
+        let (ids, ids_populated, smil, smil_attrs) = if has_smil {
+            let mut ids = HashMap::new();
+            for n in doc.descendants(Document::ROOT) {
+                if let Some(id) = attr(doc, n, "id") {
+                    ids.entry(id.to_string()).or_insert(n);
+                }
+            }
+            let (smil, smil_attrs) = animate::smil_values_at(doc, svg, &ids, svg_time(svg));
+            (ids, true, smil, smil_attrs)
+        } else {
+            (HashMap::new(), false, HashMap::new(), HashMap::new())
+        };
+        let n_px = width * height;
+        let base_layer = SVG_BASE_LAYER.with(|slot| {
+            let mut buf = slot.borrow_mut().take().unwrap_or_default();
+            if buf.len() < n_px {
+                buf.resize(n_px, [0.0; 4]);
+            } else {
+                buf.truncate(n_px);
+            }
+            buf
+        });
+        Renderer {
+            doc,
+            vars: options.vars,
+            page: options.page,
+            own,
+            external: options.external,
+            foreign: false,
+            others: HashMap::new(),
+            ids: std::cell::RefCell::new(ids),
+            ids_populated: std::cell::Cell::new(ids_populated),
+            layers: vec![base_layer],
+            dirty: vec![CLEAN],
+            spare: Vec::new(),
+            anchors: Vec::new(),
+            open_anchors: Vec::new(),
+            offscreen: 0,
+            width,
+            height,
+            viewports: Vec::new(),
+            clip_mode: false,
+            active: Vec::new(),
+            hosts: Vec::new(),
+            paint_contexts: Vec::new(),
+            budget: std::cell::Cell::new(WORK_BUDGET),
+            keyframes,
+            smil,
+            smil_attrs,
+            decoded: HashMap::new(),
+            rendered: HashMap::new(),
+            paths: Default::default(),
+            gradients: Default::default(),
+            mask: Mask::new(0, 0),
+            spare_filter: Default::default(),
+            depth: 0,
+            peak_layers: 1,
+            peak_results: Default::default(),
+        }
+    }
+
+    /// Look up an element by `#id`, lazily indexing `doc` on first lookup.
+    pub(crate) fn id_node(&self, id: &str) -> Option<NodeId> {
+        if !self.ids_populated.get() {
+            let mut ids = self.ids.borrow_mut();
+            for n in self.doc.descendants(Document::ROOT) {
+                if let Some(id_val) = attr(self.doc, n, "id") {
+                    ids.entry(id_val.to_string()).or_insert(n);
+                }
+            }
+            self.ids_populated.set(true);
+        }
+        self.ids.borrow().get(id).copied()
     }
 
     fn finish(mut self) -> Image {
-        let layer = self.layers.swap_remove(0);
-        let mut rgba = Vec::with_capacity(layer.len() * 4);
-        for [r, g, b, a] in layer {
-            if a <= 0.0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let c = |v: f32| (v / a * 255.0).round().clamp(0.0, 255.0) as u8;
-                rgba.extend_from_slice(&[c(r), c(g), c(b), (a * 255.0).round().clamp(0.0, 255.0) as u8]);
+        let mut layer = self.layers.swap_remove(0);
+        let dirty = self.dirty.first().copied().unwrap_or(CLEAN);
+        let w = self.width;
+        let h = self.height;
+        let mut rgba = vec![0u8; w * h * 4];
+        if dirty[0] < dirty[2] && dirty[1] < dirty[3] {
+            let x0 = dirty[0].min(w);
+            let x1 = dirty[2].min(w);
+            let y0 = dirty[1].min(h);
+            let y1 = dirty[3].min(h);
+            for y in y0..y1 {
+                let row = y * w;
+                for x in x0..x1 {
+                    let idx = row + x;
+                    let [r, g, b, a] = layer[idx];
+                    if a > 0.0 {
+                        let inv_a = 255.0 / a;
+                        let off = idx * 4;
+                        rgba[off] = (r * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                        rgba[off + 1] = (g * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                        rgba[off + 2] = (b * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                        rgba[off + 3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        layer[idx] = [0.0; 4];
+                    }
+                }
             }
         }
-        Image { width: self.width as u32, height: self.height as u32, rgba }
+        if layer.capacity() <= 2048 * 2048 {
+            SVG_BASE_LAYER.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.as_ref().is_none_or(|old| old.capacity() < layer.capacity()) {
+                    *guard = Some(layer);
+                }
+            });
+        }
+        Image { width: w as u32, height: h as u32, rgba }
     }
 
     /// The values specified for an element: presentation attributes, then
     /// matching style rules, then the `style` attribute.
-    fn specified(&self, node: NodeId) -> HashMap<&'static str, String> {
-        let Some(e) = self.doc.element(node) else { return HashMap::new() };
-        let mut out = HashMap::with_capacity(e.attrs.len());
+    fn specified(&self, node: NodeId) -> Spec<'a> {
+        let Some(e) = self.doc.element(node) else { return Spec::default() };
+        let mut out = Spec::with_capacity(e.attrs.len());
         for a in &e.attrs {
             // `marker` is a CSS shorthand only, never an SVG presentation attribute (SVG 2 §13.7).
             if a.name == "marker" {
                 continue;
             }
             if let Some(p) = property_name(&a.name) {
-                out.entry(p).or_insert_with(|| a.value.clone());
+                out.insert_if_absent(p, std::borrow::Cow::Borrowed(a.value.as_str()));
             }
         }
-        let mut important = Vec::new();
+        let mut important: Vec<(&'static str, String)> = Vec::new();
         // Page rules first: a stable sort by specificity then puts the
         // image's own after them where equal.
-        let mut matched = Vec::new();
-        if let Some(page) = self.page {
-            page.matching(self.doc, node, &mut matched);
-        }
-        self.own.matching(self.doc, node, &mut matched);
-        matched.sort_by_key(|m| m.0);
-        for (_, decls) in matched {
-            for d in decls {
-                if let Some(p) = property_name(&d.name) {
-                    if d.important { important.push((p, value_text(&d.value))) } else { out.insert(p, value_text(&d.value)); }
+        let has_rules = self.page.is_some_and(|p| !p.rules.is_empty()) || !self.own.rules.is_empty();
+        if has_rules {
+            let mut matched = Vec::new();
+            if let Some(page) = self.page {
+                page.matching(self.doc, node, &mut matched);
+            }
+            self.own.matching(self.doc, node, &mut matched);
+            if !matched.is_empty() {
+                if matched.len() > 1 {
+                    matched.sort_by_key(|m| m.0);
+                }
+                for (_, decls) in matched {
+                    for d in decls {
+                        if let Some(p) = property_name(&d.name) {
+                            if d.important {
+                                important.push((p, value_text(&d.value)));
+                            } else {
+                                out.insert(p, std::borrow::Cow::Owned(value_text(&d.value)));
+                            }
+                        }
+                    }
                 }
             }
         }
         if let Some(style) = e.attr("style") {
             for d in slop_css::parse_declarations(style) {
                 if let Some(p) = property_name(&d.name) {
-                    out.insert(p, value_text(&d.value));
+                    out.insert(p, std::borrow::Cow::Owned(value_text(&d.value)));
                 }
             }
         }
         // Finished animations override normal declarations (CSS Cascade 5, 6.2).
         if !self.keyframes.is_empty() && (out.contains_key("animation") || out.contains_key("animation-name")) {
             for (p, v) in animate::css_end_values(&out, &self.keyframes) {
-                out.insert(p, v);
+                out.insert(p, std::borrow::Cow::Owned(v));
             }
         }
-        if let Some(values) = self.smil.get(&node) {
-            for (p, v) in values {
-                out.insert(p, v.clone());
+        if !self.smil.is_empty() {
+            if let Some(values) = self.smil.get(&node) {
+                for (p, v) in values {
+                    out.insert(p, std::borrow::Cow::Owned(v.clone()));
+                }
             }
         }
         for (p, v) in important {
-            out.insert(p, v);
+            out.insert(p, std::borrow::Cow::Owned(v));
         }
         if let Some(vars) = self.vars {
             // In a `<use>` copy, the `<use>` first (it inherits the page's
@@ -2004,7 +2293,7 @@ impl<'a> Renderer<'a> {
             let lookup = |n: NodeId, name: &str| self.hosts.last().and_then(|&h| vars(h, name)).or_else(|| if self.foreign { None } else { vars(n, name) });
             for v in out.values_mut() {
                 if v.contains("var(") {
-                    *v = substitute(v, node, &lookup, 0);
+                    *v = std::borrow::Cow::Owned(substitute(v, node, &lookup, 0));
                 }
             }
         }
@@ -2124,9 +2413,9 @@ impl<'a> Renderer<'a> {
         ((w * w + h * h) / 2.0).sqrt()
     }
 
-    fn compute(&self, spec: &HashMap<&'static str, String>, parent: &Style) -> Style {
+    fn compute(&self, spec: &Spec<'_>, parent: &Style) -> Style {
         let mut s = parent.clone();
-        let get = |p: &str| spec.get(p).map(|v| v.trim()).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"));
+        let get = |p: &str| spec.get(p).map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"));
         if let Some(c) = get("color").and_then(|v| color_of(v, parent.color)) {
             s.color = c;
         }
@@ -2229,8 +2518,8 @@ impl<'a> Renderer<'a> {
     }
 
     fn children(&mut self, node: NodeId, style: &Style, ctm: Transform, depth: usize) {
-        let children: Vec<NodeId> = self.doc.children(node).to_vec();
-        for child in children {
+        let doc = self.doc;
+        for &child in doc.children(node) {
             self.element(child, style, ctm, depth + 1);
         }
     }
@@ -2247,12 +2536,12 @@ impl<'a> Renderer<'a> {
 
     fn element_at(&mut self, node: NodeId, parent: &Style, ctm: Transform, depth: usize) {
         let Some(e) = self.doc.element(node) else { return };
-        let name = e.name.clone();
+        let name: &str = e.name.as_str();
         if !conditions_hold(self.doc, node) {
             return;
         }
         if matches!(
-            name.as_str(),
+            name,
             "defs" | "symbol" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "pattern" | "marker" | "style" | "title" | "desc" | "metadata" | "script" | "filter" | "foreignObject"
         ) {
             return;
@@ -2267,11 +2556,11 @@ impl<'a> Renderer<'a> {
             ctm = ctm.then(self.element_transform(node, &spec));
         }
         // Group opacity does not apply inside a clip path: only geometry does.
-        let mut group_opacity = if self.clip_mode { 1.0 } else { spec.get("opacity").and_then(|v| opacity(v)).unwrap_or(1.0) };
+        let mut group_opacity = if self.clip_mode { 1.0 } else { spec.get("opacity").and_then(opacity).unwrap_or(1.0) };
         if group_opacity <= 0.0 {
             return;
         }
-        let reference = |p: &str| spec.get(p).and_then(|v| url_id(v)).and_then(|id| self.ids.get(&id).copied());
+        let reference = |p: &str| spec.get(p).and_then(url_id).and_then(|id| self.id_node(&id));
         let clip = reference("clip-path").filter(|&n| self.doc.element(n).is_some_and(|e| e.name == "clipPath"));
         // clip-path: <basic-shape> || <geometry-box> (CSS Masking 1, 8.1).
         let shape_clip = spec
@@ -2292,9 +2581,9 @@ impl<'a> Renderer<'a> {
             && shape_clip.is_none()
             && mask.is_none()
             && filter.is_none()
-            && matches!(name.as_str(), "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
+            && matches!(name, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
         {
-            let markable = matches!(name.as_str(), "path" | "line" | "polyline" | "polygon");
+            let markable = matches!(name, "path" | "line" | "polyline" | "polygon");
             if !markable || !style.markers.iter().any(Option::is_some) {
                 let has_fill = style.fill != Paint::None && self.resolve_opacity(style.fill_opacity) > 0.0;
                 let has_stroke = style.stroke != Paint::None && style.stroke_width > 0.0 && self.resolve_opacity(style.stroke_opacity) > 0.0;
@@ -2313,7 +2602,7 @@ impl<'a> Renderer<'a> {
         if layered && !(self.spend(1 + (self.width * self.height) as u64 / (64 * PIXELS_PER_UNIT)) && self.push_layer()) {
             return;
         }
-        match name.as_str() {
+        match name {
             "g" => self.children(node, &style, ctm, depth),
             "a" => {
                 self.anchors.push((node, CLEAN));
@@ -2340,7 +2629,7 @@ impl<'a> Renderer<'a> {
                 if w > 0.0 && h > 0.0 && !zero_vb {
                     let view = view_box(self.doc, node).unwrap_or([0.0, 0.0, w.max(1e-3), h.max(1e-3)]);
                     let inner = ctm.then(Transform::translate(x, y)).then(fit(view, w, h, attr(self.doc, node, "preserveAspectRatio")));
-                    let overflow = spec.get("overflow").cloned();
+                    let overflow = spec.get("overflow").map(str::to_string);
                     self.viewport(overflow.as_deref(), ctm, [x, y, w, h], |r| {
                         r.viewports.push((view[2], view[3]));
                         r.children(node, &style, inner, depth);
@@ -2357,7 +2646,7 @@ impl<'a> Renderer<'a> {
             }
             _ => {
                 if style.visible {
-                    if let Some(segs) = self.shape_with_spec(node, &name, &spec, style.font.size) {
+                    if let Some(segs) = self.shape_with_spec(node, name, &spec, style.font.size) {
                         let path_length = spec
                             .get("path-length")
                             .and_then(|v| {
@@ -2366,7 +2655,7 @@ impl<'a> Renderer<'a> {
                             })
                             .or_else(|| attr(self.doc, node, "pathLength").and_then(number))
                             .filter(|&l| l >= 0.0 && l.is_finite());
-                        let markable = matches!(name.as_str(), "path" | "line" | "polyline" | "polygon");
+                        let markable = matches!(name, "path" | "line" | "polyline" | "polygon");
                         self.draw(&segs, &style, ctm, path_length, markable.then_some(depth));
                     }
                 }
@@ -2516,7 +2805,7 @@ impl<'a> Renderer<'a> {
 
     /// An `<image>` whose `href` is a `data:` URL (raster or SVG), fitted
     /// into its viewport with `preserveAspectRatio` (SVG 2, 12.3).
-    fn image(&mut self, node: NodeId, spec: &HashMap<&'static str, String>, ctm: Transform) {
+    fn image(&mut self, node: NodeId, spec: &Spec<'_>, ctm: Transform) {
         let Some(decoded) = self.decode_image(node) else { return };
         let (rw, rh) = self.viewports.last().copied().unwrap_or((100.0, 100.0));
         let (x, y) = (geom_length(spec, "x", rw).unwrap_or(0.0), geom_length(spec, "y", rh).unwrap_or(0.0));
@@ -2687,7 +2976,7 @@ impl<'a> Renderer<'a> {
         for (i, v) in vertices.iter().enumerate() {
             let which = if i == 0 { 0 } else if i == n - 1 { 2 } else { 1 };
             let Some(id) = &style.markers[which] else { continue };
-            let Some(&marker) = self.ids.get(id) else { continue };
+            let Some(marker) = self.id_node(id) else { continue };
             if self.doc.element(marker).is_none_or(|e| e.name != "marker") || self.active.contains(&marker) || self.active.len() > 16 {
                 continue;
             }
@@ -2750,7 +3039,7 @@ impl<'a> Renderer<'a> {
             let ctx = self.make_paint_context(style, ctm, bbox);
             self.active.push(marker);
             self.paint_contexts.push(ctx);
-            let overflow = spec.get("overflow").cloned();
+            let overflow = spec.get("overflow").map(str::to_string);
             self.viewport(overflow.as_deref(), frame, [0.0, 0.0, mw, mh], |r| {
                 r.viewports.push(view.map(|v| (v[2], v[3])).unwrap_or((mw, mh)));
                 r.children(marker, &marker_style, t, depth + 8);
@@ -2851,12 +3140,12 @@ impl<'a> Renderer<'a> {
     /// An element's combined CSS/SVG transforms (`translate`, `rotate`, `scale`,
     /// `transform`) about its `transform-origin`, with percentages of its
     /// `transform-box` (CSS Transforms 1 & 2).
-    fn element_transform(&self, node: NodeId, spec: &HashMap<&'static str, String>) -> Transform {
-        let value = spec.get("transform").map(String::as_str).unwrap_or("");
-        let tr = spec.get("translate").map(|v| v.trim()).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
-        let rot = spec.get("rotate").map(|v| v.trim()).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
-        let sc = spec.get("scale").map(|v| v.trim()).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
-        let origin = spec.get("transform-origin").map(|v| v.trim()).filter(|v| !v.is_empty());
+    fn element_transform(&self, node: NodeId, spec: &Spec<'_>) -> Transform {
+        let value = spec.get("transform").unwrap_or("");
+        let tr = spec.get("translate").map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+        let rot = spec.get("rotate").map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+        let sc = spec.get("scale").map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+        let origin = spec.get("transform-origin").map(str::trim).filter(|v| !v.is_empty());
         let fill_box = spec.get("transform-box").is_some_and(|v| matches!(v.trim(), "fill-box" | "stroke-box" | "content-box" | "border-box" | "padding-box"));
         let has_pct = value.contains('%') || tr.is_some_and(|v| v.contains('%'));
         let mut boxed = [0.0, 0.0, 0.0, 0.0];
@@ -2997,7 +3286,7 @@ impl<'a> Renderer<'a> {
             }
             "use" => {
                 let href = attr(self.doc, node, "href").or(attr(self.doc, node, "xlink:href")).unwrap_or("");
-                if let Some(&target) = href.strip_prefix('#').and_then(|id| self.ids.get(id)).filter(|&&t| !self.is_ancestor(t, node)) {
+                if let Some(target) = href.strip_prefix('#').and_then(|id| self.id_node(id)).filter(|&t| !self.is_ancestor(t, node)) {
                     let (rw, rh) = self.viewports.last().copied().unwrap_or((100.0, 100.0));
                     let spec = self.specified(node);
                     let t = t.then(Transform::translate(geom_length(&spec, "x", rw).unwrap_or(0.0), geom_length(&spec, "y", rh).unwrap_or(0.0)));
@@ -3042,7 +3331,7 @@ impl<'a> Renderer<'a> {
             return true;
         }
         let spec = self.specified(clip);
-        let own = spec.get("clip-path").and_then(|v| url_id(v)).and_then(|id| self.ids.get(&id).copied());
+        let own = spec.get("clip-path").and_then(url_id).and_then(|id| self.id_node(&id));
         own.is_some_and(|n| self.doc.element(n).is_some_and(|e| e.name == "clipPath") && self.clip_needs_bbox(n, depth + 1))
     }
 
@@ -3055,7 +3344,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let spec = self.specified(clip);
-        let own = spec.get("clip-path").and_then(|v| url_id(v)).and_then(|id| self.ids.get(&id).copied());
+        let own = spec.get("clip-path").and_then(url_id).and_then(|id| self.id_node(&id));
         if own.is_some_and(|n| self.doc.element(n).is_some_and(|e| e.name == "clipPath")) {
             return None;
         }
@@ -3115,7 +3404,7 @@ impl<'a> Renderer<'a> {
         }
         self.recycle(layer, drawn);
         // The clip path's own clip-path intersects with it.
-        let own = spec.get("clip-path").and_then(|v| url_id(v)).and_then(|id| self.ids.get(&id).copied());
+        let own = spec.get("clip-path").and_then(url_id).and_then(|id| self.id_node(&id));
         if let Some(own) = own.filter(|&n| self.doc.element(n).is_some_and(|e| e.name == "clipPath")) {
             let outer = self.clip_coverage(own, ctm, bbox, depth + 1);
             cover.iter_mut().zip(outer).for_each(|(a, b)| *a *= b);
@@ -3248,7 +3537,7 @@ impl<'a> Renderer<'a> {
         cover
     }
 
-    fn use_element(&mut self, node: NodeId, spec: &HashMap<&'static str, String>, style: &Style, ctm: Transform, depth: usize) {
+    fn use_element(&mut self, node: NodeId, spec: &Spec<'_>, style: &Style, ctm: Transform, depth: usize) {
         let href = attr(self.doc, node, "href").or(attr(self.doc, node, "xlink:href")).unwrap_or("").trim();
         // The `<use>`'s own box, read while its document is the current one.
         let (rw, rh) = self.viewports.last().copied().unwrap_or((100.0, 100.0));
@@ -3272,7 +3561,7 @@ impl<'a> Renderer<'a> {
             self.hosts.pop();
             return;
         }
-        let Some(&target) = self.ids.get(id) else { return };
+        let Some(target) = self.id_node(id) else { return };
         // A reference to itself, an ancestor or a target already being drawn
         // through another `<use>` is a cycle: an error, so nothing is drawn
         // (SVG 2, 5.6.3).
@@ -3312,6 +3601,7 @@ impl<'a> Renderer<'a> {
         let swap = |r: &mut Self, o: &mut Self| {
             std::mem::swap(&mut r.doc, &mut o.doc);
             std::mem::swap(&mut r.ids, &mut o.ids);
+            std::mem::swap(&mut r.ids_populated, &mut o.ids_populated);
             std::mem::swap(&mut r.page, &mut o.page);
             std::mem::swap(&mut r.own, &mut o.own);
             std::mem::swap(&mut r.smil, &mut o.smil);
@@ -3358,7 +3648,7 @@ impl<'a> Renderer<'a> {
             let sy = geom_length_in(&spec, "y", rh, inner_style.font.size).unwrap_or(0.0);
             let view = view_box(self.doc, target).unwrap_or([0.0, 0.0, w.max(1e-3), h.max(1e-3)]);
             let inner = ctm.then(Transform::translate(sx, sy)).then(fit(view, w, h, attr(self.doc, target, "preserveAspectRatio")));
-            let overflow = spec.get("overflow").cloned();
+            let overflow = spec.get("overflow").map(str::to_string);
             self.viewport(overflow.as_deref(), ctm, [sx, sy, w, h], |r| {
                 r.viewports.push((view[2], view[3]));
                 r.children(target, &inner_style, inner, depth + 8);
@@ -3377,7 +3667,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The outline of a basic shape or path, using already-resolved CSS/presentation `spec`.
-    fn shape_with_spec(&self, node: NodeId, name: &str, spec: &HashMap<&'static str, String>, font_size: f32) -> Option<std::rc::Rc<Vec<Seg>>> {
+    fn shape_with_spec(&self, node: NodeId, name: &str, spec: &Spec<'_>, font_size: f32) -> Option<std::rc::Rc<Vec<Seg>>> {
         if matches!(name, "path" | "polyline" | "polygon") {
             // Parsed once per render, paid for by size.
             if let Some(segs) = self.paths.borrow().get(&node) {
@@ -3619,7 +3909,7 @@ impl<'a> Renderer<'a> {
         };
         enum Source {
             Solid([f32; 4]),
-            Gradient(Gradient, Transform),
+            Gradient(std::rc::Rc<Gradient>, Transform),
             Pattern(Tile),
         }
         let fallback_source = |fallback: &Fallback| -> Option<Source> {
@@ -3635,7 +3925,7 @@ impl<'a> Renderer<'a> {
             Paint::None | Paint::ContextFill | Paint::ContextStroke => return,
             Paint::Color(c) => Source::Solid(solid(*c)),
             Paint::CurrentColor => Source::Solid(solid(style.color)),
-            Paint::Url(id, fallback) if self.ids.get(id).is_some_and(|&n| self.doc.element(n).is_some_and(|e| e.name == "pattern")) => {
+            Paint::Url(id, fallback) if self.id_node(id).is_some_and(|n| self.doc.element(n).is_some_and(|e| e.name == "pattern")) => {
                 match self.pattern(id, paint_ctm, paint_bbox) {
                     Some(tile) => Source::Pattern(tile),
                     // An empty, non-invertible or invalid pattern falls back to the fallback paint.
@@ -3784,15 +4074,15 @@ impl<'a> Renderer<'a> {
     /// contents come through `href` like gradients'.
     fn pattern(&mut self, id: &str, ctm: Transform, bbox: [f32; 4]) -> Option<Tile> {
         let mut chain = Vec::new();
-        let mut node = *self.ids.get(id)?;
+        let mut node = self.id_node(id)?;
         if self.in_text_context(node) {
             return None;
         }
         loop {
             chain.push(node);
             let href = attr(self.doc, node, "href").or(attr(self.doc, node, "xlink:href"));
-            match href.and_then(|h| h.trim().strip_prefix('#')).and_then(|h| self.ids.get(&decode_fragment(h))) {
-                Some(&next) if chain.len() < 32 && !chain.contains(&next) && !self.in_text_context(next) && self.doc.element(next).is_some_and(|e| e.name == "pattern") => node = next,
+            match href.and_then(|h| h.trim().strip_prefix('#')).and_then(|h| self.id_node(&decode_fragment(h))) {
+                Some(next) if chain.len() < 32 && !chain.contains(&next) && !self.in_text_context(next) && self.doc.element(next).is_some_and(|e| e.name == "pattern") => node = next,
                 _ => break,
             }
         }
@@ -3891,7 +4181,7 @@ impl<'a> Renderer<'a> {
     /// A `<linearGradient>` or `<radialGradient>`, following `href` for
     /// attributes and stops it does not have itself.
     fn gradient(&self, id: &str, current: Color) -> GradientResult {
-        let Some(&start_node) = self.ids.get(id) else { return GradientResult::Invalid };
+        let Some(start_node) = self.id_node(id) else { return GradientResult::Invalid };
         let (rw, rh) = self.viewports.last().copied().unwrap_or((100.0, 100.0));
         let cache_key = (start_node, [current.r, current.g, current.b, current.a], rw.to_bits(), rh.to_bits());
         if let Some(cached) = self.gradients.borrow().get(&cache_key) {
@@ -3906,8 +4196,8 @@ impl<'a> Renderer<'a> {
         loop {
             chain.push(node);
             let href = attr(self.doc, node, "href").or(attr(self.doc, node, "xlink:href"));
-            match href.and_then(|h| h.trim().strip_prefix('#')).and_then(|h| self.ids.get(&decode_fragment(h))) {
-                Some(&next) if chain.len() < 32 && !chain.contains(&next) && !self.in_text_context(next) && is_gradient(next) => node = next,
+            match href.and_then(|h| h.trim().strip_prefix('#')).and_then(|h| self.id_node(&decode_fragment(h))) {
+                Some(next) if chain.len() < 32 && !chain.contains(&next) && !self.in_text_context(next) && is_gradient(next) => node = next,
                 _ => break,
             }
         }
@@ -3998,7 +4288,7 @@ impl<'a> Renderer<'a> {
         if stops.is_empty() {
             return GradientResult::EmptyStops;
         }
-        let result = GradientResult::Ok(Gradient { linear, coords, bbox_units, transform, stops, spread, linear_rgb });
+        let result = GradientResult::Ok(std::rc::Rc::new(Gradient { linear, coords, bbox_units, transform, stops, spread, linear_rgb }));
         // Cache gradients that don't reference CSS custom properties (which
         // could vary per `<use>` host).
         let has_var = self.vars.is_some()
@@ -4014,7 +4304,7 @@ impl<'a> Renderer<'a> {
 
 #[derive(Clone)]
 enum GradientResult {
-    Ok(Gradient),
+    Ok(std::rc::Rc<Gradient>),
     EmptyStops,
     Invalid,
 }

@@ -523,6 +523,16 @@ pub(crate) fn inline_svg_fingerprint(dom: &slop_html::Document, root: NodeId) ->
 const MAX_SCALED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROUNDED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LAYER_CACHE_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LayerCacheKey {
+    items_ptr: usize,
+    items_len: usize,
+    w: usize,
+    h: usize,
+    scale_bits: u32,
+}
 
 #[derive(Default)]
 struct FilterScratch {
@@ -571,6 +581,13 @@ pub struct ScaledImages {
     scratch_layers: Vec<Vec<u32>>,
     /// Reusable scratch buffers for `apply_canvas_filter_chain` drop-shadow blur.
     filter_scratch: FilterScratch,
+    /// `LayoutResult::revision` for which `layer_cache` entries are valid.
+    layer_cache_rev: u64,
+    /// Cached premultiplied RGBA bitmaps of static filtered/clipped/opacity
+    /// `paint_transformed` layers so vertical/horizontal scroll frames skip
+    /// re-rendering and re-blurring unchanged cards.
+    layer_cache: HashMap<LayerCacheKey, (u64, Vec<u32>)>,
+    layer_cache_bytes: usize,
 }
 
 #[inline(always)]
@@ -900,12 +917,34 @@ impl ScaledImages {
         self.rounded_bytes = 0;
         self.masks.clear();
         self.masks_bytes = 0;
+        self.layer_cache.clear();
+        self.layer_cache_bytes = 0;
+        self.layer_cache_rev = 0;
         self.placed.clear();
     }
 
     /// Total cached RGBA + coverage bytes held by this painter cache.
     pub fn total_bytes(&self) -> usize {
-        self.cache_bytes + self.rounded_bytes + self.masks_bytes
+        self.cache_bytes + self.rounded_bytes + self.masks_bytes + self.layer_cache_bytes
+    }
+
+    fn sync_layout_revision(&mut self, rev: u64) {
+        if self.layer_cache_rev != rev {
+            if !self.layer_cache.is_empty() {
+                self.layer_cache.clear();
+                self.layer_cache_bytes = 0;
+            }
+            self.layer_cache_rev = rev;
+        }
+    }
+
+    fn evict_layer_cache(&mut self, incoming: usize) {
+        while (self.layer_cache_bytes + incoming > MAX_LAYER_CACHE_BYTES || self.layer_cache.len() >= 256) && !self.layer_cache.is_empty() {
+            let Some(oldest) = self.layer_cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) else { break };
+            if let Some((_, buf)) = self.layer_cache.remove(&oldest) {
+                self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(buf.len() * 4);
+            }
+        }
     }
 
     #[inline]
@@ -1275,6 +1314,7 @@ pub fn paint_viewport(
 ) {
     // Nothing may paint over the toolbar.
     let content: Clip = (0, top, canvas.width as i32, canvas.height as i32 - top);
+    scaled.sync_layout_revision(page.revision);
     scaled.backdrop_over_holes.clear();
     if canvas.limit() == (0, 0, canvas.width as i32, canvas.height as i32) {
         // A whole paint: record where pictures show afresh.
@@ -4404,6 +4444,82 @@ fn composite_pixel(dst: &mut u32, sr: f32, sg: f32, sb: f32, sa: f32, mode: slop
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Returns `true` iff every item inside a transformed/filtered layer is
+/// purely static for the lifetime of the current `LayoutResult::revision`
+/// (no images, SVGs, backdrops, scroll/sticky/fixed dependencies, or masks).
+fn is_static_layer_items(items: &[DisplayItem]) -> bool {
+    for item in items {
+        match item {
+            DisplayItem::Rect { .. }
+            | DisplayItem::RoundRect { .. }
+            | DisplayItem::Shadow { .. }
+            | DisplayItem::Border { .. }
+            | DisplayItem::GapRule { .. }
+            | DisplayItem::Text { .. }
+            | DisplayItem::Gradient { .. }
+            | DisplayItem::PushClip { .. }
+            | DisplayItem::PopClip
+            | DisplayItem::PopTransform
+            | DisplayItem::LayerContent
+            | DisplayItem::PopLayer => {}
+            DisplayItem::PushTransform(tr) => {
+                if tr.mask.is_some()
+                    || tr.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })))
+                {
+                    return false;
+                }
+            }
+            DisplayItem::PushLayer { transform, .. } => {
+                if let Some(tr) = transform {
+                    if tr.mask.is_some()
+                        || tr.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })))
+                    {
+                        return false;
+                    }
+                }
+            }
+            DisplayItem::Backgrounds { items: inner, mask, .. } => {
+                if mask.is_some() || !is_static_layer_items(inner) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Blit a premultiplied `VIDEO_HOLE`-transparent layer directly onto `canvas`
+/// with integer SrcOver compositing (no extra opacity/mask modulation).
+#[inline]
+fn blit_premul_identity(canvas: &mut Canvas, pixels: &[u32], w: usize, bx0: i32, bx1: i32, by0: i32, by1: i32, du: i32, dv: i32) {
+    let cw_px = canvas.width;
+    let u0 = (bx0 + du) as usize;
+    let u1 = (bx1 + du) as usize;
+    for py in by0..by1 {
+        let v = (py + dv) as usize;
+        let src_row = &pixels[v * w + u0..v * w + u1];
+        let dst_row = &mut canvas.pixels[py as usize * cw_px + bx0 as usize..py as usize * cw_px + bx1 as usize];
+        for (&p, dst) in src_row.iter().zip(dst_row.iter_mut()) {
+            if p == VIDEO_HOLE {
+                continue;
+            }
+            let s_inv = p >> 24;
+            if s_inv == 0 {
+                *dst = p;
+                continue;
+            }
+            let d = *dst;
+            let d_inv = d >> 24;
+            let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
+            let r = (((p >> 16) & 0xff) + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
+            let g = (((p >> 8) & 0xff) + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
+            let b = ((p & 0xff) + div255_u32((d & 0xff) * s_inv)).min(255);
+            *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[DisplayItem], t: &slop_layout::Transform, images: &PageImages, scaled: &mut ScaledImages, scroll_x: f32, scroll_y: f32, scale: f32, top: f32, clip: Clip) {
     if !has_drawable_items(items) {
         return;
@@ -4594,6 +4710,51 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
     }
 
     let own_backdrop_idx = own_backdrop_index(items, own_bounds);
+    let identity_blit = !has_blur
+        && (m_a - 1.0).abs() < 1e-6
+        && m_b.abs() < 1e-6
+        && m_c.abs() < 1e-6
+        && (m_d - 1.0).abs() < 1e-6
+        && t.blend_mode == slop_style::BlendMode::Normal;
+    let has_svg_filter = t.filter.as_deref().is_some_and(|ops| ops.iter().any(|o| matches!(o, slop_style::FilterOp::SvgFilter { .. })));
+    let cache_key = if identity_blit
+        && scaled.in_layer == 0
+        && scaled.layer_cache_rev != 0
+        && own_backdrop_idx.is_none()
+        && t.mask.is_none()
+        && !has_svg_filter
+        && w * h <= 512 * 512
+        && (has_filter_ops || t.clip_polygon.is_some() || group_opacity < 0.999)
+        && is_static_layer_items(items)
+    {
+        Some(LayerCacheKey {
+            items_ptr: items.as_ptr() as usize,
+            items_len: items.len(),
+            w,
+            h,
+            scale_bits: scale.to_bits(),
+        })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key {
+        if scaled.layer_cache.contains_key(&key) {
+            let tick = scaled.next_tick();
+            if let Some((t_slot, pixels)) = scaled.layer_cache.get_mut(&key) {
+                *t_slot = tick;
+                let du = (0.5 - (sx0 + tx_dev)).floor() as i32;
+                let dv = (0.5 - (sy0 + ty_dev)).floor() as i32;
+                let bx0 = x0.max(-du);
+                let bx1 = x1.min(w as i32 - du);
+                let by0 = y0.max(-dv);
+                let by1 = y1.min(h as i32 - dv);
+                if bx0 < bx1 && by0 < by1 {
+                    blit_premul_identity(canvas, pixels, w, bx0, bx1, by0, by1, du, dv);
+                }
+            }
+            return;
+        }
+    }
     let can_paint_in_place = own_backdrop_idx.is_none()
         && !items.iter().any(|i| matches!(i, DisplayItem::PushSticky { .. } | DisplayItem::PushFixed));
     let shifted: Vec<DisplayItem>;
@@ -4703,12 +4864,6 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             }
         })
     });
-    let identity_blit = !has_blur
-        && (m_a - 1.0).abs() < 1e-6
-        && m_b.abs() < 1e-6
-        && m_c.abs() < 1e-6
-        && (m_d - 1.0).abs() < 1e-6
-        && t.blend_mode == slop_style::BlendMode::Normal;
     if identity_blit {
         // For identity 2D matrix, `floor(px + 0.5 - (sx0 + tx_dev)) == px + du`
         // for every integer `px`: direct integer premultiplied SrcOver blit.
@@ -4718,32 +4873,62 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
         let bx1 = x1.min(w as i32 - du);
         let by0 = y0.max(-dv);
         let by1 = y1.min(h as i32 - dv);
-        if bx0 < bx1 && by0 < by1 {
-            let cw_px = canvas.width;
-            let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-            if clip_cov.is_none() && mask_cov.is_none() && group_opacity >= 0.999 {
-                for py in by0..by1 {
-                    let v = (py + dv) as usize;
-                    let src_row = &layer.pixels[v * w + (bx0 + du) as usize..v * w + (bx1 + du) as usize];
-                    let dst_row = &mut canvas.pixels[py as usize * cw_px + bx0 as usize..py as usize * cw_px + bx1 as usize];
-                    for (&p, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-                        if p == VIDEO_HOLE {
+        let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        if let Some(key) = cache_key {
+            // Bake opacity and clip-path coverage directly into `layer.pixels`
+            // so subsequent scroll frames blit with zero per-pixel mask math.
+            if clip_cov.is_some() || op_u8 < 255 {
+                let clip_slice = clip_cov.as_deref();
+                for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
+                    let p = *p_ref;
+                    if p == VIDEO_HOLE {
+                        continue;
+                    }
+                    let mut cov_u8 = op_u8;
+                    if let Some(cs) = clip_slice {
+                        let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                        if c == 0 {
+                            *p_ref = VIDEO_HOLE;
                             continue;
                         }
-                        let s_inv = p >> 24;
-                        if s_inv == 0 {
-                            *dst = p;
-                            continue;
+                        if c < 255 {
+                            cov_u8 = div255_u32(cov_u8 * c);
                         }
-                        let d = *dst;
-                        let d_inv = d >> 24;
-                        let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
-                        let r = (((p >> 16) & 0xff) + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
-                        let g = (((p >> 8) & 0xff) + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
-                        let b = ((p & 0xff) + div255_u32((d & 0xff) * s_inv)).min(255);
-                        *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    if cov_u8 == 0 {
+                        *p_ref = VIDEO_HOLE;
+                        continue;
+                    }
+                    if cov_u8 < 255 {
+                        let sa = div255_u32((255 - (p >> 24)) * cov_u8);
+                        if sa == 0 {
+                            *p_ref = VIDEO_HOLE;
+                        } else {
+                            let s_inv = 255 - sa;
+                            let sr = div255_u32(((p >> 16) & 0xff) * cov_u8);
+                            let sg = div255_u32(((p >> 8) & 0xff) * cov_u8);
+                            let sb = div255_u32((p & 0xff) * cov_u8);
+                            *p_ref = (s_inv << 24) | (sr << 16) | (sg << 8) | sb;
+                        }
                     }
                 }
+            }
+            if bx0 < bx1 && by0 < by1 {
+                blit_premul_identity(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv);
+            }
+            let bytes = layer.pixels.len() * 4;
+            scaled.evict_layer_cache(bytes);
+            let tick = scaled.next_tick();
+            if let Some((_, old)) = scaled.layer_cache.insert(key, (tick, layer.pixels)) {
+                scaled.layer_cache_bytes = scaled.layer_cache_bytes.saturating_sub(old.len() * 4);
+            }
+            scaled.layer_cache_bytes += bytes;
+            return;
+        }
+        if bx0 < bx1 && by0 < by1 {
+            let cw_px = canvas.width;
+            if clip_cov.is_none() && mask_cov.is_none() && group_opacity >= 0.999 {
+                blit_premul_identity(canvas, &layer.pixels, w, bx0, bx1, by0, by1, du, dv);
             } else if clip_cov.is_none() && mask_cov.is_none() {
                 if op_u8 > 0 {
                     for py in by0..by1 {
@@ -7415,5 +7600,61 @@ mod video_hole_tests {
         // Pure-translated green rect moved from (150, 20)..(180, 40) by (+12, +18) -> (162, 38)..(192, 58).
         assert_eq!(canvas.pixels[48 * 300 + 175], 0x00aa00);
         assert_eq!(canvas.pixels[25 * 300 + 155], 0xffffff);
+    }
+
+    #[test]
+    fn static_filtered_layer_cache_matches_uncached_across_scroll() {
+        let html = r#"<!doctype html><style>
+            body { margin: 0; background: #0d1117; }
+            .card {
+                width: 140px; height: 80px; margin: 20px; border-radius: 12px;
+                background: linear-gradient(135deg, #1e293b, #0f172a);
+                box-shadow: 0 6px 16px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.15);
+                filter: drop-shadow(0 4px 8px rgba(56,189,248,0.35));
+                overflow: hidden;
+            }
+            .badge {
+                width: 30px; height: 30px; margin: 8px;
+                background: #38bdf8;
+                clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+                opacity: 0.85;
+            }
+        </style><div class="card"><div class="badge"></div></div>"#;
+        let dom = slop_html::parse(html);
+        let author: Vec<slop_style::AuthorSheet> = dom
+            .descendants(slop_html::Document::ROOT)
+            .filter(|&n| dom.element(n).is_some_and(|e| e.is_html("style")))
+            .map(|n| slop_style::AuthorSheet {
+                sheet: std::sync::Arc::new(slop_css::parse_stylesheet(&dom.text_content(n))),
+                media: None,
+                scope: None,
+                owner_parent: None,
+            })
+            .collect();
+        let styles = slop_style::style_document(&dom, &author, &slop_css::MediaEnv { width: 300.0, height: 200.0, device_pixel_ratio: 1.0 });
+        let mut fonts = FontLibrary::new();
+        let mut layout = slop_layout::layout(&dom, &styles, &mut fonts, 300.0);
+        let images = PageImages::default();
+
+        // Paint at scroll_y = 0 (populates cache) and scroll_y = 15 (cache hit).
+        let mut cached_scaled = ScaledImages::default();
+        let mut c0 = Canvas::new(300, 200);
+        paint_viewport(&mut c0, &mut fonts, &layout, &images, &mut cached_scaled, 0.0, 1.0, 0);
+        assert!(!cached_scaled.layer_cache.is_empty(), "expected filtered card layer to be cached");
+
+        let mut c_hit = Canvas::new(300, 200);
+        paint_viewport(&mut c_hit, &mut fonts, &layout, &images, &mut cached_scaled, 15.0, 1.0, 0);
+
+        // Fresh uncached ScaledImages at scroll_y = 15 must be bit-for-bit identical.
+        let mut c_ref = Canvas::new(300, 200);
+        let mut fresh_scaled = ScaledImages::default();
+        paint_viewport(&mut c_ref, &mut fonts, &layout, &images, &mut fresh_scaled, 15.0, 1.0, 0);
+        assert_eq!(c_hit.pixels, c_ref.pixels, "cached filtered layer must match uncached paint bit-for-bit");
+
+        // Bumping layout.revision must invalidate the layer cache cleanly.
+        layout.revision = layout.revision.wrapping_add(1);
+        let mut c_after = Canvas::new(300, 200);
+        paint_viewport(&mut c_after, &mut fonts, &layout, &images, &mut cached_scaled, 15.0, 1.0, 0);
+        assert_eq!(c_after.pixels, c_ref.pixels);
     }
 }

@@ -355,7 +355,7 @@ impl Renderer<'_> {
             return None;
         }
         if v.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
-            return Some(match url_id(v).and_then(|id| self.ids.get(&id).copied()) {
+            return Some(match url_id(v).and_then(|id| self.id_node(&id)) {
                 Some(n) if self.doc.element(n).is_some_and(|e| e.name.eq_ignore_ascii_case("filter")) => Filter::Element(n),
                 _ => Filter::Broken,
             });

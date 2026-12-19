@@ -700,19 +700,35 @@ fn upright_counter_matrix(wm: u8, scale_x: f32) -> [f32; 4] {
     }
 }
 
+/// Fast-path eligibility for ASCII text in `pieces()` and `inline_intrinsic_for()`:
+/// covers `normal`, `nowrap`, `pre-wrap`, and `pre` with normal/break-word wrapping
+/// (excluding tabs/CR/FF in preserved modes, `|`, control chars, and non-ASCII).
 #[inline]
-fn is_simple_ascii_text(text: &str, style: &ComputedStyle) -> bool {
-    style.white_space == slop_style::WhiteSpace::Normal
-        && style.text_transform == TextTransform::None
-        && style.text_transform_flags == 0
-        && !style.line_break_anywhere
-        && style.word_break == 0
-        && style.hanging_punctuation == 0
-        && !(is_vertical_typographic(style.writing_mode)
+fn is_fast_ascii_pieces(text: &str, style: &ComputedStyle) -> bool {
+    let ws = style.white_space;
+    if !matches!(
+        ws,
+        slop_style::WhiteSpace::Normal
+            | slop_style::WhiteSpace::Nowrap
+            | slop_style::WhiteSpace::PreWrap
+            | slop_style::WhiteSpace::Pre
+    ) || style.text_transform != TextTransform::None
+        || style.text_transform_flags != 0
+        || style.line_break_anywhere
+        || !matches!(style.word_break, 0 | 3)
+        || style.hanging_punctuation != 0
+        || (is_vertical_typographic(style.writing_mode)
             && (style.text_orientation == slop_style::TextOrientation::Upright || style.text_combine_upright))
-        && text
-            .bytes()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x21..=0x7e) && b != b'-' && b != b'|')
+    {
+        return false;
+    }
+    if ws.collapses_spaces() {
+        text.bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x21..=0x7e) && b != b'|')
+    } else {
+        text.bytes()
+            .all(|b| matches!(b, b' ' | b'\n' | 0x21..=0x7e) && b != b'|')
+    }
 }
 
 /// Like [`is_simple_ascii_text`] but also permits ASCII hyphens (`'-'`), which
@@ -723,7 +739,7 @@ fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool 
         && style.text_transform == TextTransform::None
         && style.text_transform_flags == 0
         && !style.line_break_anywhere
-        && style.word_break == 0
+        && matches!(style.word_break, 0 | 3)
         && style.hanging_punctuation == 0
         && !(is_vertical_typographic(style.writing_mode)
             && (style.text_orientation == slop_style::TextOrientation::Upright || style.text_combine_upright))
@@ -736,7 +752,7 @@ impl<'b> Engine<'_, 'b> {
     /// White-space processing: split items into words, spaces and boxes.
     /// `cw` is the available width, or `None` when measuring intrinsic sizes.
     pub(crate) fn pieces(&mut self, items: &'b [Item], cw: Option<f32>) -> Vec<Piece<'b>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(items.len().saturating_mul(2));
         let mut after_space = true; // collapses leading spaces of the block
         let mut at_word_start = true; // tracks word boundaries across inline items for `capitalize`
         for item in items {
@@ -866,44 +882,79 @@ impl<'b> Engine<'_, 'b> {
                         }
                         continue;
                     }
-                    if is_simple_ascii_text_with_hyphens(text, style) {
+                    if is_fast_ascii_pieces(text, style) {
                         update_word_start(text, &mut at_word_start);
+                        let ws = style.white_space;
                         let spacing = effective_letter_spacing(style);
                         let word_spacing = effective_word_spacing(style);
                         let space_width = self.advance(font, ' ', size) + word_spacing;
+                        let wraps = ws.wraps();
                         let bytes = text.as_bytes();
                         let len = bytes.len();
                         let mut i = 0;
-                        while i < len {
-                            let b = bytes[i];
-                            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                                if !after_space {
-                                    out.push(Piece::Space { style: style.clone(), width: space_width, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: true });
-                                    after_space = true;
-                                }
-                                i += 1;
-                                while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                                    i += 1;
-                                }
-                            } else {
-                                let start = i;
-                                let mut hyphen_break = false;
-                                i += 1;
-                                while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                                    if bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
-                                        hyphen_break = true;
-                                        break;
+                        if ws.collapses_spaces() {
+                            while i < len {
+                                let b = bytes[i];
+                                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                    if !after_space {
+                                        out.push(Piece::Space { style: style.clone(), width: space_width, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: true });
+                                        after_space = true;
                                     }
                                     i += 1;
+                                    while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                        i += 1;
+                                    }
+                                } else {
+                                    let start = i;
+                                    let mut hyphen_break = false;
+                                    i += 1;
+                                    while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                        if wraps && bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                            hyphen_break = true;
+                                            break;
+                                        }
+                                        i += 1;
+                                    }
+                                    let word = &text[start..i];
+                                    let ls = if spacing != 0.0 && word.len() > 1 { spacing * (word.len() - 1) as f32 } else { 0.0 };
+                                    let width = self.measure_styled(font, word, style) + ls;
+                                    out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
+                                    if hyphen_break {
+                                        out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
+                                    }
+                                    after_space = false;
                                 }
-                                let word = &text[start..i];
-                                let ls = if spacing != 0.0 && word.len() > 1 { spacing * (word.len() - 1) as f32 } else { 0.0 };
-                                let width = self.measure_styled(font, word, style) + ls;
-                                out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
-                                if hyphen_break {
-                                    out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
+                            }
+                        } else {
+                            while i < len {
+                                let b = bytes[i];
+                                if b == b'\n' {
+                                    out.push(Piece::Break(slop_style::Clear::None));
+                                    after_space = true;
+                                    i += 1;
+                                } else if b == b' ' {
+                                    out.push(Piece::Space { style: style.clone(), width: space_width, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: true });
+                                    i += 1;
+                                } else {
+                                    let start = i;
+                                    let mut hyphen_break = false;
+                                    i += 1;
+                                    while i < len && bytes[i] != b' ' && bytes[i] != b'\n' {
+                                        if wraps && bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                            hyphen_break = true;
+                                            break;
+                                        }
+                                        i += 1;
+                                    }
+                                    let word = &text[start..i];
+                                    let ls = if spacing != 0.0 && word.len() > 1 { spacing * (word.len() - 1) as f32 } else { 0.0 };
+                                    let width = self.measure_styled(font, word, style) + ls;
+                                    out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
+                                    if hyphen_break {
+                                        out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
+                                    }
+                                    after_space = false;
                                 }
-                                after_space = false;
                             }
                         }
                         continue;
@@ -1212,7 +1263,7 @@ impl<'b> Engine<'_, 'b> {
                                     i += 1;
                                 }
                                 let w = self.measure(font, &text[start..i], size);
-                                if w > cw + 0.01 && style.overflow_wrap > 0 {
+                                if w > cw + 0.01 && (style.overflow_wrap > 0 || style.word_break == 3) {
                                     ok = false;
                                     break;
                                 }
@@ -1345,7 +1396,7 @@ impl<'b> Engine<'_, 'b> {
         let indent_px = block.text_indent.resolve(cw);
         let mut st = Lines {
             y: cy,
-            line: Vec::new(),
+            line: Vec::with_capacity(pieces.len().min(64)),
             x: if block.text_indent_hanging { 0.0 } else { indent_px },
             pending: None,
             band: self.band(cy, strut_h, cx, cw),
@@ -1381,7 +1432,9 @@ impl<'b> Engine<'_, 'b> {
             ls_before_heap.resize(n_pieces, 0.0);
             &mut ls_before_heap
         };
-        {
+        let has_any_ls = block_ls != 0.0
+            || pieces.iter().any(|p| matches!(p, Piece::Open(_, style, _) if effective_letter_spacing(style) != 0.0));
+        if has_any_ls {
             let mut stack: Vec<(u32, f32)> = Vec::new();
             let mut has_prev = false;
             let mut min_depth = 0usize;
@@ -1452,7 +1505,8 @@ impl<'b> Engine<'_, 'b> {
             glued_hang_heap.resize(n_pieces, 0.0);
             &mut glued_hang_heap
         };
-        let mut shy_after: Vec<(f32, f32)> = vec![(0.0, 0.0); n_pieces];
+        let has_shy = pieces.iter().any(|p| matches!(p, Piece::Space { hyphen: true, .. }));
+        let mut shy_after: Vec<(f32, f32)> = if has_shy { vec![(0.0, 0.0); n_pieces] } else { Vec::new() };
         let mut run = 0.0f32;
         let mut next_char_ls = 0.0f32;
         let mut end_hang = 0.0f32;
@@ -1540,7 +1594,9 @@ impl<'b> Engine<'_, 'b> {
             }
             glued[i] = run;
             glued_end_hang[i] = end_hang;
-            shy_after[i] = next_shy;
+            if has_shy {
+                shy_after[i] = next_shy;
+            }
         }
 
         let insert_ls = |st: &mut Lines<'b>, gap: f32, level: u8| {
@@ -1899,7 +1955,7 @@ impl<'b> Engine<'_, 'b> {
                         st.band = (nl, (nr - nl).max(0.0));
                     }
                     let had_pending = st.pending.is_some();
-                    let (next_shy_w, next_shy_run) = shy_after[idx];
+                    let (next_shy_w, next_shy_run) = if has_shy { shy_after[idx] } else { (0.0, 0.0) };
                     let base_end = st.x + pending_ls + space_w + piece_ls + eff_run_w;
                     let shy_overflow = next_shy_w > 0.0
                         && base_end + next_shy_run > st.band.1 + 0.01
@@ -4429,55 +4485,150 @@ impl<'b> Engine<'_, 'b> {
             .map_or(0.0, |b| b.text_indent.resolve(0.0).max(0.0));
         let indent_hanging = block.is_some_and(|b| b.text_indent_hanging);
         let indent_each_line = block.is_some_and(|b| b.text_indent_each_line);
-        // Fast path for plain ASCII normal-whitespace text runs: avoids
-        // building a temporary `Vec<Piece>` and cloning `Rc<ComputedStyle>`.
+        // Fast path for plain ASCII text runs (`normal`, `nowrap`, `pre-wrap`,
+        // `pre`, including hyphens and `word-break: break-word` / `overflow-wrap:
+        // anywhere`): avoids building a temporary `Vec<Piece>` and cloning
+        // `Rc<ComputedStyle>`.
         if indent == 0.0
             && items.iter().all(|it| match it {
-                Item::Text { text, style, .. } => style.overflow_wrap != 2 && is_simple_ascii_text(text, style),
-                Item::Open(..) | Item::Close(_) | Item::FirstLine(_) | Item::Abs(_) => true,
+                Item::Text { text, style, .. } => {
+                    effective_letter_spacing(style) == 0.0
+                        && effective_word_spacing(style) == 0.0
+                        && !is_vertical_typographic(style.writing_mode)
+                        && is_fast_ascii_pieces(text, style)
+                }
+                Item::Open(_, st, _) => effective_letter_spacing(st) == 0.0,
+                Item::Close(_) | Item::FirstLine(_) | Item::Abs(_) => true,
                 _ => false,
             })
         {
             let mut min = 0.0f32;
+            let mut max = 0.0f32;
             let (mut run, mut line) = (0.0f32, 0.0f32);
-            let mut pending = 0.0f32;
+            let (mut pending, mut pending_glued) = (0.0f32, 0.0f32);
             let mut after_space = true;
             for it in items {
                 let Item::Text { text, style, .. } = it else { continue };
+                let ws = style.white_space;
+                let wraps = ws.wraps();
+                let break_chars = wraps && (style.overflow_wrap == 2 || style.word_break == 3);
                 let font = self.font(style);
                 let size = style.font_size;
                 let space_width = self.advance(font, ' ', size);
                 let bytes = text.as_bytes();
                 let len = bytes.len();
                 let mut i = 0;
-                while i < len {
-                    let b = bytes[i];
-                    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-                        if !after_space {
-                            pending += space_width;
+                if ws.collapses_spaces() {
+                    while i < len {
+                        let b = bytes[i];
+                        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                            if !after_space {
+                                pending += space_width;
+                                if wraps {
+                                    min = min.max(run);
+                                    run = 0.0;
+                                    pending_glued = 0.0;
+                                } else {
+                                    pending_glued += space_width;
+                                }
+                                after_space = true;
+                            }
+                            i += 1;
+                            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                i += 1;
+                            }
+                        } else {
+                            let start = i;
+                            let mut hyphen_break = false;
+                            i += 1;
+                            while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                                if wraps && bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                    hyphen_break = true;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            let word = &text[start..i];
+                            let w = self.measure_styled(font, word, style);
+                            line += pending + w;
+                            run += pending_glued;
+                            pending = 0.0;
+                            pending_glued = 0.0;
+                            if break_chars {
+                                min = min.max(run);
+                                for &cb in &bytes[start..i] {
+                                    let cw_u = self.advance(font, cb as char, size);
+                                    min = min.max(cw_u);
+                                }
+                                run = 0.0;
+                            } else {
+                                run += w;
+                                if hyphen_break {
+                                    min = min.max(run);
+                                    run = 0.0;
+                                }
+                            }
+                            after_space = false;
+                        }
+                    }
+                } else {
+                    while i < len {
+                        let b = bytes[i];
+                        if b == b'\n' {
+                            pending = 0.0;
+                            pending_glued = 0.0;
                             min = min.max(run);
+                            max = max.max(line);
                             run = 0.0;
+                            line = 0.0;
                             after_space = true;
-                        }
-                        i += 1;
-                        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
                             i += 1;
-                        }
-                    } else {
-                        let start = i;
-                        i += 1;
-                        while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                        } else if b == b' ' {
+                            line += space_width;
+                            if wraps {
+                                min = min.max(run);
+                                run = 0.0;
+                            } else {
+                                run += space_width;
+                            }
                             i += 1;
+                        } else {
+                            let start = i;
+                            let mut hyphen_break = false;
+                            i += 1;
+                            while i < len && bytes[i] != b' ' && bytes[i] != b'\n' {
+                                if wraps && bytes[i - 1] == b'-' && bytes[i].is_ascii_alphabetic() {
+                                    hyphen_break = true;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            let word = &text[start..i];
+                            let w = self.measure_styled(font, word, style);
+                            line += pending + w;
+                            run += pending_glued;
+                            pending = 0.0;
+                            pending_glued = 0.0;
+                            if break_chars {
+                                min = min.max(run);
+                                for &cb in &bytes[start..i] {
+                                    let cw_u = self.advance(font, cb as char, size);
+                                    min = min.max(cw_u);
+                                }
+                                run = 0.0;
+                            } else {
+                                run += w;
+                                if hyphen_break {
+                                    min = min.max(run);
+                                    run = 0.0;
+                                }
+                            }
+                            after_space = false;
                         }
-                        let w = self.measure(font, &text[start..i], size);
-                        line += pending + w;
-                        pending = 0.0;
-                        run += w;
-                        after_space = false;
                     }
                 }
             }
-            return (min.max(run), line);
+            return (min.max(run), max.max(line));
         }
         let pieces = self.pieces(items, None);
         // Infer block-level `letter-spacing` from any top-level text piece.
@@ -4737,7 +4888,7 @@ impl<'b> Engine<'_, 'b> {
         };
         let needed = base != Some(0)
             || pieces.iter().any(|p| match p {
-                Piece::Word { text, .. } => bidi::needs_bidi(text.chars()),
+                Piece::Word { text, .. } => !text.is_ascii() && bidi::needs_bidi(text.chars()),
                 Piece::Bidi(_) => true,
                 _ => false,
             });

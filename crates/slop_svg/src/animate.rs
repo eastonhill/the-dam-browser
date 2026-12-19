@@ -150,8 +150,8 @@ fn shorthand(item: &str) -> Animation {
 
 /// The properties finished CSS animations leave on an element, from its
 /// specified `animation*` values.
-pub(crate) fn css_end_values(spec: &HashMap<&'static str, String>, keyframes: &Keyframes) -> Vec<(&'static str, String)> {
-    if keyframes.is_empty() || !spec.keys().any(|k| k.starts_with("animation")) {
+pub(crate) fn css_end_values(spec: &crate::Spec<'_>, keyframes: &Keyframes) -> Vec<(&'static str, String)> {
+    if keyframes.is_empty() || !spec.has_animation() {
         return Vec::new();
     }
     let mut list: Vec<Animation> = spec.get("animation").map(|v| commas(v).into_iter().map(shorthand).collect()).unwrap_or_default();

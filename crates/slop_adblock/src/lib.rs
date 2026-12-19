@@ -453,6 +453,72 @@ impl Engine {
         selectors.dedup();
         Hidden { selectors: selectors.into_iter().map(str::to_string).collect() }
     }
+
+    /// Like [`Self::hidden_selectors`], but takes the page's unique element IDs
+    /// (without `#`) and class names (without `.`) directly so it looks up
+    /// O(|page names|) entries in `hide_by_name` instead of scanning all
+    /// ~30,000 generic EasyList cosmetic rules.
+    pub fn hidden_selectors_for<'a>(
+        &self,
+        url: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+        classes: impl IntoIterator<Item = &'a str>,
+    ) -> Hidden {
+        let url = lower(url);
+        let host_span = pattern::host_span(&url);
+        let host = &url[host_span.0..host_span.1];
+        let mut generic = true;
+        for (rule, generic_only) in &self.allow_hiding {
+            if rule.domains.as_ref().is_none_or(|d| d.matches(host)) && rule.pattern.matches(&url, host_span) {
+                if !generic_only {
+                    return Hidden::default();
+                }
+                generic = false;
+            }
+        }
+        let mut unhidden: Vec<&str> = self.unhide.get("").into_iter().flatten().map(|s| &**s).collect();
+        let mut selectors: Vec<&str> = Vec::new();
+        for name in host_and_parents(host) {
+            unhidden.extend(self.unhide.get(name).into_iter().flatten().map(|s| &**s));
+            for rule in self.hide_by_host.get(name).into_iter().flatten() {
+                if rule.domains.matches(host) {
+                    selectors.push(&rule.selector);
+                }
+            }
+        }
+        if generic {
+            selectors.extend(self.hide_except.iter().filter(|r| r.domains.matches(host)).map(|r| &*r.selector));
+            selectors.extend(self.hide_always.iter().map(|s| &**s));
+            if !self.hide_by_name.is_empty() {
+                let mut key = String::with_capacity(64);
+                for id in ids {
+                    key.clear();
+                    key.push('#');
+                    key.push_str(id);
+                    if let Some(list) = self.hide_by_name.get(key.as_str()) {
+                        selectors.extend(list.iter().map(|s| &**s));
+                    }
+                }
+                for class in classes {
+                    key.clear();
+                    key.push('.');
+                    key.push_str(class);
+                    if let Some(list) = self.hide_by_name.get(key.as_str()) {
+                        selectors.extend(list.iter().map(|s| &**s));
+                    }
+                }
+            }
+        }
+        if unhidden.len() > 8 {
+            let unhidden_set: std::collections::HashSet<&str> = unhidden.into_iter().collect();
+            selectors.retain(|s| !unhidden_set.contains(s));
+        } else if !unhidden.is_empty() {
+            selectors.retain(|s| !unhidden.contains(s));
+        }
+        selectors.sort_unstable();
+        selectors.dedup();
+        Hidden { selectors: selectors.into_iter().map(str::to_string).collect() }
+    }
 }
 
 /// `host`, then each name above it that still has a dot (`a.b.c`, `b.c`).
@@ -533,4 +599,38 @@ fn selector_name(selector: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_selectors_for_matches_hidden_selectors() {
+        let rules = "\
+##.ad-banner
+###sponsored-box
+##.promo-card > .inner
+example.com##.site-specific
+example.com#@#.ad-banner
+##.always-hidden:not(.keep)
+~other.org##.except-other
+";
+        let mut engine = Engine::new();
+        engine.add_list(rules);
+        let ids = ["sponsored-box", "header", "main"];
+        let classes = ["ad-banner", "promo-card", "article"];
+        let mut names = std::collections::HashSet::new();
+        for id in ids {
+            names.insert(format!("#{id}"));
+        }
+        for c in classes {
+            names.insert(format!(".{c}"));
+        }
+        for url in ["https://example.com/news", "https://news.ycombinator.com/", "https://other.org/"] {
+            let expected = engine.hidden_selectors(url, &|n| names.contains(n));
+            let actual = engine.hidden_selectors_for(url, ids.iter().copied(), classes.iter().copied());
+            assert_eq!(actual.selectors, expected.selectors, "mismatch for {url}");
+        }
+    }
 }

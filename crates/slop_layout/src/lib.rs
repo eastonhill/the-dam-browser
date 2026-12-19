@@ -671,6 +671,17 @@ pub struct LayoutResult {
     /// functions, `position-area` and position options resolved (CSS
     /// Anchor Positioning 1), for `getComputedStyle`.
     pub anchored: HashMap<NodeId, std::rc::Rc<slop_style::ComputedStyle>>,
+    /// Monotonic revision bumped on every fresh layout and every in-place
+    /// paint-only mutation, so painters can safely cache static layer bitmaps
+    /// across scroll frames without ABA hazards.
+    pub revision: u64,
+}
+
+static NEXT_LAYOUT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_layout_revision() -> u64 {
+    NEXT_LAYOUT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A laid-out grid's tracks along both axes, implicit ones included.
@@ -2054,6 +2065,9 @@ impl LayoutResult {
                 _ => {}
             }
         }
+        if any_item_changed {
+            self.revision = next_layout_revision();
+        }
         if new_locals.is_empty() {
             return Ok(PaintUpdateDamage {
                 mutated_nodes,
@@ -2729,7 +2743,7 @@ fn layout_once(doc: &Document, styles: &StyleMap, fonts: &mut FontLibrary, viewp
         &engine.boxes,
     );
     engine.text.release();
-    LayoutResult { items, links: page_links, boxes: engine.boxes, fixed_links, fixed_boxes, height, background, transparent, styles: None, sticky, scrollers: engine.scrollers, baked_scroll: engine.baked_scroll, inner_stickies: engine.inner_stickies, overflow_y: engine.overflow_y, overflow_x: engine.overflow_x, width, scroll_x, grid_tracks: engine.grid_tracks, grid_areas: engine.grid_areas, anchored: engine.adjusted_styles }
+    LayoutResult { items, links: page_links, boxes: engine.boxes, fixed_links, fixed_boxes, height, background, transparent, styles: None, sticky, scrollers: engine.scrollers, baked_scroll: engine.baked_scroll, inner_stickies: engine.inner_stickies, overflow_y: engine.overflow_y, overflow_x: engine.overflow_x, width, scroll_x, grid_tracks: engine.grid_tracks, grid_areas: engine.grid_areas, anchored: engine.adjusted_styles, revision: next_layout_revision() }
 }
 
 /// Physical scrollable edge bitflags (`slop_style::container::EDGE_*`) for a

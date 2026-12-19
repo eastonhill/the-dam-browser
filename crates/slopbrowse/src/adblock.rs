@@ -255,30 +255,20 @@ pub fn hiding_css(dom: &slop_html::Document, url: &Url) -> String {
         return String::new();
     }
     // The classes and ids the page has: generic rules for others are left out.
-    let mut names: HashSet<String> = HashSet::new();
-    let mut buf = String::with_capacity(64);
+    let mut ids: HashSet<&str> = HashSet::new();
+    let mut classes: HashSet<&str> = HashSet::new();
     for n in dom.composed_descendants(slop_html::Document::ROOT) {
         let Some(e) = dom.element(n) else { continue };
         if let Some(id) = e.attr("id").filter(|id| !id.is_empty()) {
-            buf.clear();
-            buf.push('#');
-            buf.push_str(id);
-            if !names.contains(&buf) {
-                names.insert(buf.clone());
-            }
+            ids.insert(id);
         }
-        if let Some(classes) = e.attr("class") {
-            for class in classes.split_ascii_whitespace() {
-                buf.clear();
-                buf.push('.');
-                buf.push_str(class);
-                if !names.contains(&buf) {
-                    names.insert(buf.clone());
-                }
+        if let Some(cls) = e.attr("class") {
+            for class in cls.split_ascii_whitespace() {
+                classes.insert(class);
             }
         }
     }
-    engine.hidden_selectors(&text, &|name| names.contains(name)).to_css()
+    engine.hidden_selectors_for(&text, ids, classes).to_css()
 }
 
 /// Keys removed from YouTube player/watch JSON responses so in-stream ads
