@@ -19,6 +19,7 @@ struct FontSizeBucket {
     font: FontKey,
     size_bits: u32,
     face_ptr: usize,
+    is_variable: bool,
     verified_epoch: u32,
     space_advance: f32,
     ascii_advances: [f32; 128],
@@ -160,6 +161,7 @@ impl TextCache {
             if self.buckets[idx].verified_epoch != self.epoch {
                 let tr = fonts.get(font);
                 let face_ptr = tr.font() as *const slop_font::Font as usize;
+                let is_variable = tr.font().is_variable();
                 let space_adv = tr.advance(' ', size);
                 let b = &mut self.buckets[idx];
                 if b.face_ptr != face_ptr || b.space_advance != space_adv {
@@ -168,6 +170,7 @@ impl TextCache {
                     b.v_metrics = None;
                     b.text_box_metrics = None;
                     b.face_ptr = face_ptr;
+                    b.is_variable = is_variable;
                     b.space_advance = space_adv;
                     b.ascii_advances = [-1.0; 128];
                     b.ascii_advances[b' ' as usize] = space_adv;
@@ -180,6 +183,7 @@ impl TextCache {
         }
         let tr = fonts.get(font);
         let face_ptr = tr.font() as *const slop_font::Font as usize;
+        let is_variable = tr.font().is_variable();
         let space_advance = tr.advance(' ', size);
         let mut ascii_advances = [-1.0f32; 128];
         ascii_advances[b' ' as usize] = space_advance;
@@ -188,6 +192,7 @@ impl TextCache {
             font,
             size_bits,
             face_ptr,
+            is_variable,
             verified_epoch: self.epoch,
             space_advance,
             ascii_advances,
@@ -288,7 +293,7 @@ impl TextCache {
             let font_ref = fonts.get(font).font();
             let mut vars = collect_font_variations(style);
             vars.retain(|(tag, _)| font_ref.has_axis(tag));
-            if !vars.is_empty() && font_ref.instance(&vars).variation_coords().iter().all(|&c| c == 0.0) {
+            if !vars.is_empty() && !font_ref.has_non_default_variations(&vars) {
                 vars.clear();
             }
             vars
@@ -311,12 +316,24 @@ impl TextCache {
 
     #[inline]
     pub(crate) fn is_plain_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> bool {
+        if style.extra_computed.is_none() && style.resolved_font_alternates.is_none() {
+            let b = self.bucket_index(fonts, font, style.font_size);
+            if !self.buckets[b].is_variable {
+                return true;
+            }
+        }
         let idx = self.styled_spec_idx(fonts, font, style);
         self.styled_specs[idx].use_plain
     }
 
     #[inline]
     pub(crate) fn measure_with_style(&mut self, fonts: &mut FontLibrary, font: FontKey, text: &str, style: &ComputedStyle) -> f32 {
+        if style.extra_computed.is_none() && style.resolved_font_alternates.is_none() {
+            let b = self.bucket_index(fonts, font, style.font_size);
+            if !self.buckets[b].is_variable {
+                return self.measure(fonts, font, text, style.font_size);
+            }
+        }
         let idx = self.styled_spec_idx(fonts, font, style);
         let spec = &self.styled_specs[idx];
         if spec.use_plain {
@@ -356,6 +373,10 @@ impl TextCache {
     /// Vertical metrics with `MVAR` variation deltas applied for variable fonts.
     #[inline]
     pub(crate) fn v_metrics_with_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> VMetrics {
+        let b = self.bucket_index(fonts, font, style.font_size);
+        if !self.buckets[b].is_variable {
+            return self.v_metrics(fonts, font, style.font_size);
+        }
         let idx = self.styled_spec_idx(fonts, font, style);
         if !self.styled_specs[idx].variations.is_empty() {
             let variations = self.styled_specs[idx].variations.clone();
@@ -367,6 +388,10 @@ impl TextCache {
     /// Text-box metrics with `MVAR` variation deltas applied for variable fonts.
     #[inline]
     pub(crate) fn text_box_metrics_with_style(&mut self, fonts: &mut FontLibrary, font: FontKey, style: &ComputedStyle) -> TextBoxMetrics {
+        let b = self.bucket_index(fonts, font, style.font_size);
+        if !self.buckets[b].is_variable {
+            return self.text_box_metrics(fonts, font, style.font_size);
+        }
         let idx = self.styled_spec_idx(fonts, font, style);
         if !self.styled_specs[idx].variations.is_empty() {
             let variations = self.styled_specs[idx].variations.clone();

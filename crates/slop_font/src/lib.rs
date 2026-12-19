@@ -134,6 +134,7 @@ pub struct Font {
     num_hmetrics: u16,
     /// Variation tables (`fvar`, `avar`, `gvar`, `HVAR`, `VVAR`, `MVAR`), when present.
     fvar: Option<usize>,
+    is_variable: bool,
     avar: Option<usize>,
     gvar: Option<usize>,
     hvar: Option<usize>,
@@ -285,6 +286,7 @@ impl Font {
         let table = |name: &'static str| find(name).ok().map(|t| t.0);
         let layout = shape::Layout::load(&data, table("GSUB"), table("GPOS"), table("GDEF"), table("kern"));
         let (fvar, avar, gvar, hvar) = (table("fvar"), table("avar"), table("gvar"), table("HVAR"));
+        let is_variable = fvar.is_some_and(|t| !var::axes(&data, t).is_empty());
         let vvar = table("VVAR");
         let mvar = table("MVAR");
         let color = color::ColorTables::new(table);
@@ -305,6 +307,7 @@ impl Font {
             num_glyphs,
             num_hmetrics,
             fvar,
+            is_variable,
             avar,
             gvar,
             hvar,
@@ -384,7 +387,32 @@ impl Font {
     }
 
     pub fn is_variable(&self) -> bool {
-        !self.variation_axes().is_empty()
+        self.is_variable
+    }
+
+    /// Returns `true` iff applying `settings` produces at least one non-zero
+    /// normalized variation coordinate (without cloning the `Font` or allocating
+    /// per-glyph advance caches).
+    pub fn has_non_default_variations(&self, settings: &[([u8; 4], f32)]) -> bool {
+        if !self.is_variable || settings.is_empty() {
+            return false;
+        }
+        let axes = self.variation_axes();
+        if axes.is_empty() {
+            return false;
+        }
+        let mut coords: Vec<f32> = axes
+            .iter()
+            .enumerate()
+            .map(|(i, axis)| {
+                let value = settings.iter().rev().find(|(tag, _)| *tag == axis.tag).map_or(axis.default, |s| s.1);
+                var::normalize(&self.data, axis, value, self.avar, i)
+            })
+            .collect();
+        if let Some(avar) = self.avar {
+            var::avar_v2_apply(&self.data, avar, &mut coords);
+        }
+        coords.iter().any(|&c| c != 0.0)
     }
 
     /// Select an instance of a variable font by axis values in user units,

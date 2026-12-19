@@ -133,6 +133,8 @@ struct Lines<'b> {
     pending_ls: f32,
     /// Line box y-ranges `(y0, y1)` collected for multicol `orphans` / `widows`.
     frag_lines: Vec<(f32, f32)>,
+    /// Block container's `(ascent, descent)` from `v_metrics_styled`, cached once per block.
+    parent_vm: (f32, f32),
 }
 
 /// The content-box size of a replaced element (CSS 2.1 10.3.2, 10.6.2).
@@ -777,12 +779,12 @@ fn is_fast_ascii_pieces(text: &str, style: &ComputedStyle) -> bool {
     is_simple_latin_chars(text, ws.collapses_spaces())
 }
 
-/// Fast-path eligibility for single-item `layout_inline`: normal-whitespace
+/// Fast-path eligibility for single-item `layout_inline`: normal or pre-wrap
 /// ASCII and simple LTR Latin text, including ASCII hyphens (`'-'`), which
 /// introduce a zero-width break opportunity when followed by a letter.
 #[inline]
 fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool {
-    style.white_space == slop_style::WhiteSpace::Normal
+    matches!(style.white_space, slop_style::WhiteSpace::Normal | slop_style::WhiteSpace::PreWrap)
         && style.text_transform == TextTransform::None
         && style.text_transform_flags == 0
         && !style.line_break_anywhere
@@ -790,7 +792,7 @@ fn is_simple_ascii_text_with_hyphens(text: &str, style: &ComputedStyle) -> bool 
         && style.hanging_punctuation == 0
         && !(is_vertical_typographic(style.writing_mode)
             && (style.text_orientation == slop_style::TextOrientation::Upright || style.text_combine_upright))
-        && is_simple_latin_chars(text, true)
+        && is_simple_latin_chars(text, style.white_space.collapses_spaces())
 }
 
 impl<'b> Engine<'_, 'b> {
@@ -933,6 +935,7 @@ impl<'b> Engine<'_, 'b> {
                         let spacing = effective_letter_spacing(style);
                         let word_spacing = effective_word_spacing(style);
                         let space_width = self.advance(font, ' ', size) + word_spacing;
+                        let plain_style = self.text.is_plain_style(self.fonts, font, style);
                         let wraps = ws.wraps();
                         let bytes = text.as_bytes();
                         let len = bytes.len();
@@ -967,7 +970,7 @@ impl<'b> Engine<'_, 'b> {
                                     } else {
                                         0.0
                                     };
-                                    let width = self.measure_styled(font, word, style) + ls;
+                                    let width = if plain_style { self.measure(font, word, size) } else { self.measure_styled(font, word, style) } + ls;
                                     out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
                                     if hyphen_break {
                                         out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
@@ -1003,7 +1006,7 @@ impl<'b> Engine<'_, 'b> {
                                     } else {
                                         0.0
                                     };
-                                    let width = self.measure_styled(font, word, style) + ls;
+                                    let width = if plain_style { self.measure(font, word, size) } else { self.measure_styled(font, word, style) } + ls;
                                     out.push(Piece::Word { text: Cow::Borrowed(word), style: style.clone(), font, width, link: *link, background: *background });
                                     if hyphen_break {
                                         out.push(Piece::Space { style: style.clone(), width: 0.0, link: *link, background: *background, hyphen: false, tab: (0.0, 0.0), char_space: false });
@@ -1418,7 +1421,7 @@ impl<'b> Engine<'_, 'b> {
                                             first_exported = Some(exported);
                                         }
                                         last_exported = Some(exported);
-                                        self.emit_text(&text[s..e], style, font, *link, *background, cx + offset, lw, y, baseline, line_h, false);
+                                        self.emit_text(Cow::Borrowed(&text[s..e]), style, font, *link, *background, cx + offset, lw, y, baseline, line_h, false);
                                         if collect_mc {
                                             mc_lines.push((y, y + line_h));
                                         }
@@ -1446,6 +1449,7 @@ impl<'b> Engine<'_, 'b> {
         let pieces = self.pieces(items, Some(cw));
         let (pieces, levels) = self.bidi_levels(pieces, block);
         let block_font = self.font(block);
+        let parent_vm_raw = self.v_metrics_styled(block_font, block);
         let strut = self.metrics(block, block_font);
         let strut_h = strut.0 + strut.1;
         let indent_px = block.text_indent.resolve(cw);
@@ -1473,6 +1477,7 @@ impl<'b> Engine<'_, 'b> {
             ls_insert_pos: 0,
             pending_ls: 0.0,
             frag_lines: Vec::new(),
+            parent_vm: (parent_vm_raw.ascent, parent_vm_raw.descent),
         };
 
         // Precompute inter-piece `letter-spacing` at closest common ancestor
@@ -2331,11 +2336,10 @@ impl<'b> Engine<'_, 'b> {
             && block.text_orientation != slop_style::TextOrientation::Sideways;
         let flip_line = block.writing_mode == crate::orient::VERTICAL_LR;
         let parent_central = (strut.0 - strut.1) / 2.0;
-        let block_font_m = self.font(block);
-        let parent_vm = self.v_metrics_styled(block_font_m, block);
-        let (pa, pd) = (parent_vm.ascent, parent_vm.descent);
+        let (pa, pd) = st.parent_vm;
         let mut line_w: f32 = 0.0;
         let mut hanging_w: f32 = 0.0;
+        let mut last_word_m: (usize, FontKey, (f32, f32)) = (0, FontKey { family: 0, bold: false, italic: false }, (0.0, 0.0));
         for f in &line {
             let atomic = |height: f32, baseline: f32, style: &ComputedStyle, ascent: &mut f32, descent: &mut f32| match style.vertical_align {
                 VerticalAlign::Raise(r) => {
@@ -2393,7 +2397,14 @@ impl<'b> Engine<'_, 'b> {
             };
             match &f.piece {
                 Piece::Word { style, font, width, .. } => {
-                    let (a, d) = self.metrics(style, *font);
+                    let sptr = Rc::as_ptr(style) as usize;
+                    let (a, d) = if sptr == last_word_m.0 && *font == last_word_m.1 {
+                        last_word_m.2
+                    } else {
+                        let m = self.metrics(style, *font);
+                        last_word_m = (sptr, *font, m);
+                        m
+                    };
                     let h = a + d;
                     let central_shift = if central_wm { parent_central - (a - d) / 2.0 } else { 0.0 };
                     match style.vertical_align {
@@ -2807,7 +2818,7 @@ impl<'b> Engine<'_, 'b> {
                 Vec::new()
             };
             let (sticky_spans, inline_outlines) = self.decorate_line(&line, &mut st.open, lx + offset, baseline, rtl, cw);
-            let line = match order {
+            let mut line = match order {
                 Some(order) => {
                     let mut slots: Vec<Option<Fragment<'b>>> = line.into_iter().map(Some).collect();
                     order.into_iter().filter_map(|i| slots[i].take()).collect()
@@ -2823,7 +2834,9 @@ impl<'b> Engine<'_, 'b> {
                     self.defer_abs_with_cb(b, lx + offset + f.x, st.y, static_right, inline_cb);
                 }
             }
-            self.emit_line(&line, block, lx + offset, st.y, baseline, line_h, cw, &open_sticky_ids, &sticky_spans);
+            self.emit_line(&line, block, lx + offset, st.y, baseline, line_h, cw, &open_sticky_ids, &sticky_spans, st.parent_vm);
+            line.clear();
+            st.line = line;
             for (ost, [bx, top, w, h]) in inline_outlines {
                 self.outline(&ost, bx, top, w, h);
             }
@@ -3289,13 +3302,12 @@ impl<'b> Engine<'_, 'b> {
         cw: f32,
         open_sticky_ids: &[u32],
         sticky_spans: &[(u32, [f32; 4], (Option<f32>, Option<f32>, Option<f32>, Option<f32>))],
+        parent_vm: (f32, f32),
     ) {
         let central_wm = matches!(block.writing_mode, crate::orient::VERTICAL_RL | crate::orient::VERTICAL_LR)
             && block.text_orientation != slop_style::TextOrientation::Sideways;
         let flip_line = block.writing_mode == crate::orient::VERTICAL_LR;
-        let block_font = self.font(block);
-        let parent_vm = self.v_metrics_styled(block_font, block);
-        let (pa, pd) = (parent_vm.ascent, parent_vm.descent);
+        let (pa, pd) = parent_vm;
         let parent_central = self.central;
         // Where an atomic box of margin-box height `h` goes vertically.
         let box_top = |style: &ComputedStyle, h: f32, own_baseline: f32| match style.vertical_align {
@@ -3421,7 +3433,7 @@ impl<'b> Engine<'_, 'b> {
                         }
                         _ => baseline - central_shift + if flip_line { 2.0 * style.baseline_raise } else { 0.0 },
                     };
-                    self.emit_text(&text, style, font, *link, *background, x0 + start, end - start, top, word_baseline, height, f.level % 2 == 1);
+                    self.emit_text(Cow::Owned(text), style, font, *link, *background, x0 + start, end - start, top, word_baseline, height, f.level % 2 == 1);
                     i = j;
                 }
                 Piece::Replaced { r, width, height: h, margins, .. } => {
@@ -3879,7 +3891,7 @@ impl<'b> Engine<'_, 'b> {
     #[allow(clippy::too_many_arguments)]
     fn emit_text(
         &mut self,
-        text: &str,
+        mut text: Cow<'_, str>,
         style: &ComputedStyle,
         font: FontKey,
         link: Option<NodeId>,
@@ -3899,10 +3911,12 @@ impl<'b> Engine<'_, 'b> {
             if let Some(bg) = background {
                 self.push_rect(x, baseline - m.ascent, w, m.ascent + m.descent, bg, style.paint_opacity);
             }
-            let trimmed = text.trim_end();
+            let trimmed_len = text.trim_end().len();
+            let needs_emphasis = !matches!(style.emphasis_style, slop_style::TextEmphasisStyle::None) && trimmed_len > 0 && size > 0.0;
             let (color, a) = (rgb(style.color), alpha(style.color, style.paint_opacity));
             let first_text = self.items.len();
-            if !trimmed.is_empty() && size > 0.0 {
+            if trimmed_len > 0 && size > 0.0 {
+                let trimmed: &str = &text[..trimmed_len];
                 let letter_spacing = effective_letter_spacing(style);
                 let word_spacing = effective_word_spacing(style);
                 let vert_typo = is_vertical_typographic(style.writing_mode);
@@ -4019,11 +4033,31 @@ impl<'b> Engine<'_, 'b> {
                 } else if letter_spacing == 0.0 && word_spacing == 0.0 {
                     let emoji_mode = style.extra_computed_value("font-variant-emoji").unwrap_or("normal");
                     let trimmed_cow = crate::measure::apply_font_variant_emoji(trimmed, emoji_mode);
-                    let trimmed = trimmed_cow.as_ref();
-                    if trimmed.bytes().all(|b| b < 0x80) || !trimmed.chars().any(is_zero_width_format) {
-                        self.items.push(DisplayItem::Text { x, baseline, text: trimmed.to_string(), font, size, color, alpha: a });
+                    let plain_ascii_or_no_zw = {
+                        let s = trimmed_cow.as_ref();
+                        s.bytes().all(|b| b < 0x80) || !s.chars().any(is_zero_width_format)
+                    };
+                    if plain_ascii_or_no_zw {
+                        let owned_emoji = match trimmed_cow {
+                            Cow::Owned(s) => Some(s),
+                            Cow::Borrowed(_) => None,
+                        };
+                        let out_text = if let Some(s) = owned_emoji {
+                            s
+                        } else if !needs_emphasis {
+                            match std::mem::replace(&mut text, Cow::Borrowed("")) {
+                                Cow::Owned(mut s) => {
+                                    s.truncate(trimmed_len);
+                                    s
+                                }
+                                Cow::Borrowed(b) => b[..trimmed_len].to_string(),
+                            }
+                        } else {
+                            text[..trimmed_len].to_string()
+                        };
+                        self.items.push(DisplayItem::Text { x, baseline, text: out_text, font, size, color, alpha: a });
                     } else {
-                        let filtered: String = trimmed.chars().filter(|&c| !is_zero_width_format(c)).collect();
+                        let filtered: String = trimmed_cow.chars().filter(|&c| !is_zero_width_format(c)).collect();
                         if !filtered.is_empty() {
                             self.items.push(DisplayItem::Text { x, baseline, text: filtered, font, size, color, alpha: a });
                         }
@@ -4184,8 +4218,8 @@ impl<'b> Engine<'_, 'b> {
                     );
                 }
             }
-            if !matches!(style.emphasis_style, slop_style::TextEmphasisStyle::None) && !trimmed.is_empty() && size > 0.0 {
-                self.emit_emphasis_marks(trimmed, style, font, x, baseline, m, size);
+            if needs_emphasis {
+                self.emit_emphasis_marks(&text[..trimmed_len], style, font, x, baseline, m, size);
             }
             // Hidden text is not hit (CSS 2.1, 11.2).
             if let Some(node) = link.filter(|_| style.pointer_events && !style.inert) {

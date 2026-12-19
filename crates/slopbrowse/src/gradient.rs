@@ -167,6 +167,18 @@ enum StopSampler<'a> {
         last_px: [u8; 4],
         lut: Box<[[u8; 4]; LUT_LEN]>,
     },
+    /// Piecewise-constant stops (e.g. `repeating-linear-gradient(45deg, c1 0 14px, c2 14px 28px)`),
+    /// avoiding per-pixel stop scans and premultiplied float interpolation.
+    Step {
+        first: f32,
+        last: f32,
+        span: f32,
+        repeating: bool,
+        first_px: [u8; 4],
+        last_px: [u8; 4],
+        /// `(end_pos, rgba)` for each non-zero flat band in order.
+        bands: Vec<(f32, [u8; 4])>,
+    },
     Exact {
         stops: &'a [ResolvedStop],
         repeating: bool,
@@ -178,6 +190,35 @@ impl<'a> StopSampler<'a> {
     fn new(stops: &'a [ResolvedStop], repeating: bool, interp: Option<ColorInterpolation>) -> Self {
         let (first, last) = (stops[0].pos, stops[stops.len() - 1].pos);
         let span = last - first;
+        let has_rich = interp.is_some() || stops.iter().any(|s| s.rich.as_ref().is_some_and(rich_needs_color4));
+        if !has_rich && span > 0.01 {
+            // Check for purely flat bands (hard-stop stripes).
+            let mut is_step = true;
+            let mut bands = Vec::new();
+            for w in stops.windows(2) {
+                let s = w[1].pos - w[0].pos;
+                if s > 1e-6 {
+                    if w[0].color != w[1].color {
+                        is_step = false;
+                        break;
+                    }
+                    bands.push((w[1].pos, [w[0].color.r, w[0].color.g, w[0].color.b, w[0].color.a]));
+                }
+            }
+            if is_step && !bands.is_empty() {
+                let c0 = stops[0].color;
+                let cn = stops[stops.len() - 1].color;
+                return StopSampler::Step {
+                    first,
+                    last,
+                    span,
+                    repeating,
+                    first_px: [c0.r, c0.g, c0.b, c0.a],
+                    last_px: [cn.r, cn.g, cn.b, cn.a],
+                    bands,
+                };
+            }
+        }
         let can_lut = span > 0.01 && stops.windows(2).all(|w| w[1].pos - w[0].pos >= span / 256.0);
         if can_lut {
             let mut lut = Box::new([[0u8; 4]; LUT_LEN]);
@@ -209,6 +250,23 @@ impl<'a> StopSampler<'a> {
                 let idx = ((t - *first) * *inv_span + 0.5) as usize;
                 lut[idx.min(LUT_LEN - 1)]
             }
+            StopSampler::Step { first, last, span, repeating, first_px, last_px, bands } => {
+                if *repeating {
+                    t = *first + (t - *first).rem_euclid(*span);
+                }
+                if t <= *first {
+                    return *first_px;
+                }
+                if t >= *last {
+                    return *last_px;
+                }
+                for &(end, rgba) in bands {
+                    if t <= end {
+                        return rgba;
+                    }
+                }
+                *last_px
+            }
             StopSampler::Exact { stops, repeating, interp } => color_at_rgba(stops, t, *repeating, *interp),
         }
     }
@@ -217,10 +275,24 @@ impl<'a> StopSampler<'a> {
 /// Render `g` into an image of `w` x `h` device pixels; CSS lengths are
 /// multiplied by `scale`.
 pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
-    let (cw, ch) = (w as f32 / scale, h as f32 / scale);
-    let (wu, hu) = (w as usize, h as usize);
+    render_region(g, w, h, 0, 0, w, h, scale)
+}
+
+/// Render only the sub-rectangle `(ox, oy, rw, rh)` (in device pixels relative
+/// to the gradient's full `full_w x full_h` box) into an `rw x rh` image.
+/// Bit-identical to cropping `render(g, full_w, full_h, scale)` to that region,
+/// without allocating or rasterizing offscreen pixels on tall pages.
+#[allow(clippy::too_many_arguments)]
+pub fn render_region(g: &Gradient, full_w: u32, full_h: u32, ox: i32, oy: i32, rw: u32, rh: u32, scale: f32) -> Image {
+    let (cw, ch) = (full_w as f32 / scale, full_h as f32 / scale);
+    let (wu, hu) = (rw as usize, rh as usize);
     let mut rgba = vec![0u8; wu * hu * 4];
+    if wu == 0 || hu == 0 {
+        return Image { width: rw, height: rh, rgba };
+    }
     let inv_scale = 1.0 / scale;
+    let ox_f = ox as f32;
+    let oy_f = oy as f32;
     match g {
         Gradient::Linear { angle, stops, repeating, interp } => {
             let a = match angle {
@@ -235,7 +307,7 @@ pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
             let half_len = length * 0.5;
             if dx.abs() < 1e-6 {
                 for py in 0..hu {
-                    let y = (py as f32 + 0.5) * inv_scale;
+                    let y = (oy_f + py as f32 + 0.5) * inv_scale;
                     let px_color = sampler.sample((y - cy) * dy + half_len);
                     let row = &mut rgba[py * wu * 4..(py + 1) * wu * 4];
                     for chunk in row.chunks_exact_mut(4) {
@@ -243,7 +315,7 @@ pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
                     }
                 }
             } else if dy.abs() < 1e-6 {
-                let mut t = (0.5 * inv_scale - cx) * dx + half_len;
+                let mut t = ((ox_f + 0.5) * inv_scale - cx) * dx + half_len;
                 let step_x = dx * inv_scale;
                 for px in 0..wu {
                     let px_color = sampler.sample(t);
@@ -256,10 +328,10 @@ pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
                     dst[..row_bytes].copy_from_slice(&src[..row_bytes]);
                 }
             } else {
-                let x0_term = (0.5 * inv_scale - cx) * dx + half_len;
+                let x0_term = ((ox_f + 0.5) * inv_scale - cx) * dx + half_len;
                 let step_x = dx * inv_scale;
                 for py in 0..hu {
-                    let y = (py as f32 + 0.5) * inv_scale;
+                    let y = (oy_f + py as f32 + 0.5) * inv_scale;
                     let mut t = x0_term + (y - cy) * dy;
                     let row = &mut rgba[py * wu * 4..(py + 1) * wu * 4];
                     for chunk in row.chunks_exact_mut(4) {
@@ -307,10 +379,10 @@ pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
             let sampler = StopSampler::new(&stops, *repeating, *interp);
             let inv_rx = 1.0 / rx;
             let inv_ry = 1.0 / ry;
-            let nx0 = (0.5 * inv_scale - cx) * inv_rx;
+            let nx0 = ((ox_f + 0.5) * inv_scale - cx) * inv_rx;
             let step_x = inv_scale * inv_rx;
             for py in 0..hu {
-                let ny = ((py as f32 + 0.5) * inv_scale - cy) * inv_ry;
+                let ny = ((oy_f + py as f32 + 0.5) * inv_scale - cy) * inv_ry;
                 let ny2 = ny * ny;
                 let mut nx = nx0;
                 let row = &mut rgba[py * wu * 4..(py + 1) * wu * 4];
@@ -327,17 +399,17 @@ pub fn render(g: &Gradient, w: u32, h: u32, scale: f32) -> Image {
             let stops = fix_stops(stops, 360.0);
             let sampler = StopSampler::new(&stops, *repeating, *interp);
             for py in 0..hu {
-                let dy = -((py as f32 + 0.5) * inv_scale - cy);
+                let dy = -((oy_f + py as f32 + 0.5) * inv_scale - cy);
                 let row = &mut rgba[py * wu * 4..(py + 1) * wu * 4];
                 for (px, chunk) in row.chunks_exact_mut(4).enumerate() {
-                    let dx = (px as f32 + 0.5) * inv_scale - cx;
+                    let dx = (ox_f + px as f32 + 0.5) * inv_scale - cx;
                     let deg = (dx.atan2(dy).to_degrees() - start).rem_euclid(360.0);
                     chunk.copy_from_slice(&sampler.sample(deg));
                 }
             }
         }
     }
-    Image { width: w, height: h, rgba }
+    Image { width: rw, height: rh, rgba }
 }
 
 #[cfg(test)]
@@ -410,5 +482,46 @@ mod tests {
         let img_long = render(&g_long, 101, 1, 1.0);
         let mid_long = pixel(&img_long, 50, 0);
         assert!(mid_long[2] > 200 && mid_long[0] < 30 && mid_long[1] < 30, "longer hue mid should be blue: {mid_long:?}");
+    }
+
+    #[test]
+    fn render_region_matches_full_render_crop_and_repeating_stripes() {
+        let c1 = Color { r: 58, g: 134, b: 255, a: 36 };
+        let c2 = Color { r: 247, g: 37, b: 133, a: 36 };
+        let stripes = Gradient::Linear {
+            angle: GradientAngle::Deg(45.0),
+            stops: vec![
+                ColorStop { color: c1, rich: None, position: Some(Length::px(0.0)), hint: None },
+                ColorStop { color: c1, rich: None, position: Some(Length::px(14.0)), hint: None },
+                ColorStop { color: c2, rich: None, position: Some(Length::px(14.0)), hint: None },
+                ColorStop { color: c2, rich: None, position: Some(Length::px(28.0)), hint: None },
+            ],
+            repeating: true,
+            interp: None,
+        };
+        let radial = Gradient::Radial {
+            circle: true,
+            size: RadialSize::FarthestCorner,
+            center: [Length::percent(20.0), Length::percent(20.0)],
+            stops: vec![stop(Color::rgb(29, 53, 87), None), stop(Color::rgb(11, 16, 32), None)],
+            repeating: false,
+            interp: None,
+        };
+        let conic = Gradient::Conic {
+            from_deg: 30.0,
+            center: [Length::percent(50.0), Length::percent(50.0)],
+            stops: vec![stop(Color::rgb(255, 0, 0), None), stop(Color::rgb(0, 255, 0), None)],
+            repeating: false,
+            interp: None,
+        };
+        for g in [&stripes, &radial, &conic] {
+            let full = render(g, 120, 200, 1.5);
+            let sub = render_region(g, 120, 200, 17, 43, 60, 80, 1.5);
+            for y in 0..80u32 {
+                for x in 0..60u32 {
+                    assert_eq!(pixel(&sub, x, y), pixel(&full, x + 17, y + 43), "mismatch at ({x},{y})");
+                }
+            }
+        }
     }
 }

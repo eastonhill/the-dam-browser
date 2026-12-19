@@ -445,6 +445,8 @@ enum Source {
     Node(NodeId),
     Url(Rc<str>),
     Gradient(ByAddress),
+    /// Clipped sub-region `(full_w, full_h, ox, oy)` of a large CSS gradient.
+    GradientRegion(ByAddress, u32, u32, i32, i32),
     /// An inline `<svg>` with its current colour and content fingerprint.
     Inline(NodeId, u32, u64),
 }
@@ -1234,6 +1236,20 @@ impl ScaledImages {
         let img = crate::gradient::render(g, w, h, scale);
         self.insert_cache(key, img)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_region(&mut self, g: &Arc<Gradient>, full_w: u32, full_h: u32, ox: i32, oy: i32, rw: u32, rh: u32, scale: f32) -> &Image {
+        let key = (Source::GradientRegion(ByAddress::new(g, scale), full_w, full_h, ox, oy), rw, rh);
+        if self.cache.contains_key(&key) {
+            let tick = self.next_tick();
+            if let Some((t, _)) = self.cache.get_mut(&key) {
+                *t = tick;
+            }
+            return &self.cache[&key].1;
+        }
+        let img = crate::gradient::render_region(g, full_w, full_h, ox, oy, rw, rh, scale);
+        self.insert_cache(key, img)
+    }
 }
 
 type Clip = (i32, i32, i32, i32);
@@ -1463,22 +1479,49 @@ fn paint_list(
                 // Effects 2, 3.1). Its coverage (the top byte, 255 - alpha)
                 // is filtered too. On the page itself everything is opaque.
                 let in_layer = scaled.in_layer > 0;
-                // Pure `backdrop-filter: blur(Npx)` (the common frosted-glass
-                // header/overlay case) goes straight to the fast u32 downsampled
-                // 3-pass box blur without converting to `Vec<[f32; 4]>`.
-                let pure_blur_sigma = match filter.as_deref().filter(|o| !o.is_empty()) {
+                // Inspect alpha coverage inside `area` when painting inside a
+                // scratch layer: if every pixel is `VIDEO_HOLE` (empty), the
+                // backdrop filter is a no-op; if every pixel is fully opaque
+                // (`top == 0`), we can use the fast opaque u32 pipeline directly.
+                let (all_transparent, has_alpha_in_area) = if in_layer && area.0 < area.2 && area.1 < area.3 {
+                    let mut all_hole = true;
+                    let mut any_alpha = false;
+                    for py in area.1..area.3 {
+                        let row = &canvas.pixels[py as usize * canvas.width + area.0 as usize..py as usize * canvas.width + area.2 as usize];
+                        for &p in row {
+                            if p != VIDEO_HOLE {
+                                all_hole = false;
+                            }
+                            if (p >> 24) != 0 {
+                                any_alpha = true;
+                            }
+                        }
+                        if !all_hole && any_alpha {
+                            break;
+                        }
+                    }
+                    (all_hole, any_alpha)
+                } else {
+                    (false, false)
+                };
+                if all_transparent {
+                    continue;
+                }
+                let ops_slice = filter.as_deref().filter(|o| !o.is_empty());
+                let pure_blur_sigma = match ops_slice {
                     None => Some(blur.clamp(0.0, 64.0) * scale),
                     Some([slop_style::FilterOp::Blur(b)]) => Some(b.clamp(0.0, 64.0) * scale),
                     _ => None,
                 };
                 if let Some(sigma) = pure_blur_sigma {
                     if sigma > 0.01 {
-                        if in_layer {
+                        if has_alpha_in_area {
                             blur_backdrop_alpha(canvas, area, x0, y0, x1, y1, sigma);
-                        }
-                        let tops: Option<Vec<u32>> = in_layer.then(|| (y0..y1).flat_map(|py| (x0..x1).map(move |px| (py, px))).map(|(py, px)| canvas.pixels[py as usize * canvas.width + px as usize] & 0xff00_0000).collect());
-                        blur_backdrop(canvas, area, x0, y0, x1, y1, sigma);
-                        if let Some(tops) = tops {
+                            let tops: Vec<u32> = (y0..y1)
+                                .flat_map(|py| (x0..x1).map(move |px| (py, px)))
+                                .map(|(py, px)| canvas.pixels[py as usize * canvas.width + px as usize] & 0xff00_0000)
+                                .collect();
+                            blur_backdrop(canvas, area, x0, y0, x1, y1, sigma);
                             let mut it = tops.into_iter();
                             for py in y0..y1 {
                                 for px in x0..x1 {
@@ -1490,58 +1533,87 @@ fn paint_list(
                                     canvas.pixels[i] = top | (c(16) << 16) | (c(8) << 8) | c(0);
                                 }
                             }
+                        } else {
+                            blur_backdrop(canvas, area, x0, y0, x1, y1, sigma);
                         }
                     }
-                } else if let Some(ops) = filter.as_deref().filter(|o| !o.is_empty()) {
-                    let bw = (x1 - x0) as usize;
-                    let bh = (y1 - y0) as usize;
-                    let w_px = canvas.width;
-                    let mut buf = Vec::with_capacity(bw * bh);
-                    for py in y0..y1 {
-                        let row = py as usize * w_px;
-                        for px in x0..x1 {
-                            let p = canvas.pixels[row + px as usize];
-                            if in_layer {
-                                let a = (255 - (p >> 24)) as f32 / 255.0;
-                                buf.push([
-                                    ((p >> 16) & 0xff) as f32 / 255.0,
-                                    ((p >> 8) & 0xff) as f32 / 255.0,
-                                    (p & 0xff) as f32 / 255.0,
-                                    a,
-                                ]);
-                            } else {
-                                buf.push([
-                                    ((p >> 16) & 0xff) as f32 / 255.0,
-                                    ((p >> 8) & 0xff) as f32 / 255.0,
-                                    (p & 0xff) as f32 / 255.0,
-                                    1.0,
-                                ]);
+                } else if let Some(ops) = ops_slice {
+                    // Fast zero-allocation u32 pipeline for opaque backdrops whose
+                    // filter chain consists solely of `blur()` and alpha-preserving
+                    // color-matrix ops (`saturate`, `brightness`, `contrast`,
+                    // `grayscale`, `sepia`, `hue-rotate`, `invert`), e.g. frosted
+                    // glass headers (`backdrop-filter: blur(12px) saturate(1.4)`).
+                    if !has_alpha_in_area && can_fast_u32_backdrop(ops) {
+                        for (idx, op) in ops.iter().enumerate() {
+                            let blur_follows = ops[idx + 1..].iter().any(|o| matches!(o, slop_style::FilterOp::Blur(b) if *b > 0.0));
+                            let (rx0, ry0, rx1, ry1) = if blur_follows { area } else { (x0, y0, x1, y1) };
+                            match op {
+                                slop_style::FilterOp::Blur(b) => {
+                                    let sigma = b.clamp(0.0, 64.0) * scale;
+                                    if sigma > 0.01 {
+                                        blur_backdrop(canvas, area, rx0, ry0, rx1, ry1, sigma);
+                                    }
+                                }
+                                _ => {
+                                    if let Some((mat, _)) = op.color_matrix() {
+                                        if mat != slop_style::FilterOp::IDENTITY_MATRIX {
+                                            apply_color_matrix_u32(canvas, rx0, ry0, rx1, ry1, &mat);
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-                    apply_filter_chain(&mut buf, bw, bh, ops, scale, [0.0, 0.0, bw as f32, bh as f32], true);
-                    for py in y0..y1 {
-                        let row = py as usize * w_px;
-                        let by_i = (py - y0) as usize * bw;
-                        for px in x0..x1 {
-                            let s = buf[by_i + (px - x0) as usize];
-                            let a = s[3].clamp(0.0, 1.0);
-                            if in_layer {
-                                let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u32;
-                                let top = (255 - a_u8) << 24;
-                                let r = (s[0].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
-                                let g = (s[1].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
-                                let b = (s[2].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
-                                canvas.pixels[row + px as usize] = top | (r << 16) | (g << 8) | b;
-                            } else {
-                                // Blend filtered result over existing opaque backdrop using its alpha
-                                // (e.g. backdrop-filter: opacity(0.5) blends 50% filtered + 50% original).
-                                let orig = canvas.pixels[row + px as usize];
-                                let inv = 1.0 - a;
-                                let blend = |sc: f32, dc: u32| ((sc.clamp(0.0, 1.0) * 255.0 + dc as f32 * inv).round().clamp(0.0, 255.0)) as u32;
-                                canvas.pixels[row + px as usize] = (blend(s[0], (orig >> 16) & 0xff) << 16)
-                                    | (blend(s[1], (orig >> 8) & 0xff) << 8)
-                                    | blend(s[2], orig & 0xff);
+                    } else {
+                        let bw = (x1 - x0) as usize;
+                        let bh = (y1 - y0) as usize;
+                        let w_px = canvas.width;
+                        let mut buf = Vec::with_capacity(bw * bh);
+                        for py in y0..y1 {
+                            let row = py as usize * w_px;
+                            for px in x0..x1 {
+                                let p = canvas.pixels[row + px as usize];
+                                if in_layer {
+                                    let a = (255 - (p >> 24)) as f32 / 255.0;
+                                    buf.push([
+                                        ((p >> 16) & 0xff) as f32 / 255.0,
+                                        ((p >> 8) & 0xff) as f32 / 255.0,
+                                        (p & 0xff) as f32 / 255.0,
+                                        a,
+                                    ]);
+                                } else {
+                                    buf.push([
+                                        ((p >> 16) & 0xff) as f32 / 255.0,
+                                        ((p >> 8) & 0xff) as f32 / 255.0,
+                                        (p & 0xff) as f32 / 255.0,
+                                        1.0,
+                                    ]);
+                                }
+                            }
+                        }
+                        apply_filter_chain(&mut buf, bw, bh, ops, scale, [0.0, 0.0, bw as f32, bh as f32], true);
+                        for py in y0..y1 {
+                            let row = py as usize * w_px;
+                            let by_i = (py - y0) as usize * bw;
+                            for px in x0..x1 {
+                                let s = buf[by_i + (px - x0) as usize];
+                                let a = s[3].clamp(0.0, 1.0);
+                                if in_layer {
+                                    let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u32;
+                                    let top = (255 - a_u8) << 24;
+                                    let r = (s[0].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
+                                    let g = (s[1].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
+                                    let b = (s[2].clamp(0.0, 1.0) * 255.0).round().min(a_u8 as f32) as u32;
+                                    canvas.pixels[row + px as usize] = top | (r << 16) | (g << 8) | b;
+                                } else {
+                                    // Blend filtered result over existing opaque backdrop using its alpha
+                                    // (e.g. backdrop-filter: opacity(0.5) blends 50% filtered + 50% original).
+                                    let orig = canvas.pixels[row + px as usize];
+                                    let inv = 1.0 - a;
+                                    let blend = |sc: f32, dc: u32| ((sc.clamp(0.0, 1.0) * 255.0 + dc as f32 * inv).round().clamp(0.0, 255.0)) as u32;
+                                    canvas.pixels[row + px as usize] = (blend(s[0], (orig >> 16) & 0xff) << 16)
+                                        | (blend(s[1], (orig >> 8) & 0xff) << 8)
+                                        | blend(s[2], orig & 0xff);
+                                }
                             }
                         }
                     }
@@ -1774,6 +1846,26 @@ fn paint_list(
                 let (dw, dh) = (to_x(*x + *w).round() - x0, to_y(y + h).round() - y0);
                 if y0 + dh < cull_top || y0 > bottom || x0 + dw < cull_left || x0 > cull_right || dw < 1.0 || dh < 1.0 {
                     continue;
+                }
+                // Large CSS gradients (e.g. tall page/stage backgrounds): rasterize
+                // only the visible clipped slice instead of allocating and shading
+                // tens of megabytes of offscreen pixels that thrash the image cache.
+                if let DisplayItem::Gradient { gradient, .. } = item {
+                    let vis = intersect((x0 as i32, y0 as i32, dw.min(1_000_000.0) as i32, dh.min(1_000_000.0) as i32), canvas.clip());
+                    if vis.2 <= 0 || vis.3 <= 0 {
+                        continue;
+                    }
+                    let full_area = (dw as u64).saturating_mul(dh as u64);
+                    let vis_area = (vis.2 as u64).saturating_mul(vis.3 as u64);
+                    if dw > 16384.0 || dh > 16384.0 || (full_area > 512 * 512 && vis_area.saturating_mul(4) < full_area.saturating_mul(3)) {
+                        let full_w = dw.clamp(1.0, u32::MAX as f32) as u32;
+                        let full_h = dh.clamp(1.0, u32::MAX as f32) as u32;
+                        let ox = vis.0 - x0 as i32;
+                        let oy = vis.1 - y0 as i32;
+                        let img = scaled.gradient_region(gradient, full_w, full_h, ox, oy, vis.2 as u32, vis.3 as u32, scale);
+                        canvas.draw_rgba(&img.rgba, img.width as usize, img.height as usize, vis.0, vis.1, *alpha);
+                        continue;
+                    }
                 }
                 if dw > 16384.0 || dh > 16384.0 {
                     if let DisplayItem::Picture { url, .. } = item
@@ -3263,6 +3355,66 @@ fn mirrored_area(canvas: &Canvas, (x0, y0, x1, y1): (i32, i32, i32, i32), margin
     (out, mw, mh)
 }
 
+/// Returns `true` iff every op in `ops` is either `Blur` or an alpha-preserving
+/// color-matrix filter op (`saturate`, `brightness`, `contrast`, `grayscale`,
+/// `sepia`, `hue-rotate`, `invert`), eligible for the in-place u32 backdrop path.
+fn can_fast_u32_backdrop(ops: &[slop_style::FilterOp]) -> bool {
+    ops.iter().all(|op| {
+        matches!(op, slop_style::FilterOp::Blur(_))
+            || op.color_matrix().is_some_and(|(_, op_alpha)| (op_alpha - 1.0).abs() < 1e-6)
+    })
+}
+
+/// Apply a CSS 3×4 color matrix in-place on opaque `0x00RRGGBB` canvas pixels
+/// in `(x0..x1, y0..y1)` without allocating an intermediate `f32` buffer.
+fn apply_color_matrix_u32(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, mat: &[f32; 12]) {
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w_px = canvas.width;
+    if mat.iter().all(|v| v.is_finite() && v.abs() <= 64.0) {
+        let m0 = (mat[0] * 4096.0).round() as i32;
+        let m1 = (mat[1] * 4096.0).round() as i32;
+        let m2 = (mat[2] * 4096.0).round() as i32;
+        let b0 = (mat[3] * (255.0 * 4096.0)).round() as i32 + 2048;
+        let m4 = (mat[4] * 4096.0).round() as i32;
+        let m5 = (mat[5] * 4096.0).round() as i32;
+        let m6 = (mat[6] * 4096.0).round() as i32;
+        let b1 = (mat[7] * (255.0 * 4096.0)).round() as i32 + 2048;
+        let m8 = (mat[8] * 4096.0).round() as i32;
+        let m9 = (mat[9] * 4096.0).round() as i32;
+        let m10 = (mat[10] * 4096.0).round() as i32;
+        let b2 = (mat[11] * (255.0 * 4096.0)).round() as i32 + 2048;
+        for py in y0..y1 {
+            let row = &mut canvas.pixels[py as usize * w_px + x0 as usize..py as usize * w_px + x1 as usize];
+            for px in row.iter_mut() {
+                let p = *px;
+                let r = ((p >> 16) & 0xff) as i32;
+                let g = ((p >> 8) & 0xff) as i32;
+                let b = (p & 0xff) as i32;
+                let nr = ((m0 * r + m1 * g + m2 * b + b0) >> 12).clamp(0, 255) as u32;
+                let ng = ((m4 * r + m5 * g + m6 * b + b1) >> 12).clamp(0, 255) as u32;
+                let nb = ((m8 * r + m9 * g + m10 * b + b2) >> 12).clamp(0, 255) as u32;
+                *px = (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            let row = &mut canvas.pixels[py as usize * w_px + x0 as usize..py as usize * w_px + x1 as usize];
+            for px in row.iter_mut() {
+                let p = *px;
+                let r = ((p >> 16) & 0xff) as f32 / 255.0;
+                let g = ((p >> 8) & 0xff) as f32 / 255.0;
+                let b = (p & 0xff) as f32 / 255.0;
+                let nr = ((mat[0] * r + mat[1] * g + mat[2] * b + mat[3]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let ng = ((mat[4] * r + mat[5] * g + mat[6] * b + mat[7]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let nb = ((mat[8] * r + mat[9] * g + mat[10] * b + mat[11]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                *px = (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+}
+
 /// Blur the coverage (the top byte, 255 - alpha) of the backdrop `area`,
 /// writing (x0, y0)..(x1, y1) inside it, as `blur_backdrop` blurs the colour.
 fn blur_backdrop_alpha(canvas: &mut Canvas, area: (i32, i32, i32, i32), x0: i32, y0: i32, x1: i32, y1: i32, sigma: f32) {
@@ -3972,26 +4124,77 @@ struct PreparedPlane3d {
     y0: i32,
     x1: i32,
     y1: i32,
-    group_opacity: f32,
     blend_mode: slop_style::BlendMode,
     axis_aligned: bool,
-    clip_cov: Option<Vec<f32>>,
-    mask_cov: Option<Vec<u8>>,
     order: usize,
 }
 
 impl PreparedPlane3d {
     #[inline]
-    fn sample_texel(&self, x: i32, y: i32) -> [f32; 4] {
-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
-            return [0.0; 4];
+    fn sample_premul_u8(&self, u_raw: f32, v_raw: f32) -> Option<[u32; 4]> {
+        let w_i = self.w as i32;
+        let h_i = self.h as i32;
+        if self.axis_aligned {
+            let ix = u_raw.floor() as i32;
+            let iy = v_raw.floor() as i32;
+            if ix < 0 || iy < 0 || ix >= w_i || iy >= h_i {
+                return None;
+            }
+            let p = self.layer.pixels[iy as usize * self.w + ix as usize];
+            if p == VIDEO_HOLE {
+                return None;
+            }
+            let a = 255 - (p >> 24);
+            if a == 0 {
+                return None;
+            }
+            return Some([(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff, a]);
         }
-        let p = self.layer.pixels[y as usize * self.w + x as usize];
-        if p == VIDEO_HOLE {
-            return [0.0; 4];
+        let u = u_raw - 0.5;
+        let v = v_raw - 0.5;
+        let u0f = u.floor();
+        let v0f = v.floor();
+        let u0 = u0f as i32;
+        let v0 = v0f as i32;
+        let fu = ((u - u0f) * 256.0 + 0.5) as u32;
+        let fv = ((v - v0f) * 256.0 + 0.5) as u32;
+        let iu = 256 - fu;
+        let iv = 256 - fv;
+        let (p00, p10, p01, p11) = if u0 >= 0 && v0 >= 0 && u0 + 1 < w_i && v0 + 1 < h_i {
+            let r0 = v0 as usize * self.w + u0 as usize;
+            let r1 = r0 + self.w;
+            (self.layer.pixels[r0], self.layer.pixels[r0 + 1], self.layer.pixels[r1], self.layer.pixels[r1 + 1])
+        } else {
+            let get = |x: i32, y: i32| -> u32 {
+                if x < 0 || y < 0 || x >= w_i || y >= h_i {
+                    VIDEO_HOLE
+                } else {
+                    self.layer.pixels[y as usize * self.w + x as usize]
+                }
+            };
+            (get(u0, v0), get(u0 + 1, v0), get(u0, v0 + 1), get(u0 + 1, v0 + 1))
+        };
+        if p00 == VIDEO_HOLE && p10 == VIDEO_HOLE && p01 == VIDEO_HOLE && p11 == VIDEO_HOLE {
+            return None;
         }
-        let alpha = (255 - (p >> 24)) as f32;
-        [((p >> 16) & 0xff) as f32, ((p >> 8) & 0xff) as f32, (p & 0xff) as f32, alpha]
+        let w00 = iu * iv;
+        let w10 = fu * iv;
+        let w01 = iu * fv;
+        let w11 = fu * fv;
+        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+        for (p, wgt) in [(p00, w00), (p10, w10), (p01, w01), (p11, w11)] {
+            if p != VIDEO_HOLE && wgt != 0 {
+                r += ((p >> 16) & 0xff) * wgt;
+                g += ((p >> 8) & 0xff) * wgt;
+                b += (p & 0xff) * wgt;
+                a += (255 - (p >> 24)) * wgt;
+            }
+        }
+        let sa = (a + 32768) >> 16;
+        if sa == 0 {
+            return None;
+        }
+        Some([((r + 32768) >> 16).min(sa), ((g + 32768) >> 16).min(sa), ((b + 32768) >> 16).min(sa), sa])
     }
 
     /// Sample this plane at document coordinate `(dx_doc, dy_doc)`; returns
@@ -4004,7 +4207,8 @@ impl PreparedPlane3d {
         if uw.abs() < 1e-7 {
             return None;
         }
-        let (src_x, src_y) = (ux / uw, uy / uw);
+        let inv_uw = 1.0 / uw;
+        let (src_x, src_y) = (ux * inv_uw, uy * inv_uw);
         let w_fwd = self.m_doc[3] * src_x + self.m_doc[7] * src_y + self.m_doc[15];
         if w_fwd <= 1e-4 {
             return None;
@@ -4013,78 +4217,61 @@ impl PreparedPlane3d {
         if u_raw < -0.5 || v_raw < -0.5 || u_raw > self.w as f32 + 0.5 || v_raw > self.h as f32 + 0.5 {
             return None;
         }
-        let (u, v) = (u_raw - 0.5, v_raw - 0.5);
-        let mut acc = if self.axis_aligned {
-            self.sample_texel(u_raw.floor() as i32, v_raw.floor() as i32)
-        } else {
-            let (u0, v0) = (u.floor(), v.floor());
-            let (fu, fv) = (u - u0, v - v0);
-            let (u0, v0) = (u0 as i32, v0 as i32);
-            let mut acc = [0.0f32; 4];
-            for (sx, sy, wgt) in [
-                (u0, v0, (1.0 - fu) * (1.0 - fv)),
-                (u0 + 1, v0, fu * (1.0 - fv)),
-                (u0, v0 + 1, (1.0 - fu) * fv),
-                (u0 + 1, v0 + 1, fu * fv),
-            ] {
-                if wgt > 0.0 {
-                    let s = self.sample_texel(sx, sy);
-                    for k in 0..4 {
-                        acc[k] += s[k] * wgt;
-                    }
-                }
-            }
-            acc
-        };
-        let mut a = acc[3] / 255.0;
-        let mut cover = 1.0f32;
-        if let Some(cov) = &self.clip_cov {
-            let (cu, cv) = (u.round() as i32, v.round() as i32);
-            cover *= if cu < 0 || cv < 0 || cu >= self.w as i32 || cv >= self.h as i32 {
-                0.0
-            } else {
-                cov[cv as usize * self.w + cu as usize].clamp(0.0, 1.0)
-            };
-        }
-        if let Some(cov) = &self.mask_cov {
-            let (cu, cv) = (u.round() as i32, v.round() as i32);
-            cover *= if cu < 0 || cv < 0 || cu >= self.w as i32 || cv >= self.h as i32 {
-                0.0
-            } else {
-                cov[cv as usize * self.w + cu as usize] as f32 / 255.0
-            };
-        }
-        if cover <= 0.0 {
-            return None;
-        }
-        if cover < 1.0 {
-            acc[0] *= cover;
-            acc[1] *= cover;
-            acc[2] *= cover;
-            a *= cover;
-        }
-        if a <= 0.002 {
-            return None;
-        }
-        if self.group_opacity < 1.0 {
-            acc[0] *= self.group_opacity;
-            acc[1] *= self.group_opacity;
-            acc[2] *= self.group_opacity;
-            a *= self.group_opacity;
-        }
+        let [sr, sg, sb, sa] = self.sample_premul_u8(u_raw, v_raw)?;
         let z_fwd = self.m_doc[2] * src_x + self.m_doc[6] * src_y + self.m_doc[14];
-        Some((z_fwd / w_fwd, [acc[0], acc[1], acc[2], a]))
+        Some((z_fwd / w_fwd, [sr as f32, sg as f32, sb as f32, sa as f32 / 255.0]))
     }
 
     fn composite_into(&self, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32, top: f32) {
+        let inv_scale = 1.0 / scale;
+        let dx0 = scroll_x + (self.x0 as f32 + 0.5) * inv_scale;
+        let dux = self.h_inv[0] * inv_scale;
+        let duy = self.h_inv[1] * inv_scale;
+        let duw = self.h_inv[2] * inv_scale;
+        let normal_blend = self.blend_mode == slop_style::BlendMode::Normal;
+        let max_u = self.w as f32 + 0.5;
+        let max_v = self.h as f32 + 0.5;
+        let cw_px = canvas.width;
         for py in self.y0..self.y1 {
-            let dy_doc = scroll_y + (py as f32 + 0.5 - top) / scale;
-            for px in self.x0..self.x1 {
-                let dx_doc = scroll_x + (px as f32 + 0.5) / scale;
-                if let Some((_, rgba)) = self.sample_at(dx_doc, dy_doc, scale) {
-                    let dst = &mut canvas.pixels[py as usize * canvas.width + px as usize];
-                    composite_pixel(dst, rgba[0], rgba[1], rgba[2], rgba[3], self.blend_mode);
+            let dy_doc = scroll_y + (py as f32 + 0.5 - top) * inv_scale;
+            let mut ux = self.h_inv[0] * dx0 + self.h_inv[3] * dy_doc + self.h_inv[6];
+            let mut uy = self.h_inv[1] * dx0 + self.h_inv[4] * dy_doc + self.h_inv[7];
+            let mut uw = self.h_inv[2] * dx0 + self.h_inv[5] * dy_doc + self.h_inv[8];
+            let dst_row = &mut canvas.pixels[py as usize * cw_px + self.x0 as usize..py as usize * cw_px + self.x1 as usize];
+            for dst in dst_row.iter_mut() {
+                if uw.abs() >= 1e-7 {
+                    let inv_uw = 1.0 / uw;
+                    let src_x = ux * inv_uw;
+                    let src_y = uy * inv_uw;
+                    let u_raw = (src_x - self.sx0) * scale;
+                    let v_raw = (src_y - self.sy0) * scale;
+                    if u_raw >= -0.5 && v_raw >= -0.5 && u_raw <= max_u && v_raw <= max_v {
+                        let w_fwd = self.m_doc[3] * src_x + self.m_doc[7] * src_y + self.m_doc[15];
+                        if w_fwd > 1e-4 {
+                            if let Some([sr, sg, sb, sa]) = self.sample_premul_u8(u_raw, v_raw) {
+                                if normal_blend {
+                                    let s_inv = 255 - sa;
+                                    if s_inv == 0 {
+                                        *dst = (sr << 16) | (sg << 8) | sb;
+                                    } else {
+                                        let d = *dst;
+                                        let d_inv = d >> 24;
+                                        let out_inv = if d_inv == 0 { 0 } else { div255_u32(d_inv * s_inv) };
+                                        let r = (sr + div255_u32(((d >> 16) & 0xff) * s_inv)).min(255);
+                                        let g = (sg + div255_u32(((d >> 8) & 0xff) * s_inv)).min(255);
+                                        let b = (sb + div255_u32((d & 0xff) * s_inv)).min(255);
+                                        *dst = (out_inv << 24) | (r << 16) | (g << 8) | b;
+                                    }
+                                } else {
+                                    composite_pixel(dst, sr as f32, sg as f32, sb as f32, sa as f32 / 255.0, self.blend_mode);
+                                }
+                            }
+                        }
+                    }
                 }
+                ux += dux;
+                uy += duy;
+                uw += duw;
             }
         }
     }
@@ -4178,21 +4365,38 @@ fn prepare_plane_3d(
         return None;
     }
 
-    let shifted: Vec<DisplayItem> = items
-        .iter()
-        .map(|i| {
-            let mut i = i.clone();
-            i.translate(snap_x - (bx - pad), snap_y);
-            i
-        })
-        .collect();
-    let mut layer = Canvas::new(w, h);
-    layer.clear(VIDEO_HOLE);
+    let can_paint_in_place = !items.iter().any(|i| matches!(i, DisplayItem::PushSticky { .. } | DisplayItem::PushFixed));
+    let shifted: Vec<DisplayItem>;
+    let paint_items: &[DisplayItem];
+    let (layer_sx, layer_sy): (f32, f32);
+    if can_paint_in_place {
+        shifted = Vec::new();
+        paint_items = items;
+        layer_sx = bx - pad - snap_x;
+        layer_sy = by - pad - snap_y;
+    } else {
+        shifted = items
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i.translate(snap_x - (bx - pad), snap_y);
+                i
+            })
+            .collect();
+        paint_items = &shifted;
+        layer_sx = 0.0;
+        layer_sy = by - pad;
+    }
+    let mut scratch = scaled.scratch_layers.pop().unwrap_or_default();
+    scratch.clear();
+    scratch.resize(w * h, VIDEO_HOLE);
+    let mut layer = Canvas::from_pixels(w, h, scratch);
     scaled.in_layer += 1;
     let whole = (0, 0, w as i32, h as i32);
-    paint_list(&mut layer, fonts, &shifted, images, scaled, 0.0, by - pad, scale, whole, &mut vec![whole]);
+    paint_list(&mut layer, fonts, paint_items, images, scaled, layer_sx, layer_sy, scale, whole, &mut vec![whole]);
     scaled.in_layer -= 1;
     if layer.pixels.iter().all(|&p| p == VIDEO_HOLE) {
+        recycle_scratch_layer(&mut scaled.scratch_layers, layer.pixels);
         for item in items {
             if let DisplayItem::Image { node, .. } = item {
                 scaled.place(*node, (x0, y0, x1 - x0, y1 - y0));
@@ -4232,6 +4436,53 @@ fn prepare_plane_3d(
             }
         })
     });
+    let op_u8 = (group_opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    if clip_cov.is_some() || mask_cov.is_some() || op_u8 < 255 {
+        let clip_slice = clip_cov.as_deref();
+        let mask_slice = mask_cov.as_deref();
+        for (i, p_ref) in layer.pixels.iter_mut().enumerate() {
+            let p = *p_ref;
+            if p == VIDEO_HOLE {
+                continue;
+            }
+            let mut cov = op_u8;
+            if let Some(cs) = clip_slice {
+                let c = (cs[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                if c == 0 {
+                    *p_ref = VIDEO_HOLE;
+                    continue;
+                }
+                if c < 255 {
+                    cov = div255_u32(cov * c);
+                }
+            }
+            if let Some(ms) = mask_slice {
+                let m = ms[i] as u32;
+                if m == 0 {
+                    *p_ref = VIDEO_HOLE;
+                    continue;
+                }
+                if m < 255 {
+                    cov = div255_u32(cov * m);
+                }
+            }
+            if cov == 0 {
+                *p_ref = VIDEO_HOLE;
+                continue;
+            }
+            if cov < 255 {
+                let sa = div255_u32((255 - (p >> 24)) * cov);
+                if sa == 0 {
+                    *p_ref = VIDEO_HOLE;
+                } else {
+                    let sr = div255_u32(((p >> 16) & 0xff) * cov).min(sa);
+                    let sg = div255_u32(((p >> 8) & 0xff) * cov).min(sa);
+                    let sb = div255_u32((p & 0xff) * cov).min(sa);
+                    *p_ref = ((255 - sa) << 24) | (sr << 16) | (sg << 8) | sb;
+                }
+            }
+        }
+    }
     let axis_aligned = !has_blur
         && m_doc[3].abs() < 1e-6
         && m_doc[7].abs() < 1e-6
@@ -4249,11 +4500,8 @@ fn prepare_plane_3d(
         y0,
         x1,
         y1,
-        group_opacity,
         blend_mode: t.blend_mode,
         axis_aligned,
-        clip_cov,
-        mask_cov,
         order,
     })
 }
@@ -4276,6 +4524,7 @@ fn paint_plane_3d(
 ) {
     if let Some(plane) = prepare_plane_3d(canvas, fonts, items, bounds, m_doc, t, images, scaled, scroll_x, scroll_y, scale, top, clip, 0) {
         plane.composite_into(canvas, scroll_x, scroll_y, scale, top);
+        recycle_scratch_layer(&mut scaled.scratch_layers, plane.layer.pixels);
     }
 }
 
@@ -4553,22 +4802,55 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             return;
         }
         if prepared.len() == 1 {
-            prepared[0].composite_into(canvas, scroll_x, scroll_y, scale, top);
+            let plane = prepared.pop().unwrap();
+            plane.composite_into(canvas, scroll_x, scroll_y, scale, top);
+            recycle_scratch_layer(&mut scaled.scratch_layers, plane.layer.pixels);
             return;
         }
-        // Per-pixel Z-sorted compositing across all planes in this 3D rendering
-        // context: accurately splits intersecting 3D planes and preserves
-        // translucency / anti-aliased edges by sorting covering fragments
-        // back-to-front (smaller Z first; tie-break by paint order).
+        // Partition planes whose screen-space bounding boxes do not overlap any
+        // other plane in this 3D rendering context: disjoint planes need no
+        // per-pixel Z-sorting and composite directly via `composite_into`.
+        let mut overlaps = vec![false; prepared.len()];
+        let mut any_overlap = false;
+        for i in 0..prepared.len() {
+            for j in (i + 1)..prepared.len() {
+                if prepared[i].x0 < prepared[j].x1
+                    && prepared[j].x0 < prepared[i].x1
+                    && prepared[i].y0 < prepared[j].y1
+                    && prepared[j].y0 < prepared[i].y1
+                {
+                    overlaps[i] = true;
+                    overlaps[j] = true;
+                    any_overlap = true;
+                }
+            }
+        }
+        for (i, p) in prepared.iter().enumerate() {
+            if !overlaps[i] {
+                p.composite_into(canvas, scroll_x, scroll_y, scale, top);
+            }
+        }
+        if !any_overlap {
+            for p in prepared {
+                recycle_scratch_layer(&mut scaled.scratch_layers, p.layer.pixels);
+            }
+            return;
+        }
+        // Per-pixel Z-sorted compositing across overlapping planes in this 3D
+        // rendering context: accurately splits intersecting 3D planes and
+        // preserves translucency / anti-aliased edges by sorting covering
+        // fragments back-to-front (smaller Z first; tie-break by paint order).
         let mut ux0 = i32::MAX;
         let mut uy0 = i32::MAX;
         let mut ux1 = i32::MIN;
         let mut uy1 = i32::MIN;
-        for p in &prepared {
-            ux0 = ux0.min(p.x0);
-            uy0 = uy0.min(p.y0);
-            ux1 = ux1.max(p.x1);
-            uy1 = uy1.max(p.y1);
+        for (i, p) in prepared.iter().enumerate() {
+            if overlaps[i] {
+                ux0 = ux0.min(p.x0);
+                uy0 = uy0.min(p.y0);
+                ux1 = ux1.max(p.x1);
+                uy1 = uy1.max(p.y1);
+            }
         }
         let mut active: Vec<usize> = Vec::with_capacity(prepared.len());
         let mut frags: Vec<(f32, usize, [f32; 4], slop_style::BlendMode)> = Vec::with_capacity(prepared.len());
@@ -4577,7 +4859,7 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
             let mut row_x0 = ux1;
             let mut row_x1 = ux0;
             for (idx, p) in prepared.iter().enumerate() {
-                if py >= p.y0 && py < p.y1 {
+                if overlaps[idx] && py >= p.y0 && py < p.y1 {
                     active.push(idx);
                     row_x0 = row_x0.min(p.x0);
                     row_x1 = row_x1.max(p.x1);
@@ -4623,6 +4905,9 @@ fn paint_transformed(canvas: &mut Canvas, fonts: &mut FontLibrary, items: &[Disp
                     composite_pixel(dst, rgba[0], rgba[1], rgba[2], rgba[3], blend);
                 }
             }
+        }
+        for p in prepared {
+            recycle_scratch_layer(&mut scaled.scratch_layers, p.layer.pixels);
         }
         return;
     }
@@ -7656,5 +7941,47 @@ mod video_hole_tests {
         let mut c_after = Canvas::new(300, 200);
         paint_viewport(&mut c_after, &mut fonts, &layout, &images, &mut cached_scaled, 15.0, 1.0, 0);
         assert_eq!(c_after.pixels, c_ref.pixels);
+    }
+
+    #[test]
+    fn fast_u32_backdrop_color_matrix_matches_f32_filter_chain() {
+        let ops = [
+            slop_style::FilterOp::Saturate(1.4),
+            slop_style::FilterOp::Brightness(0.92),
+            slop_style::FilterOp::Contrast(1.15),
+            slop_style::FilterOp::HueRotate(25.0),
+        ];
+        assert!(can_fast_u32_backdrop(&ops));
+        assert!(!can_fast_u32_backdrop(&[slop_style::FilterOp::Opacity(0.5)]));
+        let (w, h) = (32usize, 16usize);
+        let mut fast = Canvas::new(w, h);
+        let mut ref_buf = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 8) & 0xff) as u32;
+                let g = ((y * 16) & 0xff) as u32;
+                let b = (((x + y) * 7) & 0xff) as u32;
+                fast.pixels[y * w + x] = (r << 16) | (g << 8) | b;
+                ref_buf.push([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]);
+            }
+        }
+        for op in &ops {
+            let (mat, _) = op.color_matrix().unwrap();
+            apply_color_matrix_u32(&mut fast, 0, 0, w as i32, h as i32, &mat);
+        }
+        apply_filter_chain(&mut ref_buf, w, h, &ops, 1.0, [0.0, 0.0, w as f32, h as f32], true);
+        for i in 0..w * h {
+            let p = fast.pixels[i];
+            let fr = ((p >> 16) & 0xff) as i32;
+            let fg = ((p >> 8) & 0xff) as i32;
+            let fb = (p & 0xff) as i32;
+            let rr = (ref_buf[i][0].clamp(0.0, 1.0) * 255.0).round() as i32;
+            let rg = (ref_buf[i][1].clamp(0.0, 1.0) * 255.0).round() as i32;
+            let rb = (ref_buf[i][2].clamp(0.0, 1.0) * 255.0).round() as i32;
+            assert!(
+                (fr - rr).abs() <= 2 && (fg - rg).abs() <= 2 && (fb - rb).abs() <= 2,
+                "pixel {i}: fast=({fr},{fg},{fb}) ref=({rr},{rg},{rb})"
+            );
+        }
     }
 }
