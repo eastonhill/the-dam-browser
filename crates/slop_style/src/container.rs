@@ -112,6 +112,59 @@ fn is_style_fn(v: &CV) -> bool {
     matches!(v, CV::Function { name, .. } if name.eq_ignore_ascii_case("style"))
 }
 
+/// Calls `f` with every custom-property name (`--...`) referenced inside any
+/// `style(...)` query in a `@container` prelude. Returns `true` if a `style()`
+/// query was found whose custom-property dependencies cannot all be statically
+/// enumerated (for example dynamic `var(attr(...))` or a non-custom feature).
+pub(crate) fn collect_style_query_vars<'a>(prelude: &'a [CV], f: &mut dyn FnMut(&'a str)) -> bool {
+    fn walk_style_body<'a>(values: &'a [CV], f: &mut dyn FnMut(&'a str), found_any: &mut bool, unindexed: &mut bool) {
+        for v in values {
+            match v {
+                CV::Token(Token::Ident(s)) if s.starts_with("--") => {
+                    *found_any = true;
+                    f(s.as_str());
+                }
+                CV::Function { name, values: args } if name.eq_ignore_ascii_case("var") => {
+                    let mut got_var = false;
+                    let dyn_var = crate::values::for_each_var_ref(std::slice::from_ref(v), &mut |n| {
+                        got_var = true;
+                        *found_any = true;
+                        f(n);
+                    });
+                    if dyn_var || !got_var {
+                        *unindexed = true;
+                    }
+                    let _ = args;
+                }
+                CV::Function { values, .. } | CV::Block { values, .. } => {
+                    walk_style_body(values, f, found_any, unindexed);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn walk_prelude<'a>(values: &'a [CV], f: &mut dyn FnMut(&'a str), unindexed: &mut bool) {
+        for v in values {
+            match v {
+                CV::Function { name, values: inner } if name.eq_ignore_ascii_case("style") => {
+                    let mut found_any = false;
+                    walk_style_body(inner, f, &mut found_any, unindexed);
+                    if !found_any {
+                        *unindexed = true;
+                    }
+                }
+                CV::Function { values: inner, .. } | CV::Block { values: inner, .. } => {
+                    walk_prelude(inner, f, unindexed);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut unindexed = false;
+    walk_prelude(prelude, f, &mut unindexed);
+    unindexed
+}
+
 fn is_anchored_fn(v: &CV) -> bool {
     matches!(v, CV::Function { name, .. } if name.eq_ignore_ascii_case("anchored"))
 }

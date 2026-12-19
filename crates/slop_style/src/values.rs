@@ -1489,16 +1489,28 @@ impl std::hash::Hasher for FastHasher {
 
 pub type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
+fn empty_custom_own() -> std::sync::Arc<FastMap<String, (Vec<CV>, usize, bool)>> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<FastMap<String, (Vec<CV>, usize, bool)>>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(FastMap::default())))
+}
+
 /// Custom properties (`--name`): an element's own declarations on top of
-/// what it inherits. Sharing the parent's set instead of copying it keeps
-/// pages that declare hundreds of variables fast.
-#[derive(Debug, Default)]
+/// what it inherits. Sharing the parent's set (and own map via `Arc`) instead
+/// of copying it keeps pages that declare hundreds of variables fast, and makes
+/// reparenting chains during shallow custom-property propagation O(1) per layer.
+#[derive(Debug)]
 pub struct CustomProps {
     /// Values by name, with an id for the declaration that set them and whether
     /// the value is `attr()`-tainted (CSS Values 5 §7.2.2).
-    own: FastMap<String, (Vec<CV>, usize, bool)>,
+    own: std::sync::Arc<FastMap<String, (Vec<CV>, usize, bool)>>,
     parent: Option<std::sync::Arc<CustomProps>>,
     depth: u32,
+}
+
+impl Default for CustomProps {
+    fn default() -> Self {
+        CustomProps { own: empty_custom_own(), parent: None, depth: 0 }
+    }
 }
 
 /// The same set: the same values set at each level of the chain. (Two
@@ -1508,7 +1520,7 @@ impl PartialEq for CustomProps {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.depth == other.depth
-                && self.own == other.own
+                && (std::sync::Arc::ptr_eq(&self.own, &other.own) || *self.own == *other.own)
                 && match (&self.parent, &other.parent) {
                     (None, None) => true,
                     (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || **a == **b,
@@ -1519,12 +1531,15 @@ impl PartialEq for CustomProps {
 
 impl CustomProps {
     pub fn new(own: HashMap<String, Vec<CV>>) -> CustomProps {
-        CustomProps { own: own.into_iter().map(|(k, v)| (k, (v, 0, false))).collect(), parent: None, depth: 0 }
+        if own.is_empty() {
+            return CustomProps::default();
+        }
+        CustomProps { own: std::sync::Arc::new(own.into_iter().map(|(k, v)| (k, (v, 0, false))).collect()), parent: None, depth: 0 }
     }
 
     /// An empty set that inherits from `parent`, for adding declarations to.
     pub fn child_of(parent: &std::sync::Arc<CustomProps>) -> CustomProps {
-        CustomProps { own: FastMap::default(), parent: Some(parent.clone()), depth: parent.depth + 1 }
+        CustomProps { own: empty_custom_own(), parent: Some(parent.clone()), depth: parent.depth + 1 }
     }
 
     fn entry(&self, name: &str) -> Option<&(Vec<CV>, usize, bool)> {
@@ -1558,11 +1573,11 @@ impl CustomProps {
     }
 
     pub fn insert(&mut self, name: String, value: Vec<CV>, source: usize) {
-        self.own.insert(name, (value, source, false));
+        std::sync::Arc::make_mut(&mut self.own).insert(name, (value, source, false));
     }
 
     pub fn insert_tainted(&mut self, name: String, value: Vec<CV>, source: usize, tainted: bool) {
-        self.own.insert(name, (value, source, tainted));
+        std::sync::Arc::make_mut(&mut self.own).insert(name, (value, source, tainted));
     }
 
     pub fn is_empty_here(&self) -> bool {
@@ -1576,7 +1591,7 @@ impl CustomProps {
         let mut out = Vec::new();
         let mut at = Some(self);
         while let Some(c) = at {
-            for (k, (v, _, _)) in &c.own {
+            for (k, (v, _, _)) in c.own.iter() {
                 if seen.insert(k.as_str()) && !v.is_empty() {
                     out.push(k.clone());
                 }
@@ -1588,7 +1603,7 @@ impl CustomProps {
     }
 
     /// Bound the chain: past some depth, copy everything into one level.
-    pub fn finish(mut self) -> CustomProps {
+    pub fn finish(self) -> CustomProps {
         if self.depth <= 64 {
             return self;
         }
@@ -1600,13 +1615,225 @@ impl CustomProps {
             at = c.parent.as_deref();
         }
         for c in levels.into_iter().rev() {
-            for (k, v) in &c.own {
+            for (k, v) in c.own.iter() {
                 all.insert(k.clone(), v.clone());
             }
         }
-        all.extend(std::mem::take(&mut self.own));
-        CustomProps { own: all, parent: None, depth: 0 }
+        for (k, v) in self.own.iter() {
+            all.insert(k.clone(), v.clone());
+        }
+        CustomProps { own: std::sync::Arc::new(all), parent: None, depth: 0 }
     }
+
+    /// Return the names of all custom properties whose effective value or
+    /// `attr()`-taint flag differs between `old` and `self`.
+    pub fn changed_names_since(&self, old: &Self) -> Vec<String> {
+        if std::ptr::eq(self, old) {
+            return Vec::new();
+        }
+        let same_entry = |a: Option<&(Vec<CV>, usize, bool)>, b: Option<&(Vec<CV>, usize, bool)>| match (a, b) {
+            (Some((va, _, ta)), Some((vb, _, tb))) => va == vb && ta == tb,
+            (None, None) => true,
+            _ => false,
+        };
+        let mut out = Vec::new();
+        // Fast path 1: `self` is a direct child of `old` (added own declarations).
+        if self.parent.as_deref().is_some_and(|p| std::ptr::eq(p, old)) {
+            for (k, v) in self.own.iter() {
+                if !same_entry(old.entry(k), Some(v)) {
+                    out.push(k.clone());
+                }
+            }
+            return out;
+        }
+        // Fast path 2: `old` is a direct child of `self` (removed all own declarations).
+        if old.parent.as_deref().is_some_and(|p| std::ptr::eq(p, self)) {
+            for (k, v) in old.own.iter() {
+                if !same_entry(Some(v), self.entry(k)) {
+                    out.push(k.clone());
+                }
+            }
+            return out;
+        }
+        // Fast path 3: `self` and `old` share the exact same parent pointer.
+        let same_parent = match (&self.parent, &old.parent) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if same_parent {
+            if std::sync::Arc::ptr_eq(&self.own, &old.own) {
+                return out;
+            }
+            for (k, v) in self.own.iter() {
+                match old.own.get(k) {
+                    Some(ov) => {
+                        if v.0 != ov.0 || v.2 != ov.2 {
+                            out.push(k.clone());
+                        }
+                    }
+                    None => {
+                        if !same_entry(old.entry(k), Some(v)) {
+                            out.push(k.clone());
+                        }
+                    }
+                }
+            }
+            for (k, ov) in old.own.iter() {
+                if !self.own.contains_key(k) && !same_entry(Some(ov), self.entry(k)) {
+                    out.push(k.clone());
+                }
+            }
+            return out;
+        }
+        // General path: walk both chains and diff all touched names.
+        let mut seen: std::collections::HashSet<&str, std::hash::BuildHasherDefault<FastHasher>> = Default::default();
+        let mut at = Some(self);
+        while let Some(c) = at {
+            if std::ptr::eq(c, old) {
+                break;
+            }
+            for k in c.own.keys() {
+                if seen.insert(k.as_str()) && !same_entry(old.entry(k), self.entry(k)) {
+                    out.push(k.clone());
+                }
+            }
+            at = c.parent.as_deref();
+        }
+        let mut at = Some(old);
+        while let Some(c) = at {
+            if std::ptr::eq(c, self) {
+                break;
+            }
+            for k in c.own.keys() {
+                if seen.insert(k.as_str()) && !same_entry(old.entry(k), self.entry(k)) {
+                    out.push(k.clone());
+                }
+            }
+            at = c.parent.as_deref();
+        }
+        out
+    }
+
+    /// Reparent `cur` onto an already-reparented ancestor present in `cache`
+    /// (keyed by `Arc::as_ptr` of the old `CustomProps`, storing `(old_keepalive, new)`).
+    /// Falls back to a cached value-equality match against `old_root` when an
+    /// earlier shallow restyle recreated an equal-by-value `Arc<CustomProps>`,
+    /// and returns `None` only if `cur`'s chain does not reach `old_root`
+    /// (for example when `finish()` flattened a chain at depth > 64).
+    pub fn reparent_cached(
+        cur: &std::sync::Arc<CustomProps>,
+        old_root: &std::sync::Arc<CustomProps>,
+        new_root: &std::sync::Arc<CustomProps>,
+        cache: &mut FastMap<usize, (std::sync::Arc<CustomProps>, std::sync::Arc<CustomProps>)>,
+    ) -> Option<std::sync::Arc<CustomProps>> {
+        let cur_ptr = std::sync::Arc::as_ptr(cur) as usize;
+        if let Some((_, mapped)) = cache.get(&cur_ptr) {
+            return Some(mapped.clone());
+        }
+        let mut chain: Vec<&std::sync::Arc<CustomProps>> = Vec::new();
+        let mut at = cur;
+        let mut found: Option<std::sync::Arc<CustomProps>> = None;
+        loop {
+            chain.push(at);
+            let Some(parent) = at.parent.as_ref() else {
+                break;
+            };
+            let p_ptr = std::sync::Arc::as_ptr(parent) as usize;
+            if let Some((_, mapped)) = cache.get(&p_ptr) {
+                found = Some(mapped.clone());
+                break;
+            }
+            at = parent;
+        }
+        let mut acc = match found {
+            Some(m) => m,
+            None => {
+                // Value-equality fallback: an earlier shallow restyle may have
+                // kept an equal-by-value `Arc<CustomProps>` with a different pointer.
+                let mut matched_idx = None;
+                for (i, layer) in chain.iter().enumerate().rev() {
+                    if layer.depth == old_root.depth && ***layer == **old_root {
+                        matched_idx = Some(i);
+                        break;
+                    }
+                }
+                let idx = matched_idx?;
+                let matched_layer = chain[idx];
+                cache.insert(
+                    std::sync::Arc::as_ptr(matched_layer) as usize,
+                    (matched_layer.clone(), new_root.clone()),
+                );
+                chain.truncate(idx);
+                new_root.clone()
+            }
+        };
+        for layer in chain.into_iter().rev() {
+            let depth = acc.depth + 1;
+            let next = std::sync::Arc::new(
+                CustomProps {
+                    own: std::sync::Arc::clone(&layer.own),
+                    parent: Some(acc),
+                    depth,
+                }
+                .finish(),
+            );
+            cache.insert(std::sync::Arc::as_ptr(layer) as usize, (layer.clone(), next.clone()));
+            acc = next;
+        }
+        Some(acc)
+    }
+}
+
+/// Call `f` with every statically-named `var(--name, ...)` referenced in
+/// `values` (borrowing directly from `values`, fallbacks included).
+/// Returns `true` if any `var()` uses a dynamically computed name (such as
+/// `var(attr(...))` or `var(var(...))`).
+pub fn for_each_var_ref<'a>(values: &'a [CV], f: &mut dyn FnMut(&'a str)) -> bool {
+    let mut dynamic = false;
+    for v in values {
+        match v {
+            CV::Function { name, values: args } if name.eq_ignore_ascii_case("var") => {
+                let mut parts = args.splitn(2, |a| *a == CV::Token(Token::Comma));
+                let first_raw = parts.next().unwrap_or(&[]);
+                let fallback = parts.next();
+                let mut only: Option<&CV> = None;
+                let mut count = 0usize;
+                for x in first_raw {
+                    if !x.is_whitespace() {
+                        count += 1;
+                        if count == 1 {
+                            only = Some(x);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let first_unwrapped = match only {
+                    Some(CV::Block { open: '{', values: inner }) if count == 1 => inner.as_slice(),
+                    _ => first_raw,
+                };
+                if contains_var_or_attr(first_unwrapped) {
+                    dynamic = true;
+                    let _ = for_each_var_ref(first_unwrapped, f);
+                } else if let Some(var_name) = single(first_unwrapped).and_then(|x| x.ident()).filter(|n| n.starts_with("--") && n.len() > 2) {
+                    f(var_name);
+                }
+                if let Some(fb) = fallback {
+                    if for_each_var_ref(fb, f) {
+                        dynamic = true;
+                    }
+                }
+            }
+            CV::Function { values, .. } | CV::Block { values, .. } => {
+                if for_each_var_ref(values, f) {
+                    dynamic = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    dynamic
 }
 
 /// Call `f` with every name `var()` refers to in `values`, fallbacks too.

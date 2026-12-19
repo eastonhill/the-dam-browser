@@ -3259,7 +3259,9 @@ impl ComputedStyle {
     /// identical to `other`. When true on a shallow restyle root whose direct
     /// element children do not explicitly use `inherit` on a non-inherited
     /// property, descendants do not need restyling.
-    pub fn inherited_for_children_eq(&self, other: &Self) -> bool {
+    /// True when every inherited property (excluding custom properties `--*`)
+    /// has the same value on `self` and `other`.
+    pub fn inherited_for_children_eq_ignoring_custom(&self, other: &Self) -> bool {
         let in_xform = |s: &Self| {
             s.in_transform || (s.has_transform() && s.display != Display::Inline && s.table_column == 0)
         };
@@ -3376,13 +3378,20 @@ impl ComputedStyle {
             && self.scrollbar_thumb == other.scrollbar_thumb
             && self.scrollbar_track == other.scrollbar_track
             && self.justify_items_legacy == other.justify_items_legacy
-            && (Arc::ptr_eq(&self.custom, &other.custom) || self.custom == other.custom)
             && match (&self.svg_inherited, &other.svg_inherited) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
                 _ => false,
             }
             && self.extra_computed == other.extra_computed
+    }
+
+    /// True when every inherited property (including custom properties `--*`)
+    /// has the same value on `self` and `other`.
+    #[inline]
+    pub fn inherited_for_children_eq(&self, other: &Self) -> bool {
+        self.inherited_for_children_eq_ignoring_custom(other)
+            && (Arc::ptr_eq(&self.custom, &other.custom) || self.custom == other.custom)
     }
 
     #[cold]
@@ -10033,6 +10042,8 @@ const WHOLE_SUBTREE: u32 = u32::MAX;
 #[derive(Clone, Debug)]
 enum SubjectKey<'a> {
     WholeSubtree,
+    /// Subject includes `:root` — can only match `doc_el`, never any descendant.
+    RootOnly,
     Id(&'a str),
     Class(&'a str),
     Tag(&'a str),
@@ -10186,9 +10197,10 @@ impl<'a> SubjectFilter<'a> {
         }
     }
 
-    fn add_key(&mut self, key: &'a SubjectKey<'a>) -> bool {
+    fn add_key(&mut self, key: &SubjectKey<'a>) -> bool {
         match key {
             SubjectKey::WholeSubtree => false,
+            SubjectKey::RootOnly => true,
             SubjectKey::Id(s) => {
                 Self::push_unique(&mut self.ids, s);
                 true
@@ -10258,6 +10270,9 @@ fn extract_subject_key<'a>(
     if c.pseudo_classes.iter().any(|p| matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_) | PseudoClass::HasSlotted(_))) {
         return SubjectKey::WholeSubtree;
     }
+    if c.pseudo_classes.iter().any(|p| matches!(p, PseudoClass::Root)) {
+        return SubjectKey::RootOnly;
+    }
     if let Some(id) = c.ids.first() {
         return SubjectKey::Id(id.as_str());
     }
@@ -10309,6 +10324,812 @@ fn extract_subject_key<'a>(
         }
     }
     SubjectKey::WholeSubtree
+}
+
+fn extract_subject_key_fast<'a>(c: &'a slop_css::selector::Compound, depth: u8) -> SubjectKey<'a> {
+    use slop_css::selector::PseudoClass;
+    if !c.part_names.is_empty() || c.slotted_compound.is_some() {
+        return SubjectKey::WholeSubtree;
+    }
+    if c.pseudo_classes.iter().any(|p| matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_) | PseudoClass::HasSlotted(_))) {
+        return SubjectKey::WholeSubtree;
+    }
+    if c.pseudo_classes.iter().any(|p| matches!(p, PseudoClass::Root)) {
+        return SubjectKey::RootOnly;
+    }
+    if let Some(id) = c.ids.first() {
+        return SubjectKey::Id(id.as_str());
+    }
+    if let Some(tag) = c.tag.as_deref().filter(|t| t.contains('-')) {
+        return SubjectKey::Tag(tag);
+    }
+    if let Some(cls) = c.classes.iter().find(|cls| cls.as_str() != "style-scope").or_else(|| c.classes.first()) {
+        return SubjectKey::Class(cls.as_str());
+    }
+    if let Some(tag) = c.tag.as_deref() {
+        if !c.attrs.is_empty() {
+            return SubjectKey::Attr(c.attrs[0].name.as_str());
+        }
+        return SubjectKey::Tag(tag);
+    }
+    if let Some(a) = c.attrs.first() {
+        return SubjectKey::Attr(a.name.as_str());
+    }
+    if depth < 2 {
+        for p in &c.pseudo_classes {
+            if let PseudoClass::Is(list) | PseudoClass::Where(list) = p && !list.is_empty() {
+                let mut keys = Vec::with_capacity(list.len());
+                let mut ok = true;
+                for s in list {
+                    let k = extract_subject_key_fast(s.subject(), depth + 1);
+                    if matches!(k, SubjectKey::WholeSubtree) {
+                        ok = false;
+                        break;
+                    }
+                    keys.push(k);
+                }
+                if ok && !keys.is_empty() {
+                    return SubjectKey::Any(keys);
+                }
+            }
+        }
+    }
+    SubjectKey::WholeSubtree
+}
+
+#[derive(Default)]
+struct OwnedSubjectFilter {
+    ids: Vec<String>,
+    classes: Vec<String>,
+    tags: Vec<String>,
+    attrs: Vec<String>,
+}
+
+impl OwnedSubjectFilter {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
+    }
+
+    fn push_unique(vec: &mut Vec<String>, v: &str) {
+        if !vec.iter().any(|x| x == v) {
+            vec.push(v.to_string());
+        }
+    }
+
+    fn add_key(&mut self, key: &SubjectKey<'_>) -> bool {
+        match key {
+            SubjectKey::WholeSubtree => false,
+            SubjectKey::RootOnly => true,
+            SubjectKey::Id(s) => {
+                Self::push_unique(&mut self.ids, s);
+                true
+            }
+            SubjectKey::Class(s) => {
+                Self::push_unique(&mut self.classes, s);
+                true
+            }
+            SubjectKey::Tag(s) => {
+                Self::push_unique(&mut self.tags, s);
+                true
+            }
+            SubjectKey::Attr(s) => {
+                Self::push_unique(&mut self.attrs, s);
+                true
+            }
+            SubjectKey::Any(list) => list.iter().all(|k| self.add_key(k)),
+        }
+    }
+
+    fn extend_from(&mut self, other: &OwnedSubjectFilter) {
+        for s in &other.ids {
+            Self::push_unique(&mut self.ids, s);
+        }
+        for s in &other.classes {
+            Self::push_unique(&mut self.classes, s);
+        }
+        for s in &other.tags {
+            Self::push_unique(&mut self.tags, s);
+        }
+        for s in &other.attrs {
+            Self::push_unique(&mut self.attrs, s);
+        }
+    }
+
+    #[inline]
+    fn matches(&self, e: &slop_html::ElementData) -> bool {
+        if !self.ids.is_empty() && e.attr("id").is_some_and(|v| self.ids.iter().any(|x| x == v)) {
+            return true;
+        }
+        if !self.tags.is_empty() {
+            if e.namespace == slop_html::Namespace::Html {
+                if self.tags.iter().any(|t| t == e.name.as_str()) {
+                    return true;
+                }
+            } else if self.tags.iter().any(|t| e.name.eq_ignore_ascii_case(t)) {
+                return true;
+            }
+        }
+        if !self.classes.is_empty()
+            && e.attr("class").is_some_and(|cls| cls.split_ascii_whitespace().any(|c| self.classes.iter().any(|x| x == c)))
+        {
+            return true;
+        }
+        if !self.attrs.is_empty()
+            && e.attrs.iter().any(|a| self.attrs.iter().any(|fa| a.name.eq_ignore_ascii_case(fa)))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[inline]
+fn is_tracked_pseudo_element(subj: &slop_css::selector::Compound) -> bool {
+    if !subj.pseudo_element {
+        return true;
+    }
+    matches!(
+        subj.pseudo_name.as_deref(),
+        Some(
+            "before"
+                | "after"
+                | "placeholder"
+                | "-webkit-input-placeholder"
+                | "-moz-placeholder"
+                | "-ms-input-placeholder"
+                | "first-letter"
+                | "first-line"
+                | "marker"
+                | "details-content"
+                | "details-content::before"
+                | "details-content::after"
+                | "details-content::first-letter"
+                | "details-content::first-line"
+                | "file-selector-button"
+                | "scroll-marker"
+                | "scroll-marker-group"
+        )
+    )
+}
+
+#[inline]
+fn is_descendant_tracked_selector(sel: &Selector) -> bool {
+    let subj = sel.subject();
+    is_tracked_pseudo_element(subj)
+        && !subj.pseudo_classes.iter().any(|p| matches!(p, slop_css::selector::PseudoClass::Root))
+}
+
+/// Per-`Arc<Stylesheet>` custom-property dependency summary, cached globally
+/// (weak-validated against the `Arc<Stylesheet>` so script + renderer threads
+/// and incremental `PreparedSheets` rebuilds reuse it with zero rescanning).
+/// Scans `StyleRule` declarations once per rule (not once per flattened selector)
+/// and lazily extracts `OwnedSubjectFilter`s only for variables that actually mutate.
+#[derive(Default)]
+struct SheetVarIndex {
+    /// Custom property `--name` -> count of descendant-tracked selectors
+    /// referencing it in this `Stylesheet` (saturated at `u16::MAX`).
+    /// Enables O(1) bailout on high-fanout variables (e.g. `--yt-spec-*` > 128
+    /// selectors) without scanning rules for subject keys.
+    vars: values::FastMap<String, u16>,
+    animated_vars: std::collections::HashSet<String, std::hash::BuildHasherDefault<values::FastHasher>>,
+    has_dynamic_var: bool,
+    has_unindexed_style_query: bool,
+    consumers: std::sync::Mutex<values::FastMap<String, Option<Arc<OwnedSubjectFilter>>>>,
+}
+
+impl SheetVarIndex {
+    fn build(sheet: &Stylesheet) -> Self {
+        fn add_count(vars: &mut values::FastMap<String, u16>, name: &str, count: u16) {
+            if let Some(c) = vars.get_mut(name) {
+                *c = c.saturating_add(count);
+            } else {
+                vars.insert(name.to_string(), count);
+            }
+        }
+        fn walk_rules<'a>(
+            rules: &'a [Rule],
+            enclosing_c_vars: &mut Vec<&'a str>,
+            rule_vars: &mut Vec<&'a str>,
+            vc: &mut SheetVarIndex,
+        ) {
+            for rule in rules {
+                match rule {
+                    Rule::Style(sr) => {
+                        let sel_count = sr.selectors.iter().filter(|s| is_descendant_tracked_selector(s)).count();
+                        if sel_count == 0 {
+                            continue;
+                        }
+                        let sel_u16 = sel_count.min(u16::MAX as usize) as u16;
+                        rule_vars.clear();
+                        for &cv in enclosing_c_vars.iter() {
+                            if !rule_vars.contains(&cv) {
+                                rule_vars.push(cv);
+                            }
+                        }
+                        for d in &sr.declarations {
+                            if !d.value.iter().any(|cv| matches!(cv, CV::Function { .. } | CV::Block { .. })) {
+                                continue;
+                            }
+                            let dyn_var = values::for_each_var_ref(&d.value, &mut |name| {
+                                if !rule_vars.contains(&name) {
+                                    rule_vars.push(name);
+                                }
+                            });
+                            if dyn_var {
+                                vc.has_dynamic_var = true;
+                            }
+                        }
+                        for &name in rule_vars.iter() {
+                            add_count(&mut vc.vars, name, sel_u16);
+                        }
+                    }
+                    Rule::Media { rules, .. } | Rule::Group(rules) | Rule::Layer { rules: Some(rules), .. } => {
+                        walk_rules(rules, enclosing_c_vars, rule_vars, vc);
+                    }
+                    Rule::Container { query, rules } => {
+                        let prev_len = enclosing_c_vars.len();
+                        let unindexed = container::collect_style_query_vars(query, &mut |name| {
+                            if !enclosing_c_vars.contains(&name) {
+                                enclosing_c_vars.push(name);
+                            }
+                        });
+                        if unindexed {
+                            vc.has_unindexed_style_query = true;
+                        }
+                        walk_rules(rules, enclosing_c_vars, rule_vars, vc);
+                        enclosing_c_vars.truncate(prev_len);
+                    }
+                    Rule::Keyframes { frames, .. } => {
+                        for (_, decls) in frames {
+                            for d in decls {
+                                if !d.value.iter().any(|cv| matches!(cv, CV::Function { .. } | CV::Block { .. })) {
+                                    continue;
+                                }
+                                let dyn_var = values::for_each_var_ref(&d.value, &mut |name| {
+                                    if !vc.animated_vars.contains(name) {
+                                        vc.animated_vars.insert(name.to_string());
+                                    }
+                                });
+                                if dyn_var {
+                                    vc.has_dynamic_var = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut vc = Self::default();
+        let mut enclosing_c_vars: Vec<&str> = Vec::new();
+        let mut rule_vars: Vec<&str> = Vec::new();
+        walk_rules(&sheet.rules, &mut enclosing_c_vars, &mut rule_vars, &mut vc);
+        vc
+    }
+
+    /// Merge subject filters for all `vars` present in this `Stylesheet` into
+    /// `out`, scanning `sheet.rules` at most once for all uncached vars in the
+    /// batch. Returns `false` if any var requires a `WholeSubtree` or `>128`
+    /// selector bailout.
+    fn consumers_for_batch(&self, sheet: &Stylesheet, vars: &[&str], out: &mut OwnedSubjectFilter) -> bool {
+        let mut missing: Vec<&str> = Vec::new();
+        {
+            let guard = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
+            for &v in vars {
+                if let Some(cached) = guard.get(v) {
+                    let Some(sf) = cached else {
+                        return false;
+                    };
+                    out.extend_from(sf);
+                } else {
+                    missing.push(v);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return true;
+        }
+        let mut filters: Vec<OwnedSubjectFilter> = (0..missing.len()).map(|_| OwnedSubjectFilter::default()).collect();
+        let mut counts: Vec<usize> = vec![0; missing.len()];
+        let mut bailed: Vec<bool> = vec![false; missing.len()];
+        let mut enclosing_mask: Vec<bool> = vec![false; missing.len()];
+        let mut rule_hits: Vec<usize> = Vec::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn collect(
+            rules: &[Rule],
+            missing: &[&str],
+            enclosing_mask: &mut [bool],
+            rule_hits: &mut Vec<usize>,
+            filters: &mut [OwnedSubjectFilter],
+            counts: &mut [usize],
+            bailed: &mut [bool],
+        ) {
+            for rule in rules {
+                match rule {
+                    Rule::Style(sr) => {
+                        rule_hits.clear();
+                        for (idx, &enc) in enclosing_mask.iter().enumerate() {
+                            if enc && !bailed[idx] {
+                                rule_hits.push(idx);
+                            }
+                        }
+                        for d in &sr.declarations {
+                            if !d.value.iter().any(|cv| matches!(cv, CV::Function { .. } | CV::Block { .. })) {
+                                continue;
+                            }
+                            let _ = values::for_each_var_ref(&d.value, &mut |n| {
+                                if let Some(idx) = missing.iter().position(|&m| m == n)
+                                    && !bailed[idx]
+                                    && !rule_hits.contains(&idx)
+                                {
+                                    rule_hits.push(idx);
+                                }
+                            });
+                        }
+                        if rule_hits.is_empty() {
+                            continue;
+                        }
+                        for sel in &sr.selectors {
+                            if !is_descendant_tracked_selector(sel) {
+                                continue;
+                            }
+                            let key = extract_subject_key_fast(sel.subject(), 0);
+                            for &idx in rule_hits.iter() {
+                                if bailed[idx] {
+                                    continue;
+                                }
+                                counts[idx] += 1;
+                                if counts[idx] > 128 || !filters[idx].add_key(&key) {
+                                    bailed[idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    Rule::Media { rules, .. } | Rule::Group(rules) | Rule::Layer { rules: Some(rules), .. } => {
+                        collect(rules, missing, enclosing_mask, rule_hits, filters, counts, bailed);
+                    }
+                    Rule::Container { query, rules } => {
+                        let mut added: Vec<usize> = Vec::new();
+                        let _ = container::collect_style_query_vars(query, &mut |n| {
+                            if let Some(idx) = missing.iter().position(|&m| m == n)
+                                && !enclosing_mask[idx]
+                            {
+                                enclosing_mask[idx] = true;
+                                added.push(idx);
+                            }
+                        });
+                        collect(rules, missing, enclosing_mask, rule_hits, filters, counts, bailed);
+                        for idx in added {
+                            enclosing_mask[idx] = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect(&sheet.rules, &missing, &mut enclosing_mask, &mut rule_hits, &mut filters, &mut counts, &mut bailed);
+        let mut ok = true;
+        {
+            let mut guard = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, (v, sf)) in missing.into_iter().zip(filters.into_iter()).enumerate() {
+                if bailed[i] {
+                    guard.insert(v.to_string(), None);
+                    ok = false;
+                } else {
+                    if ok {
+                        out.extend_from(&sf);
+                    }
+                    guard.insert(v.to_string(), Some(Arc::new(sf)));
+                }
+            }
+        }
+        ok
+    }
+}
+
+fn sheet_var_indices_for(author: &[AuthorSheet], dbg_restyle: bool) -> Vec<Arc<SheetVarIndex>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<values::FastMap<usize, (std::sync::Weak<Stylesheet>, Arc<SheetVarIndex>)>>,
+    > = std::sync::OnceLock::new();
+    let t0 = if dbg_restyle { Some(std::time::Instant::now()) } else { None };
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(values::FastMap::default()));
+    let mut out: Vec<Option<Arc<SheetVarIndex>>> = Vec::with_capacity(author.len());
+    let mut missing: Vec<(usize, usize)> = Vec::new();
+    let mut cached_hits = 0usize;
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, s) in author.iter().enumerate() {
+            let key = Arc::as_ptr(&s.sheet) as usize;
+            if let Some((weak, idx)) = guard.get(&key)
+                && weak.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, &s.sheet))
+            {
+                out.push(Some(Arc::clone(idx)));
+                cached_hits += 1;
+            } else {
+                out.push(None);
+                missing.push((i, key));
+            }
+        }
+    }
+    let built_count = missing.len();
+    if !missing.is_empty() {
+        let mut newly_built: Vec<(usize, usize, Arc<SheetVarIndex>)> = Vec::with_capacity(missing.len());
+        // Deduplicate identical `Arc<Stylesheet>`s within the same `author` slice
+        // (for example shared shadow-root stylesheets).
+        let mut local: values::FastMap<usize, Arc<SheetVarIndex>> = values::FastMap::default();
+        for (i, key) in missing {
+            let idx = if let Some(existing) = local.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let built = Arc::new(SheetVarIndex::build(&author[i].sheet));
+                local.insert(key, Arc::clone(&built));
+                built
+            };
+            newly_built.push((i, key, idx));
+        }
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 512 {
+            guard.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        for (i, key, idx) in newly_built {
+            guard.entry(key).or_insert_with(|| (Arc::downgrade(&author[i].sheet), Arc::clone(&idx)));
+            out[i] = Some(idx);
+        }
+    }
+    if let Some(t0) = t0 {
+        eprintln!(
+            "[restyle] SheetVarIndex: sheets={} cached={} built={} in {:.2} ms",
+            author.len(),
+            cached_hits,
+            built_count,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    out.into_iter().map(|x| x.unwrap()).collect()
+}
+
+/// Returns `true` if `root` has at least `min_nodes` composed descendants
+/// (used to skip stylesheet var-consumer scans for small subtrees).
+fn subtree_has_at_least(doc: &Document, root: NodeId, min_nodes: usize) -> bool {
+    let mut count = 0usize;
+    let mut stack: Vec<NodeId> = doc.children(root).to_vec();
+    if let Some(sr) = doc.shadow_root(root) {
+        stack.push(sr);
+    }
+    while let Some(n) = stack.pop() {
+        count += 1;
+        if count >= min_nodes {
+            return true;
+        }
+        stack.extend_from_slice(doc.children(n));
+        if let Some(sr) = doc.shadow_root(n) {
+            stack.push(sr);
+        }
+    }
+    false
+}
+
+#[inline]
+fn str_contains_ascii_var_fn(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    for i in 0..=b.len() - 4 {
+        if b[i + 3] == b'('
+            && (b[i] | 0x20) == b'v'
+            && (b[i + 1] | 0x20) == b'a'
+            && (b[i + 2] | 0x20) == b'r'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn inline_style_uses_any_var(s: &str, changed: &[String]) -> bool {
+    if !str_contains_ascii_var_fn(s) {
+        return false;
+    }
+    let decls = slop_css::parse_declarations(s);
+    for d in &decls {
+        let mut hit = false;
+        let dyn_var = values::for_each_var_ref(&d.value, &mut |name| {
+            if changed.iter().any(|c| c == name) {
+                hit = true;
+            }
+        });
+        if dyn_var || hit {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn reparent_style_rc(
+    rc: &mut Rc<ComputedStyle>,
+    new_custom: Arc<values::CustomProps>,
+    reparented_rc: &mut values::FastMap<(usize, usize), (Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+) {
+    if Arc::ptr_eq(&rc.custom, &new_custom) {
+        return;
+    }
+    if Rc::strong_count(rc) == 1 {
+        Rc::make_mut(rc).custom = new_custom;
+        return;
+    }
+    let key = (Rc::as_ptr(rc) as usize, Arc::as_ptr(&new_custom) as usize);
+    if let Some((_, mapped)) = reparented_rc.get(&key) {
+        *rc = mapped.clone();
+        return;
+    }
+    let mut cloned = (**rc).clone();
+    cloned.custom = new_custom;
+    let new_rc = Rc::new(cloned);
+    reparented_rc.insert(key, (rc.clone(), new_rc.clone()));
+    *rc = new_rc;
+}
+
+#[inline]
+fn flat_depth(doc: &Document, mut n: NodeId) -> usize {
+    let mut d = 0;
+    while let Some(p) = doc.flat_parent(n) {
+        d += 1;
+        if p == Document::ROOT {
+            break;
+        }
+        n = p;
+    }
+    d
+}
+
+/// Propagate a custom-property-only change on shallow `root` across its
+/// composed descendants without restyling unaffected nodes: reparents
+/// `CustomProps` chains (in-place when `Rc` is unique, deduplicated when
+/// shared) and enqueues only descendants whose stylesheet rules, `@keyframes`,
+/// `@container style(...)`, `@position-try`, or inline `style` attributes
+/// reference one of `changed_vars`.
+#[allow(clippy::too_many_arguments)]
+fn propagate_custom_props<'a>(
+    p: &Prepared<'a>,
+    doc: &Document,
+    map: &mut StyleMap,
+    root: NodeId,
+    doc_el: Option<NodeId>,
+    old_custom: &Arc<values::CustomProps>,
+    new_custom: &Arc<values::CustomProps>,
+    changed_vars: &[String],
+    root_set: &mut std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<values::FastHasher>>,
+    shallow_set: &mut std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<values::FastHasher>>,
+    work_queue: &mut std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize, NodeId)>>,
+    work_seq: &mut usize,
+    dbg_restyle: bool,
+) -> bool {
+    let t_prop = if dbg_restyle { Some(std::time::Instant::now()) } else { None };
+    let mut filter = OwnedSubjectFilter::default();
+    let mut check_animated = false;
+    if !changed_vars.is_empty() {
+        // For small non-root subtrees, restyling the handful of nodes directly is
+        // cheaper than building the stylesheet custom-property index (unless it's
+        // already built on this `Prepared`).
+        if Some(root) != doc_el
+            && p.sheet_var_indices.get().is_none()
+            && !subtree_has_at_least(doc, root, 64)
+        {
+            return false;
+        }
+        // Registered custom properties (`@property` / `CSS.registerProperty`) may
+        // be non-inherited or have typed transitions; fall back cleanly.
+        if !p.registry.is_empty() && changed_vars.iter().any(|v| p.registry.contains_key(v)) {
+            return false;
+        }
+        if !doc.registered_properties.is_empty()
+            && changed_vars.iter().any(|v| doc.registered_properties.iter().any(|rp| rp.name == *v))
+        {
+            return false;
+        }
+        let indices = p.sheet_var_indices(dbg_restyle);
+        // Fast O(1) pre-check: reject dynamic/unindexed sheets or high-fanout
+        // custom properties (>128 selectors total) before extracting any filters.
+        let mut var_totals: Vec<usize> = vec![0; changed_vars.len()];
+        let mut total_selectors = 0usize;
+        for idx in indices.iter() {
+            if idx.has_dynamic_var || idx.has_unindexed_style_query {
+                return false;
+            }
+            if !check_animated && !idx.animated_vars.is_empty() && changed_vars.iter().any(|v| idx.animated_vars.contains(v.as_str())) {
+                check_animated = true;
+            }
+            if idx.vars.is_empty() {
+                continue;
+            }
+            for (vi, v) in changed_vars.iter().enumerate() {
+                if let Some(&cnt) = idx.vars.get(v.as_str()) {
+                    var_totals[vi] += cnt as usize;
+                    total_selectors += cnt as usize;
+                    if var_totals[vi] > 128 || total_selectors > 256 {
+                        if dbg_restyle {
+                            eprintln!("[restyle] custom-prop bailout: >128 selectors ({}) for {v}", var_totals[vi]);
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        if total_selectors > 0 {
+            let mut sheet_hits: Vec<&str> = Vec::new();
+            for (sheet, idx) in p.author.iter().zip(indices.iter()) {
+                if idx.vars.is_empty() {
+                    continue;
+                }
+                sheet_hits.clear();
+                for (vi, v) in changed_vars.iter().enumerate() {
+                    if var_totals[vi] > 0 && idx.vars.contains_key(v.as_str()) {
+                        sheet_hits.push(v.as_str());
+                    }
+                }
+                if !sheet_hits.is_empty() && !idx.consumers_for_batch(&sheet.sheet, &sheet_hits, &mut filter) {
+                    if dbg_restyle {
+                        eprintln!("[restyle] custom-prop bailout: WholeSubtree consumer for {sheet_hits:?}");
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    let old_root_ptr = Arc::as_ptr(old_custom) as usize;
+    let mut reparented_custom: values::FastMap<usize, (Arc<values::CustomProps>, Arc<values::CustomProps>)> = values::FastMap::default();
+    reparented_custom.insert(old_root_ptr, (old_custom.clone(), new_custom.clone()));
+    let mut reparented_rc: values::FastMap<(usize, usize), (Rc<ComputedStyle>, Rc<ComputedStyle>)> = values::FastMap::default();
+
+    let has_before = !map.before.is_empty();
+    let has_after = !map.after.is_empty();
+    let has_placeholder = !map.placeholder.is_empty();
+    let has_first_letter = !map.first_letter.is_empty();
+    let has_first_line = !map.first_line.is_empty();
+    let has_marker = !map.marker.is_empty();
+    let has_marker_style = !map.marker_style.is_empty();
+    let has_file_selector = !map.file_selector_button.is_empty();
+    let has_details_content = !map.details_content.is_empty();
+    let has_dc_before = !map.details_content_before.is_empty();
+    let has_dc_after = !map.details_content_after.is_empty();
+    let has_dc_fl = !map.details_content_first_letter.is_empty();
+    let has_dc_fli = !map.details_content_first_line.is_empty();
+    let has_smg = !map.scroll_marker_group.is_empty();
+    let has_sm = !map.scroll_marker.is_empty();
+    let has_any_pseudos = has_before
+        || has_after
+        || has_placeholder
+        || has_first_letter
+        || has_first_line
+        || has_marker
+        || has_marker_style
+        || has_file_selector
+        || has_details_content
+        || has_dc_before
+        || has_dc_after
+        || has_dc_fl
+        || has_dc_fli
+        || has_smg
+        || has_sm;
+
+    let mut stack: Vec<NodeId> = doc.children(root).iter().rev().copied().collect();
+    if let Some(sr) = doc.shadow_root(root) {
+        stack.push(sr);
+    }
+    let mut queued_shallow: Vec<NodeId> = Vec::new();
+    let mut queued_deep: Vec<NodeId> = Vec::new();
+    let mut visited_count = 0usize;
+
+    while let Some(el) = stack.pop() {
+        if doc.is_shadow_root(el) {
+            let host = doc.parent(el).unwrap_or(Document::ROOT);
+            if map.nodes[host].is_some() {
+                map.nodes[el] = map.nodes[host].clone();
+                stack.extend(doc.children(el).iter().rev().copied());
+            }
+            continue;
+        }
+        let Some(el_data) = doc.element(el) else {
+            continue;
+        };
+        let Some(el_rc) = map.nodes[el].as_mut() else {
+            // Inside a `display: none` ancestor: skip entire hidden subtree.
+            continue;
+        };
+        visited_count += 1;
+        let cur_ptr = Arc::as_ptr(&el_rc.custom) as usize;
+        let new_el_custom = if cur_ptr == old_root_ptr {
+            Some(new_custom.clone())
+        } else {
+            values::CustomProps::reparent_cached(&el_rc.custom, old_custom, new_custom, &mut reparented_custom)
+        };
+        let Some(new_el_custom) = new_el_custom else {
+            // Flattened at depth > 64 (or detached chain): restyle this subtree deeply.
+            queued_deep.push(el);
+            continue;
+        };
+        reparent_style_rc(el_rc, new_el_custom, &mut reparented_rc);
+        let el_hidden = el_rc.display == Display::None && el_rc.table_column == 0;
+        if !changed_vars.is_empty() {
+            let needs_restyle = (!filter.is_empty() && filter.matches(el_data))
+                || (check_animated && el_rc.animated)
+                || el_rc.anchor.is_some()
+                || el_data.attr_null_ns("style").is_some_and(|s| inline_style_uses_any_var(s, changed_vars));
+            if needs_restyle {
+                queued_shallow.push(el);
+            }
+        }
+        if has_any_pseudos {
+            let reparent_pseudo = |prc: &mut Rc<ComputedStyle>,
+                                   rc_map: &mut values::FastMap<(usize, usize), (Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+                                   cp_map: &mut values::FastMap<usize, (Arc<values::CustomProps>, Arc<values::CustomProps>)>| {
+                let pptr = Arc::as_ptr(&prc.custom) as usize;
+                let npc = if pptr == old_root_ptr {
+                    Some(new_custom.clone())
+                } else {
+                    values::CustomProps::reparent_cached(&prc.custom, old_custom, new_custom, cp_map)
+                };
+                if let Some(npc) = npc {
+                    reparent_style_rc(prc, npc, rc_map);
+                }
+            };
+            if has_before && let Some(ps) = map.before.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+            if has_after && let Some(ps) = map.after.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+            if has_placeholder && let Some(ps) = map.placeholder.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_first_letter && let Some(ps) = map.first_letter.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_first_line && let Some(ps) = map.first_line.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_marker && let Some(ps) = map.marker.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+            if has_marker_style && let Some(ps) = map.marker_style.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_file_selector && let Some(ps) = map.file_selector_button.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_details_content && let Some(ps) = map.details_content.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_dc_before && let Some(ps) = map.details_content_before.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+            if has_dc_after && let Some(ps) = map.details_content_after.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+            if has_dc_fl && let Some(ps) = map.details_content_first_letter.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_dc_fli && let Some(ps) = map.details_content_first_line.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_smg && let Some(ps) = map.scroll_marker_group.get_mut(&el) { reparent_pseudo(ps, &mut reparented_rc, &mut reparented_custom); }
+            if has_sm && let Some(ps) = map.scroll_marker.get_mut(&el) { reparent_pseudo(&mut ps.style, &mut reparented_rc, &mut reparented_custom); }
+        }
+        if !el_hidden {
+            stack.extend(doc.children(el).iter().rev().copied());
+            if let Some(sr) = doc.shadow_root(el) {
+                stack.push(sr);
+            }
+        }
+    }
+
+    let deep_count = queued_deep.len();
+    for el in queued_deep {
+        shallow_set.remove(&el);
+        if root_set.insert(el) {
+            let d = flat_depth(doc, el);
+            let seq = *work_seq;
+            *work_seq += 1;
+            work_queue.push(std::cmp::Reverse((d, seq, el)));
+        }
+    }
+    let queued_count = queued_shallow.len();
+    for el in queued_shallow {
+        if !root_set.contains(&el) && shallow_set.insert(el) {
+            let d = flat_depth(doc, el);
+            let seq = *work_seq;
+            *work_seq += 1;
+            work_queue.push(std::cmp::Reverse((d, seq, el)));
+        }
+    }
+    if dbg_restyle && (Some(root) == doc_el || visited_count > 500) {
+        let tag = doc.element(root).map(|e| e.name.as_str()).unwrap_or("");
+        let ms = t_prop.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        eprintln!(
+            "[restyle] custom-prop shallow root={root} <{tag}> vars={changed_vars:?} reparented={visited_count} cloned_rc={} queued={queued_count} deep={deep_count} in {ms:.2} ms",
+            reparented_rc.len()
+        );
+    }
+    true
 }
 
 /// Marks a root given to [`PreparedSheets::restyle_subtrees_checked`] as
@@ -12493,12 +13314,21 @@ struct Prepared<'a> {
     inline_attrs: std::cell::RefCell<std::collections::HashSet<String>>,
     /// Lazily-built per-ancestor invalidation-set index.
     anc_inv: std::cell::OnceCell<AncInvIndex<'a>>,
+    /// Author sheets used to build this `Prepared` (for per-`Arc<Stylesheet>` var caching).
+    author: &'a [AuthorSheet],
+    /// Lazily resolved per-`Arc<Stylesheet>` custom-property summaries.
+    sheet_var_indices: std::cell::OnceCell<Vec<Arc<SheetVarIndex>>>,
 }
 
 impl<'a> Prepared<'a> {
     #[inline]
     fn anc_inv(&self) -> &AncInvIndex<'a> {
         self.anc_inv.get_or_init(|| AncInvIndex::build(&self.rules))
+    }
+
+    #[inline]
+    fn sheet_var_indices(&self, dbg_restyle: bool) -> &[Arc<SheetVarIndex>] {
+        self.sheet_var_indices.get_or_init(|| sheet_var_indices_for(self.author, dbg_restyle))
     }
 }
 
@@ -12707,6 +13537,8 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
         has_starting_style,
         inline_attrs: std::cell::RefCell::new(std::collections::HashSet::new()),
         anc_inv: std::cell::OnceCell::new(),
+        author,
+        sheet_var_indices: std::cell::OnceCell::new(),
     }
 }
 
@@ -13728,7 +14560,7 @@ where
 }
 
 fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &HashMap<NodeId, (f32, f32)>, only: Option<&std::collections::HashSet<NodeId>>, mut timeline: Option<&mut animation::Animations>, skip_hidden: bool) -> StyleMap {
-    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style, inline_attrs, anc_inv: _ } = p;
+    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style, inline_attrs, anc_inv: _, author: _, sheet_var_indices: _ } = p;
     let track_starting = *has_starting_style && timeline.is_some();
     let mut after_change_nodes: Vec<Option<Rc<ComputedStyle>>> = if track_starting { vec![None; doc.nodes.len()] } else { Vec::new() };
     let mut effective_containers: Option<HashMap<NodeId, (f32, f32)>> = None;
@@ -15008,7 +15840,7 @@ fn restyle_subtrees_prepared(
     containers: &HashMap<NodeId, (f32, f32)>,
     mut timeline: Option<&mut Animations>,
 ) -> Option<bool> {
-    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs, anc_inv: _ } = p;
+    let Prepared { rules, frames, index, expansions, need_masks, pseudo_rules, initial, meta, registry, counter_styles, shadow_counter_styles, font_feature_values, has_starting_style: _, inline_attrs, anc_inv: _, author: _, sheet_var_indices: _ } = p;
     map.counter_styles = counter_styles.clone();
     map.shadow_counter_styles = shadow_counter_styles.clone();
     let tz = values::text_zoom();
@@ -15044,17 +15876,16 @@ fn restyle_subtrees_prepared(
         }
     }
     shallow_set.retain(|r| !root_set.contains(r));
-    // Outer roots first: a shallow root whose style changes restyles the
-    // roots inside it on the way.
-    let mut ordered: Vec<(usize, NodeId)> = Vec::new();
+    // Outer roots first (strictly ordered by flat-tree depth): a shallow root
+    // whose style changes restyles or propagates to roots inside it first.
+    let mut work_queue: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize, NodeId)>> = std::collections::BinaryHeap::new();
+    let mut work_seq: usize = 0;
     for &r in root_set.iter().chain(shallow_set.iter()) {
         // Skip roots that are already inside another dirty root, or detached.
         let mut cur = doc.parent(r);
         let mut covered = false;
         let mut in_doc = r == Document::ROOT;
-        let mut depth = 0;
         while let Some(anc) = cur {
-            depth += 1;
             if anc == Document::ROOT {
                 in_doc = true;
                 break;
@@ -15066,13 +15897,10 @@ fn restyle_subtrees_prepared(
             cur = doc.parent(anc);
         }
         if in_doc && !covered {
-            ordered.push((depth, r));
+            let d = flat_depth(doc, r);
+            work_queue.push(std::cmp::Reverse((d, work_seq, r)));
+            work_seq += 1;
         }
-    }
-    ordered.sort_unstable();
-    let mut work_queue: std::collections::VecDeque<NodeId> = std::collections::VecDeque::new();
-    for (_, r) in ordered {
-        work_queue.push_back(r);
     }
 
     let root_font_size = doc_el.and_then(|h| map.nodes.get(h)).and_then(|s| s.as_ref()).map_or(16.0 * tz, |s| s.font_size / s.effective_zoom);
@@ -15111,7 +15939,7 @@ fn restyle_subtrees_prepared(
     // Cache strict-ancestor inspection for consecutive roots sharing a parent.
     let mut cached_root_parent: Option<(NodeId, bool, Option<NodeId>, bool, (f32, f32))> = None;
 
-    while let Some(root) = work_queue.pop_front() {
+    while let Some(std::cmp::Reverse((_, _, root))) = work_queue.pop() {
         if visited.contains(&root) {
             continue;
         }
@@ -15210,12 +16038,13 @@ fn restyle_subtrees_prepared(
                 // explicit `inherit` on a non-inherited property.
                 root_pending = false;
                 if same_style(&old_root, &map.nodes[root]) {
+                    if let Some(old) = &old_root {
+                        map.nodes[root] = Some(old.clone());
+                    }
                     break;
                 }
                 let shadow_sr = doc.shadow_root(root);
-                if !doc.element(root).is_some_and(|e| e.is_html("slot"))
-                    && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
-                    && old.inherited_for_children_eq(new)
+                let direct_children_ok = !doc.element(root).is_some_and(|e| e.is_html("slot"))
                     && doc.children(root).iter().all(|&c| {
                         doc.element(c).is_none()
                             || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
@@ -15225,12 +16054,47 @@ fn restyle_subtrees_prepared(
                             doc.element(c).is_none()
                                 || map.nodes.get(c).and_then(Option::as_ref).is_some_and(|cs| !cs.inherits_non_inherited)
                         })
-                    })
+                    });
+                if direct_children_ok
+                    && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
+                    && old.inherited_for_children_eq(new)
                 {
+                    if !Arc::ptr_eq(&old.custom, &new.custom)
+                        && let Some(rc) = map.nodes[root].as_mut()
+                    {
+                        Rc::make_mut(rc).custom = Arc::clone(&old.custom);
+                    }
                     if let Some(sr) = shadow_sr {
                         map.nodes[sr] = map.nodes[root].clone();
                     }
                     break;
+                }
+                if direct_children_ok
+                    && !doc.element(root).is_some_and(|e| e.is_html("details"))
+                    && let (Some(old), Some(new)) = (&old_root, &map.nodes[root])
+                    && old.inherited_for_children_eq_ignoring_custom(new)
+                {
+                    let old_custom = Arc::clone(&old.custom);
+                    let new_custom = Arc::clone(&new.custom);
+                    let changed_vars = new_custom.changed_names_since(&old_custom);
+                    if propagate_custom_props(
+                        p,
+                        doc,
+                        map,
+                        root,
+                        doc_el,
+                        &old_custom,
+                        &new_custom,
+                        &changed_vars,
+                        &mut root_set,
+                        &mut shallow_set,
+                        &mut work_queue,
+                        &mut work_seq,
+                        dbg_restyle,
+                    ) {
+                        sibling_cache.clear();
+                        break;
+                    }
                 }
                 if Some(root) == doc_el {
                     if dbg_restyle {
@@ -16088,7 +16952,9 @@ fn restyle_subtrees_prepared(
                         && ce.attr("slot").unwrap_or("") == slot_name
                         && !visited.contains(&child)
                     {
-                        work_queue.push_back(child);
+                        let d = flat_depth(doc, child);
+                        work_queue.push(std::cmp::Reverse((d, work_seq, child)));
+                        work_seq += 1;
                     }
                 }
             }
@@ -16111,7 +16977,7 @@ fn restyle_subtrees_prepared(
         }
         if root_pending && Some(root) == doc_el && !same_style(&old_root, &map.nodes[root]) {
             let safe = doc.shadow_root(root).is_none()
-                && matches!((&old_root, &map.nodes[root]), (Some(old), Some(new)) if old.inherited_for_children_eq(new));
+                && matches!((&old_root, &map.nodes[root]), (Some(old), Some(new)) if old.inherited_for_children_eq_ignoring_custom(new));
             if !safe {
                 return None;
             }
@@ -24558,5 +25424,142 @@ mod tests {
             prepared.collect_attr_descendant_roots(&doc, box_el, doc.element(box_el).unwrap(), false, "hidden", None, Some("")),
             DescendantInvalidation::Targeted(vec![bc | SHALLOW_ROOT])
         );
+    }
+
+    #[test]
+    fn custom_prop_shallow_restyle_uses_var_consumers_without_full_fallback() {
+        let html = r#"<!doctype html><html style="--vtm: 100ms; --a: rgb(1, 2, 3); --w: 10px; --p: 'hi';"><head><style>
+            ::view-transition-old(root) { animation-duration: var(--vtm); }
+            :root { --derived-root: var(--vtm); }
+            .mid { --b: var(--a); }
+            .leaf { color: var(--b); }
+            .box { width: var(--w); }
+            .badge::before { content: var(--p); }
+            .plain { color: rgb(10, 20, 30); }
+        </style></head><body>
+            <div id="mid" class="mid"><span id="leaf" class="leaf">x</span></div>
+            <div id="box" class="box"></div>
+            <div id="badge" class="badge"></div>
+            <div id="inl" style="color: var(--a)"></div>
+            <div id="plain1" class="plain"><span id="ps1"></span></div>
+            <div id="plain2" class="plain"><span id="ps2"></span></div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let mut map = prepared.style(&doc, &empty, None);
+        let html_el = doc.document_element().unwrap();
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (mid, leaf, box_el, badge, inl, plain1, ps1, plain2, ps2) = (
+            find(&doc, "mid"),
+            find(&doc, "leaf"),
+            find(&doc, "box"),
+            find(&doc, "badge"),
+            find(&doc, "inl"),
+            find(&doc, "plain1"),
+            find(&doc, "ps1"),
+            find(&doc, "plain2"),
+            find(&doc, "ps2"),
+        );
+
+        // Initial values.
+        assert_eq!(map[leaf].as_ref().unwrap().color, Color::rgb(1, 2, 3));
+        assert_eq!(map[inl].as_ref().unwrap().color, Color::rgb(1, 2, 3));
+        assert_eq!(map[box_el].as_ref().unwrap().width, Size::Len(Length::px(10.0)));
+        assert_eq!(map.before.get(&badge).unwrap().content, "hi");
+
+        // 1. Mutate only `--vtm` on `<html>` (referenced only by `::view-transition-old(root)` and `:root`):
+        //    must stay shallow (no full fallback), layout_changed == false, and reparent custom props.
+        doc.set_attribute(html_el, "style", "--vtm: 250ms; --a: rgb(1, 2, 3); --w: 10px; --p: 'hi';");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[html_el | SHALLOW_ROOT]), Some(false));
+        assert_eq!(
+            cssom::css_value(map[plain1].as_ref().unwrap(), "--vtm").as_deref(),
+            Some("250ms")
+        );
+        // Sibling sharing between plain1/plain2 is preserved after reparenting.
+        assert!(Rc::ptr_eq(map[plain1].as_ref().unwrap(), map[plain2].as_ref().unwrap()));
+
+        // 2. Mutate `--a`, `--w`, `--p` on `<html>`:
+        //    - transitive `--a -> --b -> .leaf color` updates;
+        //    - inline `style="color: var(--a)"` updates;
+        //    - layout-affecting `width: var(--w)` updates and reports `layout_changed = true`;
+        //    - `::before { content: var(--p) }` updates.
+        doc.set_attribute(html_el, "style", "--vtm: 250ms; --a: rgb(7, 8, 9); --w: 42px; --p: 'yo';");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[html_el | SHALLOW_ROOT]), Some(true));
+        assert_eq!(map[leaf].as_ref().unwrap().color, Color::rgb(7, 8, 9));
+        assert_eq!(map[inl].as_ref().unwrap().color, Color::rgb(7, 8, 9));
+        assert_eq!(map[box_el].as_ref().unwrap().width, Size::Len(Length::px(42.0)));
+        assert_eq!(map.before.get(&badge).unwrap().content, "yo");
+        assert_eq!(cssom::css_value(map[mid].as_ref().unwrap(), "--b").as_deref(), Some("rgb(7, 8, 9)"));
+
+        // 3. Mutate custom prop on `plain1` only: must NOT corrupt sibling `plain2` or `ps2`
+        //    even though they shared an `Rc<ComputedStyle>`.
+        assert!(Rc::ptr_eq(map[ps1].as_ref().unwrap(), map[ps2].as_ref().unwrap()));
+        doc.set_attribute(plain1, "style", "--local: 99px;");
+        assert_eq!(prepared.restyle_subtrees_checked(&doc, &mut map, &[plain1 | SHALLOW_ROOT]), Some(false));
+        assert_eq!(cssom::css_value(map[ps1].as_ref().unwrap(), "--local").as_deref(), Some("99px"));
+        assert_eq!(cssom::css_value(map[ps2].as_ref().unwrap(), "--local").as_deref(), None);
+    }
+
+    #[test]
+    fn custom_prop_shallow_restyle_handles_shadow_dom_container_style_and_at_property() {
+        // Shadow DOM + @container style(...) + @property inherits:false fallback.
+        let html = r#"<!doctype html><html><head><style>
+            @property --noninh { syntax: "<length>"; inherits: false; initial-value: 5px; }
+            .card { color: rgb(1, 1, 1); }
+            @container style(--mode: on) { .card { color: rgb(9, 9, 9); } }
+            .ni { width: var(--noninh); }
+        </style></head><body>
+            <div id="host" style="--x: rgb(2, 3, 4);"><span id="slotted"></span></div>
+            <div id="cq" style="--mode: off;"><span id="card" class="card"></span></div>
+            <div id="pbox" style="--noninh: 5px;"><span id="ni" class="ni"></span></div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let find = |d: &Document, id: &str| d.descendants(Document::ROOT).find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id)).unwrap();
+        let (host, slotted, cq, card, pbox, ni) = (
+            find(&doc, "host"),
+            find(&doc, "slotted"),
+            find(&doc, "cq"),
+            find(&doc, "card"),
+            find(&doc, "pbox"),
+            find(&doc, "ni"),
+        );
+        let sr = doc.attach_shadow(host);
+        let sh_child = doc.create_element("div");
+        doc.set_attribute(sh_child, "class", "sh");
+        let slot = doc.create_element("slot");
+        doc.append_child(sr, sh_child);
+        doc.append_child(sr, slot);
+
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sh_css = ".sh { color: var(--x); }";
+        let sheets = vec![
+            AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None),
+            AuthorSheet::new(slop_css::parse_stylesheet(sh_css), None, Some(sr)),
+        ];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let mut map = prepared.style(&doc, &empty, None);
+        assert_eq!(map[sh_child].as_ref().unwrap().color, Color::rgb(2, 3, 4));
+        assert_eq!(map[card].as_ref().unwrap().color, Color::rgb(1, 1, 1));
+        assert_eq!(map[ni].as_ref().unwrap().width, Size::Len(Length::px(5.0)));
+
+        // 1. Shadow host custom prop change updates shadow child and reparents slotted light child.
+        doc.set_attribute(host, "style", "--x: rgb(11, 22, 33);");
+        assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[host | SHALLOW_ROOT]).is_some());
+        assert_eq!(map[sh_child].as_ref().unwrap().color, Color::rgb(11, 22, 33));
+        assert_eq!(cssom::css_value(map[slotted].as_ref().unwrap(), "--x").as_deref(), Some("rgb(11, 22, 33)"));
+
+        // 2. `@container style(--mode: on)` updates `.card` when `--mode` flips on ancestor.
+        doc.set_attribute(cq, "style", "--mode: on;");
+        assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[cq | SHALLOW_ROOT]).is_some());
+        assert_eq!(map[card].as_ref().unwrap().color, Color::rgb(9, 9, 9));
+
+        // 3. Registered `@property --noninh` with `inherits: false` must NOT leak into child `.ni`.
+        doc.set_attribute(pbox, "style", "--noninh: 50px;");
+        assert!(prepared.restyle_subtrees_checked(&doc, &mut map, &[pbox | SHALLOW_ROOT]).is_some());
+        assert_eq!(map[ni].as_ref().unwrap().width, Size::Len(Length::px(5.0)));
     }
 }
