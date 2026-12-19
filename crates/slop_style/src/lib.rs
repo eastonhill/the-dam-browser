@@ -5633,10 +5633,20 @@ struct AncestorFeatures {
     tags: Vec<u16>,
 }
 
+impl AncestorFeatures {
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.attr_eqs.clear();
+        self.classes.clear();
+        self.attrs.clear();
+        self.tags.clear();
+    }
+}
+
 fn collect_compound_ancestor_features(
     c: &slop_css::selector::Compound,
     depth: u8,
-    anc_class_freq: Option<&values::FastMap<String, usize>>,
+    anc_class_freq: Option<&values::FastMap<std::borrow::Cow<'_, str>, usize>>,
     out: &mut AncestorFeatures,
 ) {
     for i in &c.ids {
@@ -5678,7 +5688,7 @@ fn collect_compound_ancestor_features(
 fn collect_selector_ancestor_features(
     sel: &Selector,
     depth: u8,
-    anc_class_freq: Option<&values::FastMap<String, usize>>,
+    anc_class_freq: Option<&values::FastMap<std::borrow::Cow<'_, str>, usize>>,
     out: &mut AncestorFeatures,
 ) {
     let n = sel.compounds.len();
@@ -5699,15 +5709,13 @@ fn collect_selector_ancestor_features(
     }
 }
 
-fn ancestor_need_mask(sel: &Selector, anc_class_freq: Option<&values::FastMap<String, usize>>) -> NeedMask {
-    let mut f = AncestorFeatures {
-        ids: Vec::new(),
-        attr_eqs: Vec::new(),
-        classes: Vec::new(),
-        attrs: Vec::new(),
-        tags: Vec::new(),
-    };
-    collect_selector_ancestor_features(sel, 0, anc_class_freq, &mut f);
+fn ancestor_need_mask_into(
+    sel: &Selector,
+    anc_class_freq: Option<&values::FastMap<std::borrow::Cow<'_, str>, usize>>,
+    f: &mut AncestorFeatures,
+) -> NeedMask {
+    f.clear();
+    collect_selector_ancestor_features(sel, 0, anc_class_freq, f);
     if f.classes.len() > 1 && anc_class_freq.is_some() {
         // Place the rarest ancestor classes first so `has_mask` rejects on
         // slot 0 instead of testing common container classes first.
@@ -5717,11 +5725,12 @@ fn ancestor_need_mask(sel: &Selector, anc_class_freq: Option<&values::FastMap<St
     let mut len = 0usize;
     for b in f
         .ids
-        .into_iter()
-        .chain(f.attr_eqs)
-        .chain(f.classes.into_iter().map(|(_, b)| b))
-        .chain(f.attrs)
-        .chain(f.tags)
+        .iter()
+        .copied()
+        .chain(f.attr_eqs.iter().copied())
+        .chain(f.classes.iter().map(|&(_, b)| b))
+        .chain(f.attrs.iter().copied())
+        .chain(f.tags.iter().copied())
     {
         if out[..len].contains(&b) {
             continue;
@@ -5754,11 +5763,11 @@ fn push_filtered(entries: &[BucketEntry], anc: &AncestorFilter, out: &mut Vec<us
 }
 
 #[inline]
-fn bump_freq(map: &mut values::FastMap<String, usize>, key: &str) {
-    if let Some(n) = map.get_mut(key) {
+fn bump_freq<'a>(map: &mut values::FastMap<std::borrow::Cow<'a, str>, usize>, key: std::borrow::Cow<'a, str>) {
+    if let Some(n) = map.get_mut(key.as_ref()) {
         *n += 1;
     } else {
-        map.insert(key.to_string(), 1);
+        map.insert(key, 1);
     }
 }
 
@@ -5951,11 +5960,11 @@ struct RuleBucket {
 /// where `.style-scope` appears in thousands of rules) is indexed under its
 /// rarest, most selective key instead of the first one.
 #[derive(Default)]
-struct KeyFreq {
-    class: values::FastMap<String, usize>,
-    tag: values::FastMap<String, usize>,
-    attr: values::FastMap<String, usize>,
-    anc_class: values::FastMap<String, usize>,
+struct KeyFreq<'a> {
+    class: values::FastMap<std::borrow::Cow<'a, str>, usize>,
+    tag: values::FastMap<std::borrow::Cow<'a, str>, usize>,
+    attr: values::FastMap<std::borrow::Cow<'a, str>, usize>,
+    anc_class: values::FastMap<std::borrow::Cow<'a, str>, usize>,
 }
 
 fn collect_required_ancestor_id_classes<'a>(sel: &'a Selector, depth: u8, ids: &mut Vec<&'a str>, classes: &mut Vec<&'a str>) {
@@ -6002,14 +6011,21 @@ fn for_each_required_subject_compound<'a>(c: &'a slop_css::selector::Compound, d
     }
 }
 
-impl KeyFreq {
-    fn count(&mut self, r: &FlatRule, quirks: bool, count_anc_classes: bool) {
+impl<'a> KeyFreq<'a> {
+    fn count(
+        &mut self,
+        r: &FlatRule<'a>,
+        quirks: bool,
+        count_anc_classes: bool,
+        anc_ids: &mut Vec<&'a str>,
+        anc_classes: &mut Vec<&'a str>,
+    ) {
         if count_anc_classes && !quirks {
-            let mut anc_ids = Vec::new();
-            let mut anc_classes = Vec::new();
-            collect_required_ancestor_id_classes(r.selector, 0, &mut anc_ids, &mut anc_classes);
-            for cls in anc_classes {
-                bump_freq(&mut self.anc_class, cls);
+            anc_ids.clear();
+            anc_classes.clear();
+            collect_required_ancestor_id_classes(r.selector, 0, anc_ids, anc_classes);
+            for &cls in anc_classes.iter() {
+                bump_freq(&mut self.anc_class, std::borrow::Cow::Borrowed(cls));
             }
         }
         let subject = r.selector.subject();
@@ -6025,22 +6041,22 @@ impl KeyFreq {
         for_each_required_subject_compound(subject, 0, &mut |c| {
             for cls in &c.classes {
                 if quirks && cls.bytes().any(|b| b.is_ascii_uppercase()) {
-                    bump_freq(&mut self.class, &cls.to_ascii_lowercase());
+                    bump_freq(&mut self.class, std::borrow::Cow::Owned(cls.to_ascii_lowercase()));
                 } else {
-                    bump_freq(&mut self.class, cls);
+                    bump_freq(&mut self.class, std::borrow::Cow::Borrowed(cls.as_str()));
                 }
             }
             if let Some(tag) = &c.tag {
                 if tag.as_str() != "*" {
-                    bump_freq(&mut self.tag, tag);
+                    bump_freq(&mut self.tag, std::borrow::Cow::Borrowed(tag.as_str()));
                 }
             }
             for a in &c.attrs {
                 if a.namespace == slop_css::selector::AttrNamespace::None {
                     if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
-                        bump_freq(&mut self.attr, &a.name.to_ascii_lowercase());
+                        bump_freq(&mut self.attr, std::borrow::Cow::Owned(a.name.to_ascii_lowercase()));
                     } else {
-                        bump_freq(&mut self.attr, &a.name);
+                        bump_freq(&mut self.attr, std::borrow::Cow::Borrowed(a.name.as_str()));
                     }
                 }
             }
@@ -6049,7 +6065,16 @@ impl KeyFreq {
 }
 
 impl RuleBucket {
-    fn insert(&mut self, i: usize, need: NeedMask, r: &FlatRule, freq: &KeyFreq, quirks: bool) {
+    fn insert<'a>(
+        &mut self,
+        i: usize,
+        need: NeedMask,
+        r: &FlatRule<'a>,
+        freq: &KeyFreq<'a>,
+        quirks: bool,
+        anc_ids: &mut Vec<&'a str>,
+        anc_classes: &mut Vec<&'a str>,
+    ) {
         let entry = BucketEntry { rule: i as u32, need };
         let subject = r.selector.subject();
         let mut first_id: Option<&str> = None;
@@ -6113,9 +6138,9 @@ impl RuleBucket {
             None if subject.pseudo_classes.contains(&slop_css::selector::PseudoClass::Root) => self.root.push(entry),
             None => {
                 if !quirks && r.author && r.scope.is_none() {
-                    let mut anc_ids = Vec::new();
-                    let mut anc_classes = Vec::new();
-                    collect_required_ancestor_id_classes(r.selector, 0, &mut anc_ids, &mut anc_classes);
+                    anc_ids.clear();
+                    anc_classes.clear();
+                    collect_required_ancestor_id_classes(r.selector, 0, anc_ids, anc_classes);
                     if let Some(&id) = anc_ids.first() {
                         push_bucket(&mut self.universal_by_anc_id, id, entry);
                         return;
@@ -6203,15 +6228,17 @@ impl RuleIndex {
     fn build(rules: &[FlatRule], scope_alias: values::FastMap<NodeId, NodeId>, quirks: bool) -> (Self, Vec<NeedMask>) {
         let mut doc_freq = KeyFreq::default();
         let mut ua_freq = KeyFreq::default();
+        let mut anc_ids = Vec::with_capacity(8);
+        let mut anc_classes = Vec::with_capacity(16);
         for r in rules {
             let subject = r.selector.subject();
             if subject.pseudo_classes.contains(&slop_css::selector::PseudoClass::Never) {
                 continue;
             }
             if !r.author {
-                ua_freq.count(r, quirks, false);
+                ua_freq.count(r, quirks, false, &mut anc_ids, &mut anc_classes);
             } else if r.scope.is_none() {
-                doc_freq.count(r, quirks, true);
+                doc_freq.count(r, quirks, true, &mut anc_ids, &mut anc_classes);
             }
         }
         // 4096-bit Bloom bit-indices of what each rule needs among the element's ancestors,
@@ -6219,13 +6246,19 @@ impl RuleIndex {
         let need_masks: Vec<NeedMask> = if quirks {
             vec![EMPTY_NEED_MASK; rules.len()]
         } else {
-            rules
-                .iter()
-                .map(|r| {
-                    let freq = if r.author && r.scope.is_none() { Some(&doc_freq.anc_class) } else { None };
-                    ancestor_need_mask(r.selector, freq)
-                })
-                .collect()
+            let mut feat_scratch = AncestorFeatures {
+                ids: Vec::with_capacity(8),
+                attr_eqs: Vec::with_capacity(8),
+                classes: Vec::with_capacity(16),
+                attrs: Vec::with_capacity(8),
+                tags: Vec::with_capacity(8),
+            };
+            let mut masks = Vec::with_capacity(rules.len());
+            for r in rules {
+                let freq = if r.author && r.scope.is_none() { Some(&doc_freq.anc_class) } else { None };
+                masks.push(ancestor_need_mask_into(r.selector, freq, &mut feat_scratch));
+            }
+            masks
         };
         let empty_freq = KeyFreq::default();
         let mut index = RuleIndex { scope_alias, ..RuleIndex::default() };
@@ -6236,7 +6269,7 @@ impl RuleIndex {
                 continue;
             }
             if !r.author {
-                index.ua.insert(i, need_masks[i], r, &ua_freq, quirks);
+                index.ua.insert(i, need_masks[i], r, &ua_freq, quirks, &mut anc_ids, &mut anc_classes);
                 continue;
             }
             if !subject.part_names.is_empty() {
@@ -6268,8 +6301,8 @@ impl RuleIndex {
                 }
             }
             match r.scope {
-                None => index.doc.insert(i, need_masks[i], r, &doc_freq, quirks),
-                Some(s) => index.by_scope.entry(s).or_default().insert(i, need_masks[i], r, &empty_freq, quirks),
+                None => index.doc.insert(i, need_masks[i], r, &doc_freq, quirks, &mut anc_ids, &mut anc_classes),
+                Some(s) => index.by_scope.entry(s).or_default().insert(i, need_masks[i], r, &empty_freq, quirks, &mut anc_ids, &mut anc_classes),
             }
         }
         (index, need_masks)
@@ -6541,22 +6574,22 @@ impl StyleMap {
     }
 
     fn clear_pseudos(&mut self, el: NodeId) {
-        self.before.remove(&el);
-        self.after.remove(&el);
-        self.placeholder.remove(&el);
-        self.first_letter.remove(&el);
-        self.first_line.remove(&el);
-        self.marker.remove(&el);
-        self.marker_style.remove(&el);
-        self.marker_none.remove(&el);
-        self.file_selector_button.remove(&el);
-        self.details_content.remove(&el);
-        self.details_content_before.remove(&el);
-        self.details_content_after.remove(&el);
-        self.details_content_first_letter.remove(&el);
-        self.details_content_first_line.remove(&el);
-        self.scroll_marker_group.remove(&el);
-        self.scroll_marker.remove(&el);
+        if !self.before.is_empty() { self.before.remove(&el); }
+        if !self.after.is_empty() { self.after.remove(&el); }
+        if !self.placeholder.is_empty() { self.placeholder.remove(&el); }
+        if !self.first_letter.is_empty() { self.first_letter.remove(&el); }
+        if !self.first_line.is_empty() { self.first_line.remove(&el); }
+        if !self.marker.is_empty() { self.marker.remove(&el); }
+        if !self.marker_style.is_empty() { self.marker_style.remove(&el); }
+        if !self.marker_none.is_empty() { self.marker_none.remove(&el); }
+        if !self.file_selector_button.is_empty() { self.file_selector_button.remove(&el); }
+        if !self.details_content.is_empty() { self.details_content.remove(&el); }
+        if !self.details_content_before.is_empty() { self.details_content_before.remove(&el); }
+        if !self.details_content_after.is_empty() { self.details_content_after.remove(&el); }
+        if !self.details_content_first_letter.is_empty() { self.details_content_first_letter.remove(&el); }
+        if !self.details_content_first_line.is_empty() { self.details_content_first_line.remove(&el); }
+        if !self.scroll_marker_group.is_empty() { self.scroll_marker_group.remove(&el); }
+        if !self.scroll_marker.is_empty() { self.scroll_marker.remove(&el); }
     }
 
     /// True when two style maps have identical layout-affecting styles for
@@ -8681,6 +8714,7 @@ fn generated_content(
                 }
             }
             CV::Function { name, values: args } if name == "counter" || name == "counters" => {
+                *used_quote = true;
                 let parts: Vec<Vec<&CV>> = args.split(|a| *a == CV::Token(Token::Comma)).map(values::non_ws).collect();
                 let counter = parts.first().and_then(|p| p.first()).and_then(|v| v.ident()).unwrap_or("");
                 let (separator, style_at) = if name == "counters" {
@@ -11527,7 +11561,7 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
             }
         }
     }
-    if sel.uses_sibling_info() {
+    if !meta.uses_sibling_info && sel.uses_sibling_info() {
         meta.uses_sibling_info = true;
     }
     for (idx, &comb) in sel.combinators.iter().enumerate() {
@@ -11550,13 +11584,14 @@ fn scan_selector_meta<'a>(sel: &'a Selector, meta: &mut SelectorMeta<'a>, outer:
         }
     }
     let last_idx = sel.compounds.len().saturating_sub(1);
+    let last_anc_comb = if top {
+        sel.combinators.iter().rposition(|comb| matches!(comb, Combinator::Descendant | Combinator::Child))
+    } else {
+        None
+    };
     for (idx, c) in sel.compounds.iter().enumerate() {
         let enclosing = if idx == last_idx { outer } else { None };
-        let is_anc = !top
-            || sel
-                .combinators
-                .get(idx..)
-                .is_some_and(|cs| cs.iter().any(|comb| matches!(comb, Combinator::Descendant | Combinator::Child)));
+        let is_anc = !top || last_anc_comb.is_some_and(|p| idx <= p);
         for id in &c.ids {
             insert_str_set(&mut meta.used_ids, id);
             if is_anc {
@@ -11910,6 +11945,35 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
     if !registry.is_empty() {
         initial.custom = Arc::new(values::CustomProps::new(registry.iter().filter_map(|(k, r)| Some((k.clone(), r.initial.clone()?))).collect()));
     }
+    fn scan_cv_for_meta(values: &[CV], meta: &mut SelectorMeta) {
+        for v in values {
+            match v {
+                CV::Function { name, values: inner } => {
+                    if !meta.uses_tree_counting
+                        && (name.eq_ignore_ascii_case("sibling-index") || name.eq_ignore_ascii_case("sibling-count"))
+                    {
+                        meta.uses_tree_counting = true;
+                        meta.has_positional = true;
+                        meta.has_positional_from_end = true;
+                    } else if name.eq_ignore_ascii_case("attr") {
+                        meta.uses_attr_fn = true;
+                        attr::for_each_attr(std::slice::from_ref(v), &mut |aname| {
+                            insert_str_set(&mut meta.used_attrs, &aname.to_ascii_lowercase());
+                        });
+                    }
+                    if !inner.is_empty() {
+                        scan_cv_for_meta(inner, meta);
+                    }
+                }
+                CV::Block { values: inner, .. } => {
+                    if !inner.is_empty() {
+                        scan_cv_for_meta(inner, meta);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut meta = SelectorMeta::default();
     for r in &rules {
         // Vendor scrollbar parts are parsed for CSSOM but are not styled
@@ -11924,29 +11988,11 @@ fn prepare<'a>(quirks: bool, scripting: bool, author: &'a [AuthorSheet], env: &M
         }
         scan_selector_meta(r.selector, &mut meta, None, true);
         collect_structural(r.selector, false, &mut meta.structural);
-        if !meta.uses_tree_counting
-            && (r.declarations.iter().any(|d| values::contains_tree_counting(&d.value))
-                || r.containers.iter().any(|c| values::contains_tree_counting(c)))
-        {
-            meta.uses_tree_counting = true;
-            meta.has_positional = true;
-            meta.has_positional_from_end = true;
-        }
         for d in r.declarations {
-            if attr::contains_attr(&d.value) {
-                meta.uses_attr_fn = true;
-                attr::for_each_attr(&d.value, &mut |name| {
-                    meta.used_attrs.insert(name.to_ascii_lowercase());
-                });
-            }
+            scan_cv_for_meta(&d.value, &mut meta);
         }
         for c in &r.containers {
-            if attr::contains_attr(c) {
-                meta.uses_attr_fn = true;
-                attr::for_each_attr(c, &mut |name| {
-                    meta.used_attrs.insert(name.to_ascii_lowercase());
-                });
-            }
+            scan_cv_for_meta(c, &mut meta);
         }
     }
     if !meta.uses_tree_counting && frames.values().any(|f| f.iter().any(|(_, decls)| decls.iter().any(|d| values::contains_tree_counting(&d.value)))) {
@@ -12002,9 +12048,28 @@ struct SharedStyleEntry {
     seen: (u32, u32),
     inline_style: Option<String>,
     matched: Vec<(usize, u32)>,
+    starting_matched: Vec<(usize, u32)>,
+    checked_starting: bool,
     style: Rc<ComputedStyle>,
     ops: Vec<CounterOp>,
     static_before: Option<Arc<animation::StaticBeforeChange>>,
+}
+
+#[inline]
+fn style_has_counter_ops(s: &ComputedStyle) -> bool {
+    s.extra_computed_value("counter-reset").is_some_and(|t| t != "none")
+        || s.extra_computed_value("counter-increment").is_some_and(|t| t != "none")
+        || s.extra_computed_value("counter-set").is_some_and(|t| t != "none")
+}
+
+#[inline]
+fn same_counter_state(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    (old.display == Display::None) == (new.display == Display::None)
+        && (old.display == Display::Contents) == (new.display == Display::Contents)
+        && old.contain_style == new.contain_style
+        && old.extra_computed_value("counter-reset") == new.extra_computed_value("counter-reset")
+        && old.extra_computed_value("counter-increment") == new.extra_computed_value("counter-increment")
+        && old.extra_computed_value("counter-set") == new.extra_computed_value("counter-set")
 }
 
 /// Whether sibling style sharing (skipping selector matching altogether for
@@ -13224,10 +13289,12 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             }
         }
         let text_field = el_data.is_html("input") || el_data.is_html("textarea");
+        let el_has_before = timeline.as_deref().is_some_and(|tl| tl.has_before_change(anim_key));
+        let el_track_starting = track_starting && !el_has_before;
         index.candidates_for(doc, el, scope, hosted, &ancestors, &mut candidates);
         for &i in &candidates {
             let r = &rules[i];
-            if r.starting_style && !track_starting {
+            if r.starting_style && (!track_starting || (!el_track_starting && pseudo_rules[i].is_none())) {
                 continue;
             }
             if !r.selector.subject().part_names.is_empty() {
@@ -13433,7 +13500,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             || (doc.modal_dialogs.is_empty() && doc.fullscreen_node == Some(el));
         let no_pseudos = pending_pseudo_cq.is_empty() && before.is_empty() && after.is_empty() && placeholder.is_empty() && first_letter.is_empty() && first_line.is_empty() && marker.is_empty() && !is_details;
         let shareable = !has_active_motion
-            && !(track_starting && (!starting_matched.is_empty() || flat_parent.is_some_and(|p| after_change_nodes[p].is_some())))
+            && !(track_starting && flat_parent.is_some_and(|p| after_change_nodes[p].is_some()))
             && !is_root
             && lang.is_none()
             && hint_decls.is_empty()
@@ -13456,11 +13523,17 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                         && e.matched.as_slice() == matched.as_slice()
                         && (!has_tl
                             || if !e.style.animated {
-                                parent_hidden || e.style.display == Display::None || e.static_before.is_some()
+                                (parent_hidden || e.style.display == Display::None || e.static_before.is_some())
+                                    && (starting_matched.is_empty() || (e.checked_starting && e.starting_matched.as_slice() == starting_matched.as_slice()))
                             } else if let Some(sb) = &e.static_before {
                                 let tl = timeline.as_deref().unwrap();
                                 !tl.has_running_animation_entry(anim_key)
-                                    && (!tl.has_before_change(anim_key) || tl.static_before_matches(anim_key, sb))
+                                    && if el_has_before {
+                                        tl.static_before_matches(anim_key, sb)
+                                    } else {
+                                        starting_matched.is_empty()
+                                            || (e.checked_starting && e.starting_matched.as_slice() == starting_matched.as_slice())
+                                    }
                             } else {
                                 false
                             })
@@ -13553,6 +13626,7 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
         } else {
             None
         };
+        let events_before = timeline.as_deref().map_or(0, |tl| tl.events_len());
         let (mut style, _, ops, mut el_after_change) = cascaded_style_ex(
             &mut cascade,
             &expansions,
@@ -13900,7 +13974,10 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
             }
             map.details_content.insert(el, Rc::new(dc_style));
         }
+        let no_new_events = timeline.as_deref().is_none_or(|tl| tl.events_len() == events_before);
         let can_share_stationary_animated = style.animated
+            && no_new_events
+            && after_change_nodes.get(el).is_none_or(Option::is_none)
             && timeline.as_deref().is_some_and(|tl| {
                 !tl.has_active_motion(anim_key)
                     && !tl.has_running_animation_entry(anim_key)
@@ -13933,6 +14010,8 @@ fn style_prepared(p: &Prepared, doc: &Document, env: &MediaEnv, containers: &Has
                 seen: seen_bits,
                 inline_style: inline_str.map(str::to_string),
                 matched: matched.clone(),
+                starting_matched: if !el_has_before { starting_matched.clone() } else { Vec::new() },
+                checked_starting: !el_has_before,
                 style: style.clone(),
                 ops,
                 static_before,
@@ -14550,11 +14629,11 @@ fn restyle_subtrees_prepared(
                 || !map.first_line.is_empty()
                 || !map.placeholder.is_empty();
             let had_layout_pseudos = any_pseudos_in_map
-                && (map.before.contains_key(&el)
-                    || map.after.contains_key(&el)
-                    || map.marker.contains_key(&el)
-                    || map.first_letter.contains_key(&el)
-                    || map.first_line.contains_key(&el));
+                && ((!map.before.is_empty() && map.before.contains_key(&el))
+                    || (!map.after.is_empty() && map.after.contains_key(&el))
+                    || (!map.marker.is_empty() && map.marker.contains_key(&el))
+                    || (!map.first_letter.is_empty() && map.first_letter.contains_key(&el))
+                    || (!map.first_line.is_empty() && map.first_line.contains_key(&el)));
 
             // Pre-matching sibling style sharing.
             let anim_key = animation::Animations::key(el, 0);
@@ -14808,7 +14887,16 @@ fn restyle_subtrees_prepared(
                             && e.seen == seen_bits
                             && e.inline_style.as_deref() == inline_str
                             && e.matched.as_slice() == matched.as_slice()
-                            && (!has_tl || (!e.style.animated && (e.style.display == Display::None || e.static_before.is_some())))
+                            && (!has_tl
+                                || if !e.style.animated {
+                                    e.style.display == Display::None || e.static_before.is_some()
+                                } else if let Some(sb) = &e.static_before {
+                                    let tl = timeline.as_deref().unwrap();
+                                    !tl.has_running_animation_entry(anim_key)
+                                        && (!tl.has_before_change(anim_key) || tl.static_before_matches(anim_key, sb))
+                                } else {
+                                    false
+                                })
                     }).map(|e| (e.style.clone(), e.static_before.clone()))
                 })
             } else {
@@ -14819,7 +14907,8 @@ fn restyle_subtrees_prepared(
                 let new_li = shared.display.is_list_item();
                 let li_needs_counters = (old_li != new_li)
                     || (new_li && (shared.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)));
-                if li_needs_counters {
+                let counter_removed = map.nodes[el].as_ref().is_some_and(|o| style_has_counter_ops(o));
+                if li_needs_counters || counter_removed {
                     map.has_counters = true;
                     return None;
                 }
@@ -14905,6 +14994,7 @@ fn restyle_subtrees_prepared(
                     (1, 1)
                 };
                 let _sib_guard = values::sibling_pos_guard(si, sc);
+                let events_before = timeline.as_deref().map_or(0, |tl| tl.events_len());
                 let (mut style, _, ops, _) = cascaded_style_ex(&mut cascade, &expansions, &frames, parent_style, &initial, env, root_font_size, seen, timeline.as_deref_mut(), animation::Animations::key(el, 0), false, Some((doc, el)), None, false, None, anim_scope);
                 if doc.modal_dialogs.contains(&el)
                     || (doc.modal_dialogs.is_empty() && doc.fullscreen_node == Some(el))
@@ -14923,7 +15013,13 @@ fn restyle_subtrees_prepared(
                 let new_li = style.display.is_list_item();
                 let li_needs_counters = (old_li != new_li)
                     || (new_li && (!marker.is_empty() || style.list_style != ListStyle::None || map.nodes[el].as_ref().is_some_and(|o| o.list_style != ListStyle::None)));
-                if !ops.is_empty() || li_needs_counters {
+                let has_reversed_op = ops.iter().any(|(_, _, v, rev)| *rev || v.is_none());
+                let counter_changed = if !ops.is_empty() {
+                    has_reversed_op || !map.nodes[el].as_ref().is_some_and(|old| same_counter_state(old, &style))
+                } else {
+                    map.nodes[el].as_ref().is_some_and(|o| style_has_counter_ops(o))
+                };
+                if counter_changed || li_needs_counters {
                     map.has_counters = true;
                     return None;
                 }
@@ -15149,13 +15245,22 @@ fn restyle_subtrees_prepared(
                         None => layout_changed = true,
                     }
                 }
-                let static_before = if !style.animated {
+                let no_new_events = timeline.as_deref().is_none_or(|tl| tl.events_len() == events_before);
+                let can_share_stationary_animated = style.animated
+                    && no_new_events
+                    && timeline.as_deref().is_some_and(|tl| {
+                        !tl.has_active_motion(anim_key)
+                            && !tl.has_running_animation_entry(anim_key)
+                            && tl.static_before_change(anim_key).is_some()
+                    });
+                let static_before = if !style.animated || can_share_stationary_animated {
                     timeline.as_deref().and_then(|tl| tl.static_before_change(anim_key))
                 } else {
                     None
                 };
                 if el_sib_eligible
                     && no_pseudos
+                    && ops.is_empty()
                     && !style.animated
                     && (timeline.is_none() || style.display == Display::None || static_before.is_some())
                 {
@@ -15167,7 +15272,7 @@ fn restyle_subtrees_prepared(
                         }
                     }
                 }
-                if shareable && (timeline.is_none() || !style.animated) {
+                if shareable && ops.is_empty() && (timeline.is_none() || !style.animated || can_share_stationary_animated) {
                     if let Some(p) = &parent {
                         shared_keepalive.push(p.clone());
                     }
@@ -15176,6 +15281,8 @@ fn restyle_subtrees_prepared(
                         seen: seen_bits,
                         inline_style: inline_str.map(str::to_string),
                         matched: matched.clone(),
+                        starting_matched: Vec::new(),
+                        checked_starting: false,
                         style: style.clone(),
                         ops: Vec::new(),
                         static_before,
@@ -23323,5 +23430,122 @@ mod tests {
             !prepared.collect_has_for_nodes(&doc, grid, &[hit], &mut hit_roots),
             "matching .module.quiz-7 under html:has(...) must trigger root fallback"
         );
+    }
+
+    #[test]
+    fn starting_style_shares_stationary_elements_and_preserves_transitions() {
+        let html = r#"<!doctype html><html><head><style>
+            .card {
+                display: flex;
+                border: 1px solid rgb(10, 20, 30);
+                transition: border-color 100ms linear;
+            }
+            .card.hot { border-color: rgb(250, 10, 10); }
+            .card .title { color: rgb(200, 210, 220); }
+            @starting-style { .card { opacity: 0; } }
+            .fade { opacity: 1; transition: opacity 100ms linear; }
+            @starting-style { .fade { opacity: 0; } }
+        </style></head><body>
+            <div id="root">
+                <ul id="grid">
+                    <li class="card" id="c0"><div class="title">A</div></li>
+                    <li class="card" id="c1"><div class="title">B</div></li>
+                    <li class="card" id="c2"><div class="title">C</div></li>
+                </ul>
+                <div class="fade" id="f0"></div>
+                <div class="fade" id="f1"></div>
+            </div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let mut tl = Animations::new();
+        tl.now = 0.0;
+
+        let by_id = |d: &Document, id: &str| {
+            d.descendants(Document::ROOT)
+                .find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id))
+                .unwrap()
+        };
+        let root = by_id(&doc, "root");
+        let c0 = by_id(&doc, "c0");
+        let c1 = by_id(&doc, "c1");
+        let c2 = by_id(&doc, "c2");
+        let t0 = doc.children(c0)[0];
+        let t1 = doc.children(c1)[0];
+        let f0 = by_id(&doc, "f0");
+        let f1 = by_id(&doc, "f1");
+
+        // Initial pass: `.card` does not transition `opacity`, so `@starting-style` starts no
+        // transition and stationary cards + their children share `Rc<ComputedStyle>`.
+        // Meanwhile BOTH `.fade` elements MUST start their `opacity` transition from 0 -> 1.
+        let mut map = prepared.style(&doc, &empty, Some(&mut tl));
+        assert!(Rc::ptr_eq(map.get(c0).unwrap().as_ref().unwrap(), map.get(c1).unwrap().as_ref().unwrap()));
+        assert!(Rc::ptr_eq(map.get(t0).unwrap().as_ref().unwrap(), map.get(t1).unwrap().as_ref().unwrap()));
+        assert!(map.get(f0).unwrap().as_ref().unwrap().opacity < 0.01);
+        assert!(map.get(f1).unwrap().as_ref().unwrap().opacity < 0.01);
+        assert!(tl.has_active_motion(animation::Animations::key(f0, 0)));
+        assert!(tl.has_active_motion(animation::Animations::key(f1, 0)));
+        assert!(!tl.has_active_motion(animation::Animations::key(c0, 0)));
+
+        // Advance past fade transition; toggle `.hot` on `c2` and restyle `#root` incrementally.
+        // The `<ul>` inside `#root` has unchanged UA `counter-reset: list-item`, so subtree
+        // restyle MUST succeed (`Some`) without falling back to a full document restyle,
+        // `c0` & `c1` still share styles, and `c2` starts its `border-color` transition.
+        tl.now = 200.0;
+        doc.set_attribute(c2, "class", "card hot");
+        let res = prepared.restyle_subtrees_timed(&doc, &mut map, &[root], &empty, Some(&mut tl));
+        assert!(res.is_some(), "unchanged <ul> counter-reset must not force full-document fallback");
+        assert!(Rc::ptr_eq(map.get(c0).unwrap().as_ref().unwrap(), map.get(c1).unwrap().as_ref().unwrap()));
+        assert!(Rc::ptr_eq(map.get(t0).unwrap().as_ref().unwrap(), map.get(t1).unwrap().as_ref().unwrap()));
+        assert!(tl.has_active_motion(animation::Animations::key(c2, 0)));
+        assert!(!tl.has_active_motion(animation::Animations::key(c0, 0)));
+
+        // Mid-transition at t=250ms: `c2` is partway between rgb(10,20,30) and rgb(250,10,10).
+        tl.now = 250.0;
+        let full2 = prepared.style(&doc, &empty, Some(&mut tl));
+        let bc = full2.get(c2).unwrap().as_ref().unwrap().border_color[0].unwrap();
+        assert!(bc.r > 80 && bc.r < 180, "expected mid-transition border-color on c2, got {bc:?}");
+        assert!(Rc::ptr_eq(full2.get(c0).unwrap().as_ref().unwrap(), full2.get(c1).unwrap().as_ref().unwrap()));
+    }
+
+    #[test]
+    fn subtree_restyle_still_falls_back_when_counter_changes_or_is_read() {
+        let html = r#"<!doctype html><html><head><style>
+            #box.reset { counter-reset: item 5; }
+            #reader.show::before { content: counter(item); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="box"></div>
+                <div id="reader"></div>
+            </div>
+        </body></html>"#;
+        let mut doc = slop_html::parse(html);
+        let css = doc.text_content(doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.is_html("style"))).unwrap());
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, doc.quirks_mode, doc.scripting);
+        let empty = HashMap::new();
+        let by_id = |d: &Document, id: &str| {
+            d.descendants(Document::ROOT)
+                .find(|&n| d.element(n).and_then(|e| e.attr("id")) == Some(id))
+                .unwrap()
+        };
+        let bx = by_id(&doc, "box");
+        let reader = by_id(&doc, "reader");
+
+        let mut map = prepared.style(&doc, &empty, None);
+        // Adding `counter-reset` must fall back so document-wide counters are recomputed.
+        doc.set_attribute(bx, "class", "reset");
+        assert!(prepared.restyle_subtrees_timed(&doc, &mut map, &[bx], &empty, None).is_none());
+
+        // Full restyle establishes `counter-reset: item 5`, then showing a `::before` that reads
+        // `counter(item)` must also fall back so it resolves `5` instead of `0`.
+        let mut map = prepared.style(&doc, &empty, None);
+        doc.set_attribute(reader, "class", "show");
+        assert!(prepared.restyle_subtrees_timed(&doc, &mut map, &[reader], &empty, None).is_none());
+        let full = prepared.style(&doc, &empty, None);
+        assert_eq!(full.before.get(&reader).map(|p| p.content.as_str()), Some("5"));
     }
 }

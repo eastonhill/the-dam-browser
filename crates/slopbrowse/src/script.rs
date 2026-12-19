@@ -3349,6 +3349,7 @@ impl State {
                 }
             }
         }
+        self.miss_time.set(Duration::ZERO);
         self.geometry_fresh.set(false);
         if self.last_styles.borrow().is_none() {
             *self.style_dirty.borrow_mut() = StyleDirty::Full;
@@ -6146,70 +6147,104 @@ impl State {
                     }
                 } else {
                     let dom = self.dom.borrow();
-                    let (width, height) = self.viewport.get();
-                    let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
-                    let containers = self.container_sizes.borrow();
-                    let mut fonts = self.fonts.borrow_mut();
-                    let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
-                    let mut anims_guard = self.headless_animations.borrow_mut();
-                    if let Some(anims) = anims_guard.as_mut() {
-                        if anims.now == 0.0 {
-                            anims.now = self.started.elapsed().as_secs_f64() * 1000.0;
-                        }
-                    }
-                    let roots = match std::mem::replace(&mut *self.style_dirty.borrow_mut(), StyleDirty::Clean) {
-                        StyleDirty::Subtrees(r) => r,
-                        other => {
-                            *self.style_dirty.borrow_mut() = other;
-                            Vec::new()
-                        }
-                    };
-                    if !roots.is_empty() {
-                        let prepared = self.prepared_sheets(&dom, &env);
-                        let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
-                        let ok = if let Some(cached) = self.last_styles.borrow_mut().as_mut() {
-                            slop_css::selector::with_match_context(target, is_xml, || {
-                                with_page_style_env(fonts, || {
-                                    prepared.restyle_subtrees_timed(&dom, cached, &roots, &containers, anims_guard.as_mut())
-                                })
-                            })
-                        } else {
-                            None
-                        };
-                        match ok {
-                            Some(changed) => {
-                                if let Some(anims) = anims_guard.as_ref() {
-                                    self.headless_anim_version.set(self.main_version.get());
-                                    self.headless_anim_now.set(anims.now.to_bits());
-                                }
-                                if changed {
-                                    self.layout_struct_dirty.set(true);
-                                    self.geometry_fresh.set(false);
-                                } else if !self.layout_struct_dirty.get()
-                                    && self.hit_layout.borrow().is_some()
-                                    && self.canvas_images.borrow().len() == self.layout_canvas_images.get()
-                                    && !(cq && containers.is_empty())
-                                {
-                                    let cur_scroll = self.scroll.get();
-                                    if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
-                                        if let Some(layout) = self.hit_layout.borrow().as_ref() {
-                                            *self.geometry.borrow_mut() = element_boxes(layout, cur_scroll);
-                                            self.layout_scroll.set(cur_scroll);
+                    // Only run eager in-place subtree restyle when the dirty
+                    // subtrees are small (<= 64 nodes). When a large container
+                    // (e.g. an app/theme root with thousands of descendants) is
+                    // dirty, answering a single `getComputedStyle(el)` via
+                    // `style_element_path` (~0.2 ms) avoids synchronously
+                    // restyling the whole subtree on the script thread, while
+                    // `need_full` still amortizes repeated queries.
+                    let small_subtrees = {
+                        let d = self.style_dirty.borrow();
+                        if let StyleDirty::Subtrees(roots) = &*d {
+                            let mut count = 0usize;
+                            for &raw_r in roots {
+                                let r = raw_r & !slop_style::SHALLOW_ROOT;
+                                let shallow = raw_r & slop_style::SHALLOW_ROOT != 0;
+                                count += 1;
+                                if !shallow && r < dom.nodes.len() {
+                                    for _ in dom.composed_descendants(r) {
+                                        count += 1;
+                                        if count > 64 {
+                                            break;
                                         }
                                     }
-                                    self.geometry_fresh.set(true);
-                                    self.geometry_version.set(self.version.get());
-                                    if self.geometry_own.get() {
-                                        self.hit_version.set(self.main_version.get());
-                                    }
-                                    self.nodes_at_layout.set(dom.nodes.len());
                                 }
-                                if let Some(s) = self.last_styles.borrow().as_ref().and_then(|m| m.get(id)).and_then(|s| s.as_ref()) {
-                                    return Some(s.clone());
+                                if count > 64 {
+                                    break;
                                 }
                             }
-                            None => {
-                                *self.style_dirty.borrow_mut() = StyleDirty::Full;
+                            count <= 64
+                        } else {
+                            false
+                        }
+                    };
+                    if small_subtrees {
+                        let (width, height) = self.viewport.get();
+                        let env = MediaEnv { width, height, device_pixel_ratio: device_pixel_ratio() };
+                        let containers = self.container_sizes.borrow();
+                        let mut fonts = self.fonts.borrow_mut();
+                        let fonts = fonts.get_or_insert_with(slop_gfx::FontLibrary::new);
+                        let mut anims_guard = self.headless_animations.borrow_mut();
+                        if let Some(anims) = anims_guard.as_mut() {
+                            if anims.now == 0.0 {
+                                anims.now = self.started.elapsed().as_secs_f64() * 1000.0;
+                            }
+                        }
+                        let roots = match std::mem::replace(&mut *self.style_dirty.borrow_mut(), StyleDirty::Clean) {
+                            StyleDirty::Subtrees(r) => r,
+                            other => {
+                                *self.style_dirty.borrow_mut() = other;
+                                Vec::new()
+                            }
+                        };
+                        if !roots.is_empty() {
+                            let prepared = self.prepared_sheets(&dom, &env);
+                            let (target, is_xml) = match_context_for(self, &dom, Document::ROOT);
+                            let ok = if let Some(cached) = self.last_styles.borrow_mut().as_mut() {
+                                slop_css::selector::with_match_context(target, is_xml, || {
+                                    with_page_style_env(fonts, || {
+                                        prepared.restyle_subtrees_timed(&dom, cached, &roots, &containers, anims_guard.as_mut())
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            match ok {
+                                Some(changed) => {
+                                    if let Some(anims) = anims_guard.as_ref() {
+                                        self.headless_anim_version.set(self.main_version.get());
+                                        self.headless_anim_now.set(anims.now.to_bits());
+                                    }
+                                    if changed {
+                                        self.layout_struct_dirty.set(true);
+                                        self.geometry_fresh.set(false);
+                                    } else if !self.layout_struct_dirty.get()
+                                        && self.hit_layout.borrow().is_some()
+                                        && self.canvas_images.borrow().len() == self.layout_canvas_images.get()
+                                        && !(cq && containers.is_empty())
+                                    {
+                                        let cur_scroll = self.scroll.get();
+                                        if (cur_scroll - self.layout_scroll.get()).abs() > 0.01 {
+                                            if let Some(layout) = self.hit_layout.borrow().as_ref() {
+                                                *self.geometry.borrow_mut() = element_boxes(layout, cur_scroll);
+                                                self.layout_scroll.set(cur_scroll);
+                                            }
+                                        }
+                                        self.geometry_fresh.set(true);
+                                        self.geometry_version.set(self.version.get());
+                                        if self.geometry_own.get() {
+                                            self.hit_version.set(self.main_version.get());
+                                        }
+                                        self.nodes_at_layout.set(dom.nodes.len());
+                                    }
+                                    if let Some(s) = self.last_styles.borrow().as_ref().and_then(|m| m.get(id)).and_then(|s| s.as_ref()) {
+                                        return Some(s.clone());
+                                    }
+                                }
+                                None => {
+                                    *self.style_dirty.borrow_mut() = StyleDirty::Full;
+                                }
                             }
                         }
                     }
@@ -6238,11 +6273,13 @@ impl State {
         let (target, is_xml) = match_context_for(self, &dom, id);
         let need_full = anims_guard.is_some()
             || (self.miss_time.get() >= whole
-                && (self.last_styles.borrow().is_none() || matches!(*self.style_dirty.borrow(), StyleDirty::Full)));
+                && (self.last_styles.borrow().is_none() || !matches!(*self.style_dirty.borrow(), StyleDirty::Clean)));
         if !need_full {
+            let prepared = self.prepared_sheets(&dom, &env);
+            let t_path = Instant::now();
             let containers = self.container_sizes.borrow();
             let last_ref = self.last_styles.borrow();
-            let last_valid = if matches!(*self.style_dirty.borrow(), StyleDirty::Full) {
+            let last_valid = if !matches!(*self.style_dirty.borrow(), StyleDirty::Clean) {
                 None
             } else {
                 last_ref.as_ref()
@@ -6250,7 +6287,7 @@ impl State {
             let styled = slop_css::selector::with_match_context(target, is_xml, || {
                 let cache_ref = self.styles.borrow();
                 with_page_style_env(fonts, || {
-                    self.prepared_sheets(&dom, &env).style_element_path(&dom, id, &containers, |n| {
+                    prepared.style_element_path(&dom, id, &containers, |n| {
                         cache_ref
                             .get(&n)
                             .cloned()
@@ -6261,7 +6298,7 @@ impl State {
             drop(last_ref);
             drop(containers);
             drop(anims_guard);
-            self.miss_time.set(self.miss_time.get() + started.elapsed());
+            self.miss_time.set(self.miss_time.get() + t_path.elapsed());
             if debug_restyle() {
                 eprintln!(
                     "[restyle] gcs miss full=false dirty_full={} from {} ({} styled) in {:.2} ms",
@@ -6281,21 +6318,23 @@ impl State {
             }
             return res.or_else(|| cache.get(&id).cloned());
         }
+        let prepared = self.prepared_sheets(&dom, &env);
+        let t_full = Instant::now();
         let map = slop_css::selector::with_match_context(target, is_xml, || {
             if let Some(anims) = anims_guard.as_mut() {
                 if anims.now == 0.0 {
                     anims.now = self.started.elapsed().as_secs_f64() * 1000.0;
                 }
                 let containers = self.container_sizes.borrow();
-                let map = with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, Some(anims)));
+                let map = with_page_style_env(fonts, || prepared.style(&dom, &containers, Some(anims)));
                 self.headless_anim_version.set(self.main_version.get());
                 self.headless_anim_now.set(anims.now.to_bits());
                 full_styled = true;
                 map
             } else {
                 let containers = self.container_sizes.borrow();
-                let map = with_page_style_env(fonts, || self.prepared_sheets(&dom, &env).style(&dom, &containers, None));
-                self.whole_style.set(Some(started.elapsed()));
+                let map = with_page_style_env(fonts, || prepared.style(&dom, &containers, None));
+                self.whole_style.set(Some(t_full.elapsed()));
                 self.miss_time.set(Duration::ZERO);
                 full_styled = true;
                 map
@@ -30695,6 +30734,45 @@ mod tests {
         "#);
         assert_eq!(ok.as_deref(), Some("ok"));
         assert!(h.state.text_runs_index.borrow().is_some(), "expected >64 text runs to populate baseline-sorted text_runs_index");
+    }
+
+    #[test]
+    fn get_computed_style_skips_eager_restyle_for_large_dirty_subtrees() {
+        let mut items = String::new();
+        for i in 0..80 {
+            items.push_str(&format!("<div class='item' id='i{i}'><span>{i}</span></div>"));
+        }
+        let css = ".wrap{color:rgb(10, 20, 30)} .wrap.alt{color:rgb(200, 10, 20)} .other{color:rgb(1, 2, 3)}";
+        let html = format!(
+            "<style>{css}</style><div id='wrap' class='wrap'>{items}</div><div id='other' class='other'>x</div>"
+        );
+        let mut h = host(&html);
+        h.set_sheets(vec![slop_style::AuthorSheet::new(slop_css::parse_stylesheet(css), None, None)]);
+        // Prime full styles + geometry.
+        assert_eq!(
+            h.eval_string("getComputedStyle(document.getElementById('i0')).color").as_deref(),
+            Some("rgb(10, 20, 30)")
+        );
+        // Force full style cache so subsequent subtree mutations stay in StyleDirty::Subtrees.
+        h.eval_string("document.getElementById('wrap').getBoundingClientRect().height");
+        assert!(matches!(*h.state.style_dirty.borrow(), StyleDirty::Clean));
+
+        // Mutating the large container (>64 descendants) and reading a single child's
+        // getComputedStyle must return the fresh color via style_element_path without
+        // eagerly restyling the entire dirty subtree on the script thread.
+        let res = h.eval_string(r#"
+            (() => {
+                document.getElementById('wrap').className = 'wrap alt';
+                const c0 = getComputedStyle(document.getElementById('i0')).color;
+                const cOther = getComputedStyle(document.getElementById('other')).color;
+                return c0 + '|' + cOther;
+            })()
+        "#);
+        assert_eq!(res.as_deref(), Some("rgb(200, 10, 20)|rgb(1, 2, 3)"));
+        assert!(
+            matches!(*h.state.style_dirty.borrow(), StyleDirty::Subtrees(_)),
+            "expected large dirty subtree to remain deferred after single getComputedStyle query"
+        );
     }
 }
 

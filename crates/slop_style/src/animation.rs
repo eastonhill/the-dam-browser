@@ -5484,6 +5484,12 @@ impl Animations {
         self.running.contains_key(&key)
     }
 
+    /// Number of queued animation/transition timeline events so far.
+    #[inline]
+    pub(crate) fn events_len(&self) -> usize {
+        self.events.len()
+    }
+
     /// Whether `key`'s stored before-change style is static and equal to `sb`
     /// (fast pointer-equality check first, then structural equality).
     pub(crate) fn static_before_matches(&self, key: u64, sb: &Arc<StaticBeforeChange>) -> bool {
