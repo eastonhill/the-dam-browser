@@ -6480,6 +6480,15 @@ impl StyleMap {
         self.list_item_values.get(&node).copied().unwrap_or(0)
     }
 
+    /// Clear a single node's cached style entry (used when an SVG descendant's
+    /// presentation attribute mutates on the paint-only fast path so a later
+    /// `getComputedStyle` recomputes it on demand).
+    pub fn clear_node(&mut self, id: NodeId) {
+        if let Some(slot) = self.nodes.get_mut(id) {
+            *slot = None;
+        }
+    }
+
     /// Measured size-container boxes `(width, height)` from the last layout pass.
     pub fn container_sizes(&self) -> &HashMap<NodeId, (f32, f32)> {
         &self.container_sizes
@@ -9518,10 +9527,15 @@ impl PreparedSheets {
         if meta.has_entries.is_empty() {
             return true;
         }
+        let summary = (!nodes.is_empty() && (meta.has_entries.len() > 2 || nodes.len() > 4))
+            .then(|| TreeMutationSummary::collect(doc, nodes));
         let relevant: Vec<&HasEntry<'_>> = meta
             .has_entries
             .iter()
-            .filter(|h| h.may_be_affected_by_tree(doc, parent, nodes))
+            .filter(|h| match &summary {
+                Some(sum) => h.may_be_affected_by_tree_with_summary(doc, parent, nodes, sum),
+                None => h.may_be_affected_by_tree(doc, parent, nodes),
+            })
             .collect();
         if relevant.is_empty() {
             return true;
@@ -10966,6 +10980,45 @@ impl<'a> HasEntry<'a> {
         true
     }
 
+    fn may_be_affected_by_structural_siblings(&self, doc: &Document, parent: NodeId) -> bool {
+        if !self.rel_has_structural {
+            return false;
+        }
+        // Structural pseudo-classes (:first-child, :last-child, :empty, ...)
+        // can change on `parent` or its existing element children when a sibling
+        // is inserted or removed.
+        if let Some(pe) = doc.element(parent)
+            && self.rel_compounds.iter().any(|c| compound_may_match_element_with_attrs(c, pe))
+        {
+            return true;
+        }
+        let mut sibs = 0usize;
+        for &s in doc.children(parent) {
+            let Some(se) = doc.element(s) else { continue };
+            sibs += 1;
+            if sibs > 256 {
+                return true;
+            }
+            if self.rel_compounds.iter().any(|c| compound_may_match_element_with_attrs(c, se)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn may_be_affected_by_tree_with_summary(
+        &self,
+        doc: &Document,
+        parent: NodeId,
+        nodes: &[NodeId],
+        summary: &TreeMutationSummary<'_>,
+    ) -> bool {
+        if !self.rel_compounds.iter().any(|c| summary.compound_may_match(c)) {
+            return self.may_be_affected_by_structural_siblings(doc, parent);
+        }
+        self.may_be_affected_by_tree(doc, parent, nodes)
+    }
+
     fn may_be_affected_by_tree(&self, doc: &Document, parent: NodeId, nodes: &[NodeId]) -> bool {
         if nodes.is_empty() {
             return true;
@@ -10985,35 +11038,121 @@ impl<'a> HasEntry<'a> {
             checked += 1;
             // Looking costs far less than the restyle it may save: only
             // very large subtrees are given up on.
-            if checked > 4096 {
+            if checked > HAS_TREE_SCAN_LIMIT {
                 return true;
             }
             if self.rel_compounds.iter().any(|c| compound_may_match_element_with_attrs(c, e) && state_may_match(c, doc, n)) {
                 return true;
             }
         }
-        if self.rel_has_structural {
-            // Structural pseudo-classes (:first-child, :last-child, :empty, ...)
-            // can change on `parent` or its existing element children when a sibling
-            // is inserted or removed.
-            if let Some(pe) = doc.element(parent)
-                && self.rel_compounds.iter().any(|c| compound_may_match_element_with_attrs(c, pe))
-            {
-                return true;
+        self.may_be_affected_by_structural_siblings(doc, parent)
+    }
+}
+
+const HAS_TREE_SCAN_LIMIT: usize = 32_768;
+
+/// Single-pass summary of the elements inside a mutated subtree, shared across
+/// all `:has(...)` rules so large stylesheets (hundreds of `:has()` rules) do
+/// not rescan the subtree once per rule.
+struct TreeMutationSummary<'a> {
+    overflowed: bool,
+    has_any_element: bool,
+    has_upper_tag: bool,
+    has_upper_attr: bool,
+    quirks_mode: bool,
+    tags: std::collections::HashSet<&'a str>,
+    classes: std::collections::HashSet<&'a str>,
+    ids: std::collections::HashSet<&'a str>,
+    attrs: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> TreeMutationSummary<'a> {
+    fn collect(doc: &'a Document, nodes: &[NodeId]) -> Self {
+        let mut s = Self {
+            overflowed: false,
+            has_any_element: false,
+            has_upper_tag: false,
+            has_upper_attr: false,
+            quirks_mode: doc.quirks_mode,
+            tags: std::collections::HashSet::new(),
+            classes: std::collections::HashSet::new(),
+            ids: std::collections::HashSet::new(),
+            attrs: std::collections::HashSet::new(),
+        };
+        let mut checked = 0usize;
+        for n in nodes.iter().flat_map(|&root| std::iter::once(root).chain(doc.composed_descendants(root))) {
+            let Some(e) = doc.element(n) else { continue };
+            checked += 1;
+            if checked > HAS_TREE_SCAN_LIMIT {
+                s.overflowed = true;
+                break;
             }
-            let mut sibs = 0usize;
-            for &s in doc.children(parent) {
-                let Some(se) = doc.element(s) else { continue };
-                sibs += 1;
-                if sibs > 256 {
-                    return true;
+            s.has_any_element = true;
+            if e.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                s.has_upper_tag = true;
+            } else {
+                s.tags.insert(e.name.as_str());
+            }
+            for a in &e.attrs {
+                if a.name == "class" {
+                    for tok in a.value.split_ascii_whitespace() {
+                        s.classes.insert(tok);
+                    }
+                } else if a.name == "id" && !a.value.is_empty() {
+                    s.ids.insert(a.value.as_str());
                 }
-                if self.rel_compounds.iter().any(|c| compound_may_match_element_with_attrs(c, se)) {
-                    return true;
+                if a.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    s.has_upper_attr = true;
+                } else {
+                    s.attrs.insert(a.name.as_str());
                 }
             }
         }
-        false
+        s
+    }
+
+    fn compound_may_match(&self, c: &slop_css::selector::Compound) -> bool {
+        if !self.has_any_element {
+            return false;
+        }
+        if self.overflowed {
+            return true;
+        }
+        if let Some(tag) = &c.tag
+            && !self.has_upper_tag
+            && tag.bytes().all(|b| !b.is_ascii_uppercase())
+            && !self.tags.contains(tag.as_str())
+        {
+            return false;
+        }
+        if !self.quirks_mode {
+            for cls in &c.classes {
+                if !self.classes.contains(cls.as_str()) {
+                    return false;
+                }
+            }
+            for id in &c.ids {
+                if !self.ids.contains(id.as_str()) {
+                    return false;
+                }
+            }
+        }
+        if !self.has_upper_attr {
+            for a in &c.attrs {
+                if a.name.bytes().all(|b| !b.is_ascii_uppercase()) && !self.attrs.contains(a.name.as_str()) {
+                    return false;
+                }
+            }
+        }
+        for p in &c.pseudo_classes {
+            if let slop_css::selector::PseudoClass::Is(list) | slop_css::selector::PseudoClass::Where(list) = p
+                && !list.is_empty()
+                && !list.iter().any(|sel| self.compound_may_match(sel.subject()))
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -23137,5 +23276,52 @@ mod tests {
         prepared.prepared.index.candidates(&doc, miss, &mut cands);
         let author_cands = cands.iter().filter(|&&i| prepared.prepared.rules[i].author).count();
         assert!(author_cands <= 25, "expected inline Bloom filter to prune non-matching rules, got {author_cands}");
+    }
+
+    #[test]
+    fn has_tree_summary_skips_non_matching_large_subtree_without_root_fallback() {
+        let mut css = String::new();
+        for i in 0..40 {
+            css.push_str(&format!(
+                "html:has(.module.quiz-{i}) .banner {{ color: red; }}\nhtml:has(.module:is(.article-{i})) .banner {{ background: blue; }}\n"
+            ));
+        }
+        let mut doc = slop_html::parse(r#"<!doctype html><html><body><div class="banner">hi</div><ul id="grid"></ul></body></html>"#);
+        let sheets = vec![AuthorSheet::new(slop_css::parse_stylesheet(&css), None, None)];
+        let prepared = PreparedSheets::new(Rc::new(sheets), &ENV, false, false);
+        let grid = doc
+            .descendants(Document::ROOT)
+            .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("grid"))
+            .unwrap();
+
+        // Insert 5,500 non-matching elements (> old 4,096 cap) under #grid.
+        let mut inserted = Vec::new();
+        for i in 0..1100 {
+            let li = doc.create_element("li");
+            doc.set_attribute(li, "class", &format!("card c{}", i % 100));
+            for j in 0..4 {
+                let sp = doc.create_element("span");
+                doc.set_attribute(sp, "class", &format!("badge-{}", j));
+                doc.append_child(li, sp);
+            }
+            doc.append_child(grid, li);
+            inserted.push(li);
+        }
+        let mut roots = Vec::new();
+        assert!(
+            prepared.collect_has_for_nodes(&doc, grid, &inserted, &mut roots),
+            "5,500 non-matching elements must not trigger html:has(...) root fallback"
+        );
+        assert!(roots.is_empty(), "expected no affected :has roots, got {roots:?}");
+
+        // Inserting an actually matching `.module.quiz-7` element MUST still trigger root fallback.
+        let hit = doc.create_element("div");
+        doc.set_attribute(hit, "class", "module quiz-7");
+        doc.append_child(grid, hit);
+        let mut hit_roots = Vec::new();
+        assert!(
+            !prepared.collect_has_for_nodes(&doc, grid, &[hit], &mut hit_roots),
+            "matching .module.quiz-7 under html:has(...) must trigger root fallback"
+        );
     }
 }

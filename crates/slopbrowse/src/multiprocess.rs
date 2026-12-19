@@ -1720,6 +1720,7 @@ enum RendererWake {
         images: HashMap<NodeId, Picture>,
         sheets: Option<Vec<AuthorSheet>>,
         style_dirty: script::StyleDirty,
+        hints: script::UiMutationHints,
     },
     ImagesReady { navigation_id: u64, images: Vec<(NodeId, Picture)> },
     /// `loading=lazy` images, fetched once they come near the viewport
@@ -1947,6 +1948,7 @@ struct RendererState {
     /// Latest local edit per field until the script snapshot acknowledges it.
     pending_edits: HashMap<NodeId, u64>,
     text_changed: bool,
+    pending_hints: script::UiMutationHints,
     page_events: Option<mpsc::Sender<RendererScriptEvent>>,
     live: bool,
     cursor_css: (f32, f32),
@@ -2310,6 +2312,7 @@ impl RendererState {
             input_seq: 0,
             pending_edits: HashMap::new(),
             text_changed: false,
+            pending_hints: script::UiMutationHints::default(),
             page_events: None,
             live: false,
             cursor_css: (-1.0, -1.0),
@@ -3012,7 +3015,129 @@ impl RendererState {
                 self.include_moving_elements();
             }
             let text_changed = std::mem::take(&mut self.text_changed);
-            let dirty = std::mem::replace(&mut self.layout_dirty, LayoutDirty::Clean);
+            let hints = std::mem::take(&mut self.pending_hints);
+            let mut dirty = std::mem::replace(&mut self.layout_dirty, LayoutDirty::Clean);
+            // Fast path: Clean styles with only inline-SVG/canvas paint-only nodes
+            // and/or single-line leaf `textContent` edits.
+            if dirty == LayoutDirty::Clean
+                && self.layout.is_some()
+                && !hints.layout_needed
+                && (!hints.leaf_text_nodes.is_empty() || !hints.paint_nodes.is_empty())
+            {
+                let old_rev = self.layout.as_ref().map_or(0, |l| l.revision);
+                let mut fast_ok = true;
+                let mut leaf_dmg = slop_layout::LeafTextPatchDamage::default();
+                if !hints.leaf_text_nodes.is_empty() {
+                    if let (Some(page), Some(old_layout)) = (self.page.as_ref(), self.layout.as_mut()) {
+                        match old_layout.try_patch_leaf_texts(&page.dom, &mut self.fonts, &hints.leaf_text_nodes) {
+                            Ok(d) => leaf_dmg = d,
+                            Err(_) => fast_ok = false,
+                        }
+                    } else {
+                        fast_ok = false;
+                    }
+                }
+                if fast_ok {
+                    if let (Some(page), Some(old_layout)) = (self.page.as_ref(), self.layout.as_ref()) {
+                        let mut dmg = None;
+                        let mut all_found = true;
+                        let pad = (24.0 * page_scale).ceil();
+                        let sticky_shift = |box_idx: usize, fixed: bool| -> (f32, f32) {
+                            if fixed || old_layout.sticky.is_empty() {
+                                return (0.0, 0.0);
+                            }
+                            let (mut sdx, mut sdy) = (0.0f32, 0.0f32);
+                            for s in &old_layout.sticky {
+                                if s.boxes.contains(&box_idx) {
+                                    let (dx, dy) = s.offset_2d(0.0, self.scroll_y, vw, vh);
+                                    sdx += dx;
+                                    sdy += dy;
+                                }
+                            }
+                            (sdx, sdy)
+                        };
+                        let mut add_box = |[x, y, w, h]: [f32; 4], fixed: bool, sdx: f32, sdy: f32| {
+                            let left = x + sdx;
+                            let top = if fixed { y } else { y + sdy - self.scroll_y };
+                            let x0 = ((left * page_scale).floor() - pad).max(0.0) as i32;
+                            let y0 = ((top * page_scale).floor() - pad).max(0.0) as i32;
+                            let x1 = (((left + w) * page_scale).ceil() + pad).min(self.width_px as f32) as i32;
+                            let y1 = (((top + h) * page_scale).ceil() + pad).min(self.height_px as f32) as i32;
+                            if x1 > x0 && y1 > y0 {
+                                extend_damage(&mut dmg, (x0, y0, x1 - x0, y1 - y0));
+                            }
+                        };
+                        for &(rect, fixed, box_idx) in &leaf_dmg.regions {
+                            let (sdx, sdy) = sticky_shift(box_idx, fixed);
+                            add_box(rect, fixed, sdx, sdy);
+                        }
+                        for &node in &hints.paint_nodes {
+                            let mut cur = Some(node);
+                            let mut found = false;
+                            while let Some(n) = cur {
+                                for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
+                                    for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
+                                        found = true;
+                                        let (sdx, sdy) = sticky_shift(bi, fixed);
+                                        add_box(b.transformed_border_box(), fixed, sdx, sdy);
+                                        add_box(b.border_box(), fixed, sdx, sdy);
+                                    }
+                                }
+                                if found {
+                                    break;
+                                }
+                                cur = page.dom.parent(n);
+                            }
+                            all_found &= found;
+                        }
+                        if leaf_dmg.any_item_changed || !hints.paint_nodes.is_empty() {
+                            self.perf_diag.layouts_paint_only += 1;
+                            if perf_enabled() {
+                                self.perf.layouts_paint_only += 1;
+                            }
+                            if !all_found {
+                                self.needs_paint = true;
+                                self.full_paint = true;
+                            } else {
+                                if old_layout.revision != old_rev {
+                                    self.scaled.preserve_display_index_rev(
+                                        old_rev,
+                                        old_layout.revision,
+                                        old_layout.items.len(),
+                                        old_layout.items.as_ptr() as usize,
+                                    );
+                                    if self.painted_layout_rev == old_rev {
+                                        self.painted_layout_rev = old_layout.revision;
+                                    }
+                                }
+                                if let Some(rect) = dmg {
+                                    self.needs_paint = true;
+                                    extend_damage(&mut self.paint_damage, rect);
+                                }
+                            }
+                        }
+                        if self.live
+                            && let Some(events) = &self.page_events
+                        {
+                            let update = if leaf_dmg.geometry_changed {
+                                PageEvent::Geometry(
+                                    page.dom_version,
+                                    page.dom.nodes.len(),
+                                    script::element_boxes(old_layout, self.scroll_y),
+                                    old_layout.hit_layout(),
+                                    self.container_sizes.2.clone(),
+                                )
+                            } else {
+                                PageEvent::GeometryVersion(page.dom_version, page.dom.nodes.len())
+                            };
+                            let _ = events.send(RendererScriptEvent::Page(update));
+                        }
+                    }
+                    break;
+                } else {
+                    dirty = LayoutDirty::KeepStyles;
+                }
+            }
             let needs_layout = dirty != LayoutDirty::Clean || self.layout.is_none();
             if needs_layout {
             let perf = perf_enabled();
@@ -3097,11 +3222,13 @@ impl RendererState {
                 }
                 let mut paint_only_patched = false;
                 let mut paint_damage_update = None;
+                let mut leaf_text_damage: Option<slop_layout::LeafTextPatchDamage> = None;
+                let pre_patch_rev = self.layout.as_ref().map_or(0, |l| l.revision);
                 if let (Some(roots), Some(p), Some(styles)) = (&subtree_roots, prepared, &mut kept) {
                     let mut old_sub_miss: &'static str = "no_old_layout";
-                    let old_sub = if text_changed {
-                        // Color/transform patches cannot replace the glyphs.
-                        old_sub_miss = "text_edit";
+                    let old_sub = if text_changed || hints.layout_needed {
+                        // Color/transform patches cannot replace structural layout changes.
+                        old_sub_miss = if text_changed { "text_edit" } else { "layout_needed" };
                         None
                     } else if self.layout.is_none() {
                         old_sub_miss = "no_old_layout";
@@ -3165,12 +3292,39 @@ impl RendererState {
                             if let (Some(old_sub), Some(old_layout)) = (old_sub.as_ref(), self.layout.as_mut()) {
                                 match old_layout.try_update_paint_with_damage(&page.dom, roots, old_sub, styles, layout_changed) {
                                     Ok(damage) => {
-                                        paint_damage_update = Some(damage);
-                                        paint_only_patched = true;
-                                        turn_miss = "ok";
-                                        self.perf_diag.layouts_paint_only += 1;
-                                        if perf {
-                                            self.perf.layouts_paint_only += 1;
+                                        if hints.leaf_text_nodes.is_empty() {
+                                            paint_damage_update = Some(damage);
+                                            paint_only_patched = true;
+                                            turn_miss = "ok";
+                                            self.perf_diag.layouts_paint_only += 1;
+                                            if perf {
+                                                self.perf.layouts_paint_only += 1;
+                                            }
+                                        } else {
+                                            // Also patch pending single-line leaf text updates in place.
+                                            let restored = std::mem::take(styles);
+                                            old_layout.styles = Some(restored);
+                                            match old_layout.try_patch_leaf_texts(&page.dom, &mut self.fonts, &hints.leaf_text_nodes) {
+                                                Ok(ld) => {
+                                                    if let Some(s) = old_layout.styles.take() {
+                                                        *styles = s;
+                                                    }
+                                                    paint_damage_update = Some(damage);
+                                                    leaf_text_damage = Some(ld);
+                                                    paint_only_patched = true;
+                                                    turn_miss = "ok";
+                                                    self.perf_diag.layouts_paint_only += 1;
+                                                    if perf {
+                                                        self.perf.layouts_paint_only += 1;
+                                                    }
+                                                }
+                                                Err(why) => {
+                                                    if let Some(s) = old_layout.styles.take() {
+                                                        *styles = s;
+                                                    }
+                                                    turn_miss = why;
+                                                }
+                                            }
                                         }
                                     }
                                     Err(why) => {
@@ -3195,7 +3349,12 @@ impl RendererState {
                         (paint_damage_update.take(), self.layout.as_mut(), kept.take())
                 {
                     old_layout.styles = Some(styles);
-                    if !damage.any_item_changed && damage.transformed.is_none() {
+                    let leaf_dmg = leaf_text_damage.take().unwrap_or_default();
+                    let any_changed = damage.any_item_changed
+                        || damage.transformed.is_some()
+                        || leaf_dmg.any_item_changed
+                        || !hints.paint_nodes.is_empty();
+                    if !any_changed {
                         if self.live
                             && let Some(events) = &self.page_events
                         {
@@ -3206,27 +3365,46 @@ impl RendererState {
                         }
                     } else {
                         let mut dmg = None;
-                        let mut all_found = !damage.mutated_nodes.is_empty() || damage.transformed.is_some();
+                        let mut all_found = !damage.mutated_nodes.is_empty()
+                            || damage.transformed.is_some()
+                            || !leaf_dmg.regions.is_empty()
+                            || !hints.paint_nodes.is_empty();
                         let pad = (24.0 * page_scale).ceil();
-                        let mut add_box = |[x, y, w, h]: [f32; 4], fixed: bool| {
-                            let top = if fixed { y } else { y - self.scroll_y };
-                            let x0 = ((x * page_scale).floor() - pad).max(0.0) as i32;
+                        let sticky_shift = |box_idx: usize, fixed: bool| -> (f32, f32) {
+                            if fixed || old_layout.sticky.is_empty() {
+                                return (0.0, 0.0);
+                            }
+                            let (mut sdx, mut sdy) = (0.0f32, 0.0f32);
+                            for s in &old_layout.sticky {
+                                if s.boxes.contains(&box_idx) {
+                                    let (dx, dy) = s.offset_2d(0.0, self.scroll_y, vw, vh);
+                                    sdx += dx;
+                                    sdy += dy;
+                                }
+                            }
+                            (sdx, sdy)
+                        };
+                        let mut add_box_shifted = |[x, y, w, h]: [f32; 4], fixed: bool, sdx: f32, sdy: f32| {
+                            let left = x + sdx;
+                            let top = if fixed { y } else { y + sdy - self.scroll_y };
+                            let x0 = ((left * page_scale).floor() - pad).max(0.0) as i32;
                             let y0 = ((top * page_scale).floor() - pad).max(0.0) as i32;
-                            let x1 = (((x + w) * page_scale).ceil() + pad).min(self.width_px as f32) as i32;
+                            let x1 = (((left + w) * page_scale).ceil() + pad).min(self.width_px as f32) as i32;
                             let y1 = (((top + h) * page_scale).ceil() + pad).min(self.height_px as f32) as i32;
                             if x1 > x0 && y1 > y0 {
                                 extend_damage(&mut dmg, (x0, y0, x1 - x0, y1 - y0));
                             }
                         };
-                        for &node in &damage.mutated_nodes {
+                        for &node in damage.mutated_nodes.iter().chain(hints.paint_nodes.iter()) {
                             let mut cur = Some(node);
                             let mut found = false;
                             while let Some(n) = cur {
                                 for (boxes, fixed) in [(&old_layout.boxes, false), (&old_layout.fixed_boxes, true)] {
-                                    for b in boxes.iter().filter(|b| b.node == n) {
+                                    for (bi, b) in boxes.iter().enumerate().filter(|(_, b)| b.node == n) {
                                         found = true;
-                                        add_box(b.transformed_border_box(), fixed);
-                                        add_box(b.border_box(), fixed);
+                                        let (sdx, sdy) = sticky_shift(bi, fixed);
+                                        add_box_shifted(b.transformed_border_box(), fixed, sdx, sdy);
+                                        add_box_shifted(b.border_box(), fixed, sdx, sdy);
                                     }
                                 }
                                 if found {
@@ -3236,6 +3414,10 @@ impl RendererState {
                             }
                             all_found &= found;
                         }
+                        for &(rect, fixed, box_idx) in &leaf_dmg.regions {
+                            let (sdx, sdy) = sticky_shift(box_idx, fixed);
+                            add_box_shifted(rect, fixed, sdx, sdy);
+                        }
                         if let Some(regions) = &damage.transformed {
                             // Transformed descendants can extend beyond the root.
                             // Fall back to a full paint for GPU video hole changes.
@@ -3244,14 +3426,14 @@ impl RendererState {
                                     all_found = false;
                                     break;
                                 }
-                                add_box(region.before, region.fixed);
-                                add_box(region.after, region.fixed);
+                                add_box_shifted(region.before, region.fixed, 0.0, 0.0);
+                                add_box_shifted(region.after, region.fixed, 0.0, 0.0);
                             }
                         }
                         if self.live
                             && let Some(events) = &self.page_events
                         {
-                            let update = if damage.transformed.is_some() {
+                            let update = if damage.transformed.is_some() || leaf_dmg.geometry_changed {
                                 PageEvent::Geometry(
                                     page.dom_version,
                                     page.dom.nodes.len(),
@@ -3267,9 +3449,22 @@ impl RendererState {
                         if !all_found {
                             self.needs_paint = true;
                             self.full_paint = true;
-                        } else if let Some(rect) = dmg {
-                            self.needs_paint = true;
-                            extend_damage(&mut self.paint_damage, rect);
+                        } else {
+                            if damage.transformed.is_none() && old_layout.revision != pre_patch_rev {
+                                self.scaled.preserve_display_index_rev(
+                                    pre_patch_rev,
+                                    old_layout.revision,
+                                    old_layout.items.len(),
+                                    old_layout.items.as_ptr() as usize,
+                                );
+                                if self.painted_layout_rev == pre_patch_rev {
+                                    self.painted_layout_rev = old_layout.revision;
+                                }
+                            }
+                            if let Some(rect) = dmg {
+                                self.needs_paint = true;
+                                extend_damage(&mut self.paint_damage, rect);
+                            }
                         }
                         // else: all mutated nodes are known and completely offscreen/empty -> skip painting!
                     }
@@ -3600,11 +3795,15 @@ impl RendererState {
             && canvas_matches_layout
             && scroll_changed
             && damage.is_empty()
-            && paint_dmg.is_none()
             && let Some(old_px) = prev_scroll_px
         {
             let dy_px = scroll_y_px - old_px;
             let old_scroll_y = old_px as f32 / page_scale;
+            let mut blit_extra = elem_scroll_rects.clone();
+            if let Some(pd) = paint_dmg {
+                blit_extra.push(pd);
+                blit_extra.push((pd.0, pd.1 - dy_px, pd.2, pd.3));
+            }
             if let Some(dirty_rects) = view::plan_scroll_blit(
                 layout,
                 &mut self.scaled,
@@ -3614,7 +3813,7 @@ impl RendererState {
                 page_scale,
                 w as i32,
                 h as i32,
-                &elem_scroll_rects,
+                &blit_extra,
             ) {
                 let cw = self.canvas.width;
                 let ch = self.canvas.height;
@@ -3659,10 +3858,25 @@ impl RendererState {
                     // Video is scrolled completely out of the viewport: nothing to paint.
                     return;
                 };
-                Some(rects.iter().fold(first, |(x, y, rw, rh), &(x1, y1, w1, h1)| {
+                let union = rects.iter().fold(first, |(x, y, rw, rh), &(x1, y1, w1, h1)| {
                     let (x0, y0) = (x.min(x1), y.min(y1));
                     (x0, y0, (x + rw).max(x1 + w1) - x0, (y + rh).max(y1 + h1) - y0)
-                }))
+                });
+                match view::expand_partial_damage_for_backdrops(
+                    layout,
+                    &mut self.scaled,
+                    union,
+                    paint_scroll_y,
+                    page_scale,
+                    w as i32,
+                    h as i32,
+                ) {
+                    Some(expanded) => Some(expanded),
+                    None => {
+                        full = true;
+                        None
+                    }
+                }
             };
             if let Some(rect) = region {
                 self.canvas.set_limit(Some(rect));
@@ -3900,6 +4114,7 @@ impl RendererState {
         self.input_seq = 0;
         self.pending_edits.clear();
         self.text_changed = false;
+        self.pending_hints = script::UiMutationHints::default();
         self.focus = None;
         self.pointer_over = None;
         self.hovered_node = None;
@@ -4613,7 +4828,11 @@ impl RendererState {
     /// transition only animates `transform` / `opacity` mid-flight, sample the
     /// compositor tracks directly and patch `self.layout.items` in place.
     fn try_compositor_animation_step(&mut self, page_scale: f32) -> bool {
-        if self.layout_dirty != LayoutDirty::Clean || self.layout.is_none() {
+        if self.layout_dirty != LayoutDirty::Clean
+            || self.layout.is_none()
+            || !self.pending_hints.leaf_text_nodes.is_empty()
+            || !self.pending_hints.paint_nodes.is_empty()
+        {
             return false;
         }
         if !self.next_css_frame().is_some_and(|wait| wait.is_zero()) {
@@ -5655,6 +5874,7 @@ fn serve_renderer_scripts(
     let mut applied_input = 0;
     let mut pending_snapshot = false;
     let mut pending_style_dirty = script::StyleDirty::Clean;
+    let mut pending_hints = script::UiMutationHints::default();
     let mut pending_resources_dirty = 0u8;
     let mut last_snapshot: Option<Instant> = None;
     let mut last_user_input_at: Option<Instant> = None;
@@ -6122,6 +6342,7 @@ fn serve_renderer_scripts(
         if turn_dirty {
             pending_snapshot = true;
             pending_style_dirty.merge(host.take_ui_style_dirty());
+            pending_hints.merge(host.take_ui_mutation_hints());
             pending_resources_dirty |= host.take_ui_resources_dirty_mask();
             pending_canvases.extend(canvases);
         } else if !canvases.is_empty() {
@@ -6173,6 +6394,7 @@ fn serve_renderer_scripts(
         if ready_to_send {
             pending_snapshot = false;
             let style_dirty = std::mem::take(&mut pending_style_dirty);
+            let hints = std::mem::take(&mut pending_hints);
             match &style_dirty {
                 script::StyleDirty::Clean => snap_style_label = "clean",
                 script::StyleDirty::Subtrees(r) => {
@@ -6295,7 +6517,7 @@ fn serve_renderer_scripts(
             if perf {
                 p_sheets_ms += snap_sheets_ms;
             }
-            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty }).is_err() {
+            if wake.send(RendererWake::Updated { navigation_id, dom, dom_version, applied_input, title, images, sheets, style_dirty, hints }).is_err() {
                 return;
             }
             // Send lazy images AFTER `Updated` so `release_lazy_images()`
@@ -6988,7 +7210,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         }
                     }
                 }
-                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty } => {
+                RendererWake::Updated { navigation_id, mut dom, dom_version, applied_input, title, images, sheets, style_dirty, hints } => {
                     if navigation_id != state.navigation_id {
                         continue;
                     }
@@ -6996,6 +7218,7 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                     let mut new_title = None;
                     let has_sheets = sheets.is_some();
                     let mut old_sheets_for_diff = None;
+                    state.pending_hints.merge(hints);
                     if let Some(page) = &mut state.page {
                         page.dom = dom;
                         page.dom.hovered_node = state.hovered_node;
@@ -7009,8 +7232,26 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             }
                         }
                         for (node, pic) in images {
+                            let new_sz = pic.background_size();
+                            let prev_sz = page.images.get(&node).map(|p| p.background_size());
                             state.scaled.forget_node(node);
                             page.images.insert(node, pic);
+                            if prev_sz == Some(new_sz) {
+                                state.pending_hints.push_paint_node(node);
+                            } else {
+                                let old_rev = state.layout.as_ref().map_or(0, |l| l.revision);
+                                if let Some(l) = state.layout.as_mut()
+                                    && l.try_patch_loaded_image(&page.dom, node, new_sz).is_some()
+                                {
+                                    state.scaled.preserve_display_index_rev(old_rev, l.revision, l.items.len(), l.items.as_ptr() as usize);
+                                    if state.painted_layout_rev == old_rev {
+                                        state.painted_layout_rev = l.revision;
+                                    }
+                                    state.pending_hints.push_paint_node(node);
+                                } else {
+                                    state.pending_hints.layout_needed = true;
+                                }
+                            }
                         }
                         crate::prune_detached_images(page, &mut state.scaled);
                         if let Some(s) = sheets {
@@ -7055,7 +7296,9 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                 match style_dirty {
                                     script::StyleDirty::Clean => {
                                         if sroots.is_empty() {
-                                            state.mark_keep_styles();
+                                            if state.layout.is_none() || state.pending_hints.layout_needed {
+                                                state.mark_keep_styles();
+                                            }
                                         } else {
                                             state.mark_subtrees(sroots);
                                         }
@@ -7063,7 +7306,9 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                                     script::StyleDirty::Subtrees(roots) => {
                                         sroots.extend(roots);
                                         if sroots.is_empty() {
-                                            state.mark_keep_styles();
+                                            if state.layout.is_none() || state.pending_hints.layout_needed {
+                                                state.mark_keep_styles();
+                                            }
                                         } else {
                                             state.mark_subtrees(sroots);
                                         }
@@ -7075,7 +7320,11 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                             }
                         } else {
                             match style_dirty {
-                                script::StyleDirty::Clean => state.mark_keep_styles(),
+                                script::StyleDirty::Clean => {
+                                    if state.layout.is_none() || state.pending_hints.layout_needed {
+                                        state.mark_keep_styles();
+                                    }
+                                }
                                 script::StyleDirty::Subtrees(roots) => state.mark_subtrees(roots),
                                 script::StyleDirty::Full => state.mark_full_relayout(),
                             }
@@ -7087,33 +7336,50 @@ fn run_renderer(transport: Transport, sandbox_summary: String) -> i32 {
                         && let Some(page) = &mut state.page
                     {
                         let mut may_change_layout = false;
+                        let mut patched_nodes: Vec<NodeId> = Vec::new();
+                        let old_rev = state.layout.as_ref().map_or(0, |l| l.revision);
                         for (node, picture) in images {
                             let new_sz = picture.background_size();
                             let prev_sz = page.images.get(&node).map(|p| p.background_size());
                             state.scaled.forget_node(node);
                             page.images.insert(node, picture);
-                            if may_change_layout || prev_sz == Some(new_sz) {
+                            if may_change_layout {
                                 continue;
                             }
-                            let fixed_box = state.layout.as_ref().is_some_and(|l| {
-                                let has_fixed_style = l
-                                    .styles
-                                    .as_ref()
-                                    .and_then(|st| st.get(node))
-                                    .and_then(|s| s.as_ref())
-                                    .is_some_and(|s| !s.width.is_auto() && (!s.height.is_auto() || s.aspect_ratio.is_some()));
-                                has_fixed_style
-                                    && l.boxes.iter().any(|b| b.node == node && b.w > 0.0 && b.h > 0.0)
-                            });
-                            if !fixed_box {
+                            if prev_sz == Some(new_sz) {
+                                patched_nodes.push(node);
+                                continue;
+                            }
+                            if state
+                                .layout
+                                .as_mut()
+                                .and_then(|l| l.try_patch_loaded_image(&page.dom, node, new_sz))
+                                .is_some()
+                            {
+                                patched_nodes.push(node);
+                            } else {
                                 may_change_layout = true;
                             }
                         }
                         if may_change_layout {
                             state.mark_keep_styles();
-                        } else {
-                            state.needs_paint = true;
-                            state.full_paint = true;
+                        } else if !patched_nodes.is_empty() {
+                            if let Some(l) = state.layout.as_ref()
+                                && l.revision != old_rev
+                            {
+                                state.scaled.preserve_display_index_rev(old_rev, l.revision, l.items.len(), l.items.as_ptr() as usize);
+                                if state.painted_layout_rev == old_rev {
+                                    state.painted_layout_rev = l.revision;
+                                }
+                            }
+                            if patched_nodes.len() > 16 {
+                                state.needs_paint = true;
+                                state.full_paint = true;
+                            } else {
+                                for node in patched_nodes {
+                                    state.pending_hints.push_paint_node(node);
+                                }
+                            }
                         }
                     }
                 }

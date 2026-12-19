@@ -5008,3 +5008,115 @@ fn common_punctuation_fast_path_matches_general_line_breaking() {
         }
     }
 }
+
+#[test]
+fn leaf_text_patch_matches_full_layout_for_fixed_left_and_right_anchored_flex() {
+    let html = r#"<style>
+      body { margin: 0; font-size: 13px; }
+      nav { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; width: 760px; }
+      .left { display: flex; align-items: center; gap: 10px; }
+      .pill { background: #c00; color: #fff; padding: 2px 6px; }
+      .chip { background: #123; border: 1px solid #345; border-radius: 4px; padding: 2px 8px; color: #eef; }
+      .fixed { width: 140px; text-align: right; color: #222; }
+    </style>
+    <nav>
+      <div class="left"><span class="pill">LIVE</span><strong id="ticker">Step 1/100</strong></div>
+      <span class="chip" id="prog">y=0 px</span>
+    </nav>
+    <div class="fixed" id="fix">10</div>"#;
+    let mut doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let styles = slop_style::style_document(&doc, &sheets, &MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 });
+    let mut patched = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    patched.styles = Some(styles);
+
+    let ticker = node_of(&doc, "ticker");
+    let prog = node_of(&doc, "prog");
+    let fix = node_of(&doc, "fix");
+
+    doc.set_text_content(ticker, "Step 42/100 · y=14800 px");
+    doc.set_text_content(prog, "y=14800 px · islands=12");
+    doc.set_text_content(fix, "9999");
+
+    let dmg = patched
+        .try_patch_leaf_texts(&doc, &mut fonts, &[ticker, prog, fix])
+        .expect("leaf text patch should succeed");
+    assert!(dmg.any_item_changed && dmg.geometry_changed && !dmg.regions.is_empty());
+
+    let reference = layout_with(&doc, patched.styles.as_ref().unwrap(), &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+
+    // Text items must match full layout coordinates and strings closely.
+    let p_texts = texts(&patched);
+    let r_texts = texts(&reference);
+    assert_eq!(p_texts.len(), r_texts.len());
+    for ((pt, px, py), (rt, rx, ry)) in p_texts.iter().zip(r_texts.iter()) {
+        assert_eq!(pt, rt);
+        assert!((px - rx).abs() < 0.75, "text {pt:?} x mismatch: patched={px} ref={rx}");
+        assert!((py - ry).abs() < 0.01, "text {pt:?} baseline mismatch: patched={py} ref={ry}");
+    }
+    // Right-anchored chip border box must match full layout.
+    let pb = patched.boxes.iter().find(|b| b.node == prog).unwrap().border_box();
+    let rb = reference.boxes.iter().find(|b| b.node == prog).unwrap().border_box();
+    assert!((pb[0] - rb[0]).abs() < 0.75 && (pb[2] - rb[2]).abs() < 0.75, "prog box mismatch: patched={pb:?} ref={rb:?}");
+
+    // Overflowing text that would collide with sibling must cleanly return Err without mutating.
+    let snapshot_texts = texts(&patched);
+    doc.set_text_content(prog, &"X".repeat(200));
+    assert!(patched.try_patch_leaf_texts(&doc, &mut fonts, &[prog]).is_err());
+    assert_eq!(texts(&patched), snapshot_texts);
+}
+
+#[test]
+fn fixed_img_placeholder_patch_matches_full_layout_object_fit_cover() {
+    let html = r#"<style>
+      body { margin: 0; }
+      .box { width: 320px; height: 180px; }
+      .box img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 6px; }
+    </style>
+    <div class="box"><img id="pic" width="640" height="180"></div>"#;
+    let doc = slop_html::parse(html);
+    let sheets: Vec<slop_style::AuthorSheet> = doc
+        .descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .map(|n| slop_style::AuthorSheet::new(slop_css::parse_stylesheet(&doc.text_content(n)), None, None))
+        .collect();
+    let mut fonts = slop_gfx::FontLibrary::new();
+    let styles = slop_style::style_document(&doc, &sheets, &MediaEnv { width: 800.0, height: 600.0, device_pixel_ratio: 1.0 });
+    let pic = node_of(&doc, "pic");
+
+    // First lay out with NO decoded image (placeholder).
+    let mut patched = layout_with(&doc, &styles, &mut fonts, Viewport { width: 800.0, height: 600.0 }, &Resources::default());
+    patched.styles = Some(styles);
+    assert!(patched.try_patch_loaded_image(&doc, pic, (800.0, 600.0)).is_some());
+
+    // Compare against a full layout with the decoded 800x600 image present.
+    let mut images = HashMap::new();
+    images.insert(pic, (800.0, 600.0));
+    let reference = layout_with(
+        &doc,
+        patched.styles.as_ref().unwrap(),
+        &mut fonts,
+        Viewport { width: 800.0, height: 600.0 },
+        &Resources { images, ..Resources::default() },
+    );
+
+    let p_img = patched.items.iter().find_map(|i| match i {
+        DisplayItem::Image { x, y, w, h, radii, full, node, .. } if *node == pic => Some((*x, *y, *w, *h, *radii, *full)),
+        _ => None,
+    }).expect("patched image item");
+    let r_img = reference.items.iter().find_map(|i| match i {
+        DisplayItem::Image { x, y, w, h, radii, full, node, .. } if *node == pic => Some((*x, *y, *w, *h, *radii, *full)),
+        _ => None,
+    }).expect("reference image item");
+    assert_eq!(p_img, r_img, "patched object-fit: cover DisplayItem::Image must match full layout");
+    // Synthetic light-gray placeholder rect must be cleared to alpha 0.
+    assert!(
+        patched.items.iter().all(|i| !matches!(i, DisplayItem::Rect { node: Some(n), color: 0xf0f0f0, alpha, .. } | DisplayItem::RoundRect { node: Some(n), color: 0xf0f0f0, alpha, .. } if *n == pic && *alpha > 0)),
+        "placeholder fill must be cleared after image loads"
+    );
+}

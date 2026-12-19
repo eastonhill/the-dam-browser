@@ -3486,7 +3486,7 @@ impl<'b> Engine<'_, 'b> {
                     if style.visible && style.paint_opacity > 0.0 {
                         let bg = if r.kind == ReplacedKind::Placeholder && !style.background_color.is_visible() { Color::rgb(240, 240, 240) } else { style.background_color };
                         self.shadows(style, x, y, w, h);
-                        self.background(style, bg, x, y, w, h);
+                        self.background_for(Some(r.node), style, bg, x, y, w, h);
                         let bw = style.border_width;
                         let pad = [0usize, 1, 2, 3].map(|i| style.padding[i].resolve(cw));
                         // Background images (a `<select>`'s own chevron), in its padding box.
@@ -3512,6 +3512,32 @@ impl<'b> Engine<'_, 'b> {
                                         let inset = bw[0].max(bw[3]) + pad[0].max(pad[3]);
                                         let radii = outer.map(|r| (r - inset).max(0.0));
                                         self.fitted_image(r, style, [ix, iy, iw, ih], radii, alpha);
+                                    }
+                                }
+                            }
+                            ReplacedKind::Placeholder => {
+                                // Reserve a `DisplayItem::Image` slot for fixed-size `<img>`
+                                // placeholders so `ImagesReady` can patch `object-fit` in place
+                                // without running a full-document layout. While no decoded image
+                                // exists in `images.nodes`, painters skip this item cleanly.
+                                if self.doc.element(r.node).is_some_and(|e| e.is_html("img")) {
+                                    let (ix, iy) = (x + bw[3] + pad[3], y + bw[0] + pad[0]);
+                                    let (iw, ih) = (w - bw[1] - bw[3] - pad[1] - pad[3], h - bw[0] - bw[2] - pad[0] - pad[2]);
+                                    if iw > 0.0 && ih > 0.0 {
+                                        let alpha = (style.paint_opacity * 255.0).round() as u8;
+                                        let outer = crate::radii_for(style, w, h);
+                                        let inset = bw[0].max(bw[3]) + pad[0].max(pad[3]);
+                                        let radii = outer.map(|r| (r - inset).max(0.0));
+                                        self.items.push(DisplayItem::Image {
+                                            x: ix,
+                                            y: iy,
+                                            w: iw,
+                                            h: ih,
+                                            node: r.node,
+                                            alpha,
+                                            radii,
+                                            full: [ix, iy, iw, ih],
+                                        });
                                     }
                                 }
                             }
@@ -3858,77 +3884,88 @@ impl<'b> Engine<'_, 'b> {
 
     /// An image placed in its content box per `object-fit`, `object-position`, and `object-view-box`.
     fn fitted_image(&mut self, r: &Replaced, style: &ComputedStyle, content: [f32; 4], radii: [f32; 4], alpha: u8) {
-        let [ix, iy, iw, ih] = content;
         let natural = r.intrinsic.filter(|n| n.0 > 0.0 && n.1 > 0.0);
-        let z = if style.effective_zoom > 0.0 { style.effective_zoom } else { 1.0 };
-        let view_box = natural.and_then(|(nw, nh)| style.object_view_box.resolve(nw, nh));
-        let effective = match (view_box, natural) {
-            (Some([_, _, vw, vh]), _) => Some((vw, vh)),
-            (None, nat) => nat,
-        };
-        let (dw, dh) = match (style.object_fit, effective) {
-            (ObjectFit::Fill, _) => (iw, ih),
-            (fit, Some((ew, eh))) => {
-                let (ew, eh) = (ew * z, eh * z);
-                let (sx, sy) = (iw / ew, ih / eh);
-                let k = match fit {
-                    ObjectFit::Cover => sx.max(sy),
-                    ObjectFit::Contain => sx.min(sy),
-                    ObjectFit::None => 1.0,
-                    ObjectFit::CoverScaleDown => sx.max(sy).min(1.0),
-                    _ => sx.min(sy).min(1.0),
-                };
-                (ew * k, eh * k)
-            }
-            (fit, None) => match r.ratio_only.filter(|q| *q > 0.0) {
-                Some(ratio) if ih > 0.0 => match fit {
-                    ObjectFit::Cover | ObjectFit::CoverScaleDown => {
-                        if iw / ih > ratio { (iw, iw / ratio) } else { (ih * ratio, ih) }
-                    }
-                    // CSS Images 3 §4.5 & §5.3.1: `contain`, `none`, and `scale-down` on an object
-                    // with only an intrinsic aspect ratio all resolve as a contain constraint
-                    // against the content box.
-                    _ => {
-                        if iw / ih > ratio { (ih * ratio, ih) } else { (iw, iw / ratio) }
-                    }
-                },
-                _ => (iw, ih),
-            },
-        };
-        let x = ix + style.object_position[0].resolve(iw - dw);
-        let y = iy + style.object_position[1].resolve(ih - dh);
-        let (full, vx0, vy0, vx1, vy1) = match (view_box, natural) {
-            (Some([vx, vy, vw, vh]), Some((nw, nh))) => {
-                let scale_x = dw / vw;
-                let scale_y = dh / vh;
-                let fx = x - vx * scale_x;
-                let fy = y - vy * scale_y;
-                let fw = nw * scale_x;
-                let fh = nh * scale_y;
-                // CSS Images 5 §4.5: `object-view-box` does not clip to the view box;
-                // the image is clipped only to the replaced element's content box.
-                let x0 = ix.max(fx);
-                let y0 = iy.max(fy);
-                let x1 = (ix + iw).min(fx + fw);
-                let y1 = (iy + ih).min(fy + fh);
-                ([fx, fy, fw, fh], x0, y0, x1, y1)
-            }
-            _ => {
-                let x0 = x.max(ix);
-                let y0 = y.max(iy);
-                let x1 = (x + dw).min(ix + iw);
-                let y1 = (y + dh).min(iy + ih);
-                ([x, y, dw, dh], x0, y0, x1, y1)
-            }
-        };
-        if vx1 <= vx0 || vy1 <= vy0 {
-            return;
+        if let Some(([vx0, vy0, vw, vh], radii, full)) =
+            compute_fitted_image_geometry(style, content, radii, natural, r.ratio_only)
+        {
+            self.items.push(DisplayItem::Image { x: vx0, y: vy0, w: vw, h: vh, node: r.node, alpha, radii, full });
         }
-        // Radii belong to the content box: only corners that reach it are rounded.
-        let fills = (vx1 - vx0 - iw).abs() < 0.5 && (vy1 - vy0 - ih).abs() < 0.5;
-        let radii = if fills { radii } else { [0.0; 4] };
-        self.items.push(DisplayItem::Image { x: vx0, y: vy0, w: vx1 - vx0, h: vy1 - vy0, node: r.node, alpha, radii, full });
     }
+}
+
+pub(crate) fn compute_fitted_image_geometry(
+    style: &ComputedStyle,
+    content: [f32; 4],
+    radii: [f32; 4],
+    natural: Option<(f32, f32)>,
+    ratio_only: Option<f32>,
+) -> Option<([f32; 4], [f32; 4], [f32; 4])> {
+    let [ix, iy, iw, ih] = content;
+    let z = if style.effective_zoom > 0.0 { style.effective_zoom } else { 1.0 };
+    let view_box = natural.and_then(|(nw, nh)| style.object_view_box.resolve(nw, nh));
+    let effective = match (view_box, natural) {
+        (Some([_, _, vw, vh]), _) => Some((vw, vh)),
+        (None, nat) => nat,
+    };
+    let (dw, dh) = match (style.object_fit, effective) {
+        (ObjectFit::Fill, _) => (iw, ih),
+        (fit, Some((ew, eh))) => {
+            let (ew, eh) = (ew * z, eh * z);
+            let (sx, sy) = (iw / ew, ih / eh);
+            let k = match fit {
+                ObjectFit::Cover => sx.max(sy),
+                ObjectFit::Contain => sx.min(sy),
+                ObjectFit::None => 1.0,
+                ObjectFit::CoverScaleDown => sx.max(sy).min(1.0),
+                _ => sx.min(sy).min(1.0),
+            };
+            (ew * k, eh * k)
+        }
+        (fit, None) => match ratio_only.filter(|q| *q > 0.0) {
+            Some(ratio) if ih > 0.0 => match fit {
+                ObjectFit::Cover | ObjectFit::CoverScaleDown => {
+                    if iw / ih > ratio { (iw, iw / ratio) } else { (ih * ratio, ih) }
+                }
+                _ => {
+                    if iw / ih > ratio { (ih * ratio, ih) } else { (iw, iw / ratio) }
+                }
+            },
+            _ => (iw, ih),
+        },
+    };
+    let x = ix + style.object_position[0].resolve(iw - dw);
+    let y = iy + style.object_position[1].resolve(ih - dh);
+    let (full, vx0, vy0, vx1, vy1) = match (view_box, natural) {
+        (Some([vx, vy, vw, vh]), Some((nw, nh))) => {
+            let scale_x = dw / vw;
+            let scale_y = dh / vh;
+            let fx = x - vx * scale_x;
+            let fy = y - vy * scale_y;
+            let fw = nw * scale_x;
+            let fh = nh * scale_y;
+            let x0 = ix.max(fx);
+            let y0 = iy.max(fy);
+            let x1 = (ix + iw).min(fx + fw);
+            let y1 = (iy + ih).min(fy + fh);
+            ([fx, fy, fw, fh], x0, y0, x1, y1)
+        }
+        _ => {
+            let x0 = x.max(ix);
+            let y0 = y.max(iy);
+            let x1 = (x + dw).min(ix + iw);
+            let y1 = (y + dh).min(iy + ih);
+            ([x, y, dw, dh], x0, y0, x1, y1)
+        }
+    };
+    if vx1 <= vx0 || vy1 <= vy0 {
+        return None;
+    }
+    let fills = (vx1 - vx0 - iw).abs() < 0.5 && (vy1 - vy0 - ih).abs() < 0.5;
+    let radii = if fills { radii } else { [0.0; 4] };
+    Some(([vx0, vy0, vx1 - vx0, vy1 - vy0], radii, full))
+}
+
+impl<'b> Engine<'_, 'b> {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_text(

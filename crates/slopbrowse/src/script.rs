@@ -1411,6 +1411,55 @@ pub enum StyleDirty {
     Full,
 }
 
+/// Fine-grained hints for the renderer accompanying `StyleDirty`, separating
+/// paint-only inline-`<svg>` / placeholder-`<img>` mutations and single-line
+/// leaf `textContent` updates from structural layout changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiMutationHints {
+    /// True if any mutation occurred that requires a full layout (cannot be
+    /// satisfied by paint-only SVG/img damage or in-place leaf text patching).
+    pub layout_needed: bool,
+    /// Inline `<svg>` roots whose descendants mutated in a paint-only way (so
+    /// their display box only needs repainting, with `inline_svg_key` handling
+    /// cache invalidation).
+    pub paint_nodes: Vec<NodeId>,
+    /// Leaf element nodes whose single non-empty `Text` child changed in place
+    /// (capped at 16; overflow promotes to `layout_needed = true`).
+    pub leaf_text_nodes: Vec<NodeId>,
+}
+
+impl UiMutationHints {
+    pub fn push_paint_node(&mut self, node: NodeId) {
+        if !self.paint_nodes.contains(&node) {
+            if self.paint_nodes.len() < 32 {
+                self.paint_nodes.push(node);
+            } else {
+                self.layout_needed = true;
+            }
+        }
+    }
+
+    pub fn push_leaf_text(&mut self, node: NodeId) {
+        if !self.leaf_text_nodes.contains(&node) {
+            if self.leaf_text_nodes.len() < 16 {
+                self.leaf_text_nodes.push(node);
+            } else {
+                self.layout_needed = true;
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: UiMutationHints) {
+        self.layout_needed |= other.layout_needed;
+        for n in other.paint_nodes {
+            self.push_paint_node(n);
+        }
+        for n in other.leaf_text_nodes {
+            self.push_leaf_text(n);
+        }
+    }
+}
+
 impl StyleDirty {
     fn push_merged_root(existing: &mut Vec<NodeId>, raw: NodeId) {
         let id = raw & !slop_style::SHALLOW_ROOT;
@@ -1648,6 +1697,30 @@ fn is_layout_builtin_attr(name: &str) -> bool {
 
 fn is_media_element(e: &slop_html::ElementData) -> bool {
     e.is_html("video") || e.is_html("audio") || e.is_html("source")
+}
+
+/// If `id` is strictly inside an inline `<svg>` (not the `<svg>` root itself
+/// and not inside a `<foreignObject>`), return the outermost enclosing `<svg>`
+/// element `NodeId`.
+fn enclosing_inline_svg(dom: &Document, id: NodeId) -> Option<NodeId> {
+    let mut cur = dom.parent(id);
+    let mut outermost = None;
+    while let Some(p) = cur {
+        if let Some(e) = dom.element(p) {
+            if e.namespace == Namespace::Svg {
+                if e.name.eq_ignore_ascii_case("foreignObject") {
+                    return None;
+                }
+                if e.name == "svg" {
+                    outermost = Some(p);
+                }
+            } else if outermost.is_some() {
+                break;
+            }
+        }
+        cur = dom.parent(p);
+    }
+    outermost
 }
 
 pub const UI_RES_IMAGES: u8 = 1;
@@ -1966,6 +2039,8 @@ struct State {
     /// Incremental style dirty scope for the window UI thread (reset only on
     /// `take_ui_style_dirty`, independent of mid-turn `ensure_geometry` runs).
     ui_style_dirty: RefCell<StyleDirty>,
+    /// Fine-grained paint-only / leaf-text hints for the renderer UI thread.
+    ui_hints: RefCell<UiMutationHints>,
     /// Bitmask of UI resource categories (`UI_RES_*`) that DOM changes since
     /// the last `take_ui_resources_dirty_mask` could have affected: images,
     /// stylesheets/adblock targets, or inline `url(...)` backgrounds.
@@ -2953,6 +3028,7 @@ impl State {
         self.dirty.set(true);
         self.styles_dirty.set(true);
         *self.ui_style_dirty.borrow_mut() = StyleDirty::Full;
+        self.ui_hints.borrow_mut().layout_needed = true;
         self.ui_resources_dirty.set(UI_RES_ALL);
         self.sheets_dirty.set(true);
         self.styles.borrow_mut().clear();
@@ -2975,6 +3051,7 @@ impl State {
         self.dirty.set(true);
         self.styles_dirty.set(true);
         *self.ui_style_dirty.borrow_mut() = StyleDirty::Full;
+        self.ui_hints.borrow_mut().layout_needed = true;
         self.styles.borrow_mut().clear();
         *self.style_dirty.borrow_mut() = StyleDirty::Full;
         self.miss_time.set(Duration::ZERO);
@@ -3224,9 +3301,59 @@ impl State {
             self.touch_style_full();
             return;
         }
+        // Descendant of an inline `<svg>` (not `<svg>` itself and not inside
+        // `<foreignObject>`): geometry/presentation attributes (`cx`, `cy`,
+        // `r`, `d`, `transform`, `fill`, `stroke`, ...) are rendered directly
+        // from `page.dom` by `slop_svg` at paint time and cannot change HTML
+        // layout boxes unless matched by a CSS selector or `:has()`.
+        if is_svg
+            && !matches!(
+                name,
+                "class" | "id" | "style" | "dir" | "lang" | "xml:lang" | "hidden" | "inert" | "href" | "xlink:href" | "slot"
+            )
+            && !p.uses_attr(name)
+            && let Some(svg_root) = enclosing_inline_svg(dom, id)
+        {
+            let mut has_roots = Vec::new();
+            if p.collect_has_for_attr(dom, id, name, old_val, new_val, &mut has_roots) && has_roots.is_empty() {
+                let clear_desc = !dom.children(id).is_empty() && slop_style::svgprops::is_presentation_attr(&e.name, name);
+                {
+                    let mut cached = self.styles.borrow_mut();
+                    cached.remove(&id);
+                    if clear_desc && !cached.is_empty() {
+                        for d in dom.descendants(id) {
+                            cached.remove(&d);
+                        }
+                    }
+                }
+                if let Some(m) = self.last_styles.borrow_mut().as_mut() {
+                    m.clear_node(id);
+                    if clear_desc {
+                        for d in dom.descendants(id) {
+                            m.clear_node(d);
+                        }
+                    }
+                }
+                self.touch_paint_only(Some(svg_root));
+                return;
+            }
+        }
         // SVG presentation attributes are presentational hints (SVG 2 §6.6).
         let presentation = is_svg && slop_style::svgprops::is_presentation_attr(&e.name, name);
         if !is_style_builtin_attr(name) && !presentation && !p.uses_attr(name) {
+            if e.is_html("img") && matches!(name, "src" | "srcset" | "sizes" | "loading") && old_val.is_none() {
+                let fixed_placeholder = (e.attr("width").is_some() && e.attr("height").is_some())
+                    || self.last_styles.borrow().as_ref().is_some_and(|m| {
+                        m.get(id).and_then(Option::as_ref).is_some_and(|s| !s.width.is_auto() && !s.height.is_auto())
+                    });
+                if fixed_placeholder {
+                    // Setting `src` on a placeholder `<img>` with fixed dimensions
+                    // cannot change layout until `ImagesReady` delivers pixels;
+                    // `UI_RES_IMAGES` is already marked above to trigger the fetch.
+                    self.touch_paint_only(None);
+                    return;
+                }
+            }
             if is_svg || is_layout_builtin_attr(name) {
                 self.touch_text_only();
             } else {
@@ -3542,6 +3669,7 @@ impl State {
             return;
         }
         self.layout_struct_dirty.set(true);
+        self.ui_hints.borrow_mut().layout_needed = true;
         if has_resources != 0 {
             self.ui_resources_dirty.set(self.ui_resources_dirty.get() | has_resources);
         }
@@ -3562,6 +3690,29 @@ impl State {
         self.dirty.set(true);
         self.geometry_fresh.set(false);
         self.layout_struct_dirty.set(true);
+        self.ui_hints.borrow_mut().layout_needed = true;
+    }
+
+    /// A single leaf element's non-empty text child changed in place: allow the
+    /// renderer to attempt an in-place single-line display-list patch before
+    /// falling back to a full layout.
+    fn touch_leaf_text(&self, el: NodeId) {
+        self.bump_main();
+        self.dirty.set(true);
+        self.geometry_fresh.set(false);
+        self.layout_struct_dirty.set(true);
+        self.ui_hints.borrow_mut().push_leaf_text(el);
+    }
+
+    /// Paint-only DOM change (e.g. inline `<svg>` descendant attribute or
+    /// placeholder `<img src>` fetch kick): the renderer updates its DOM copy
+    /// and repaints `target` (if any) without restyling or running layout.
+    fn touch_paint_only(&self, target: Option<NodeId>) {
+        self.bump_main();
+        self.dirty.set(true);
+        if let Some(n) = target {
+            self.ui_hints.borrow_mut().push_paint_node(n);
+        }
     }
 
     /// Whether `id` is connected to the main document (not detached or inside
@@ -4614,6 +4765,7 @@ impl State {
         self.miss_time.set(Duration::ZERO);
         self.geometry_fresh.set(false);
         self.layout_struct_dirty.set(true);
+        self.ui_hints.borrow_mut().layout_needed = true;
     }
 
     fn sync_text_zoom(&self) {
@@ -6595,6 +6747,7 @@ impl ScriptHost {
             external_style_rev: Cell::new(0),
             styles_dirty: Cell::new(false),
             ui_style_dirty: RefCell::new(StyleDirty::Clean),
+            ui_hints: RefCell::new(UiMutationHints::default()),
             ui_resources_dirty: Cell::new(0),
             version: Cell::new(0),
             main_version: Cell::new(0),
@@ -6868,6 +7021,7 @@ impl ScriptHost {
         host.state.dirty.set(false);
         host.state.styles_dirty.set(false);
         *host.state.ui_style_dirty.borrow_mut() = StyleDirty::Clean;
+        *host.state.ui_hints.borrow_mut() = UiMutationHints::default();
         host.state.ui_resources_dirty.set(0);
         host.state.listening.set(false);
         host
@@ -6915,6 +7069,7 @@ impl ScriptHost {
             self.state.dirty.set(true);
             self.state.styles_dirty.set(true);
             self.state.layout_struct_dirty.set(true);
+            self.state.ui_hints.borrow_mut().layout_needed = true;
             self.flush_dirty_sheets();
         }
     }
@@ -6929,6 +7084,7 @@ impl ScriptHost {
             self.state.dirty.set(true);
             self.state.styles_dirty.set(true);
             self.state.layout_struct_dirty.set(true);
+            self.state.ui_hints.borrow_mut().layout_needed = true;
             self.flush_dirty_sheets();
         }
     }
@@ -6943,6 +7099,7 @@ impl ScriptHost {
             self.state.dirty.set(true);
             self.state.styles_dirty.set(true);
             self.state.layout_struct_dirty.set(true);
+            self.state.ui_hints.borrow_mut().layout_needed = true;
             self.flush_dirty_sheets();
         }
     }
@@ -9167,6 +9324,11 @@ impl ScriptHost {
         std::mem::take(&mut *self.state.ui_style_dirty.borrow_mut())
     }
 
+    /// Fine-grained paint-only / leaf-text hints accumulated since the last call.
+    pub fn take_ui_mutation_hints(&self) -> UiMutationHints {
+        std::mem::take(&mut *self.state.ui_hints.borrow_mut())
+    }
+
     /// Whether DOM changes since the last call could have added or modified
     /// images, inline `url(...)` backgrounds, stylesheets, or adblock targets.
     #[cfg(test)]
@@ -10084,14 +10246,16 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
     if affects_styles {
         st.bump_style_rev(&dom, id);
     }
-    let (same_text, text_only, changed_nodes) = match &mut dom.nodes[id].data {
+    let (same_text, text_only, leaf_el, changed_nodes) = match &mut dom.nodes[id].data {
         NodeData::Text(t) | NodeData::Comment(t) => {
             if *t == value {
                 return;
             }
             let text_only = !affects_styles && !t.is_empty() && !value.is_empty();
             *t = value;
-            (false, text_only, Vec::new())
+            let parent_el = dom.parent(id).filter(|&p| dom.element(p).is_some() && dom.children(p).len() == 1);
+            let changed = if !text_only && !affects_styles { vec![id] } else { Vec::new() };
+            (false, text_only, parent_el, changed)
         }
         NodeData::Document | NodeData::Doctype { .. } => return,
         _ => {
@@ -10130,13 +10294,18 @@ fn set_text_content_raw(st: &State, id: NodeId, value: String) {
                 changed.extend_from_slice(dom.children(id));
             }
             st.bump_tree();
-            (same_text, text_only, changed)
+            let leaf = dom.element(id).map(|_| id);
+            (same_text, text_only, leaf, changed)
         }
     };
     if same_text && !affects_styles {
         st.touch_detached();
     } else if text_only {
-        st.touch_text_only();
+        if let Some(el) = leaf_el {
+            st.touch_leaf_text(el);
+        } else {
+            st.touch_text_only();
+        }
     } else if !affects_styles {
         st.touch_tree_change_of(&dom, id, None, None, &changed_nodes, false, false, false, true);
     } else if dom.element(id).is_some_and(|e| e.name == "style") && dom.parent(id).is_none_or(|p| !text_affects_styles(&dom, p)) {
@@ -11258,11 +11427,15 @@ fn install_dom(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         if !connected || is_comment {
             st.touch_detached();
         } else if text_only {
-            st.touch_text_only();
+            if let Some(p) = dom.parent(id).filter(|&p| dom.element(p).is_some() && dom.children(p).len() == 1) {
+                st.touch_leaf_text(p);
+            } else {
+                st.touch_text_only();
+            }
         } else if !affects_styles
             && let Some(p) = dom.parent(id)
         {
-            st.touch_tree_change(&dom, p, None, None, false, false, false, true);
+            st.touch_tree_change(&dom, p, None, Some(id), false, true, false, true);
         } else {
             st.touch();
         }
@@ -14606,6 +14779,7 @@ fn install_host(rt: &mut Runtime, o: &Value, state: &Rc<State>) {
         st.version.set(st.version.get() + 1);
         *st.style_dirty.borrow_mut() = StyleDirty::Full;
         *st.ui_style_dirty.borrow_mut() = StyleDirty::Full;
+        st.ui_hints.borrow_mut().layout_needed = true;
         Ok(Value::Undefined)
     });
     native!("clearHighlights", 0, |_rt, st, _args| {
@@ -26078,6 +26252,50 @@ mod tests {
         assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_IMAGES);
         h.eval_string("document.querySelector('img').setAttribute('src', 'a.png')");
         assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_IMAGES);
+    }
+
+    #[test]
+    fn inline_svg_descendant_leaf_text_and_fixed_img_produce_paint_only_hints() {
+        let mut h = host(
+            "<style>.row{display:flex;justify-content:space-between}</style>\
+             <div class='row'><span id='lbl'>v1</span></div>\
+             <svg id='sv' width='100' height='100'><g id='g'><circle id='c' cx='10' cy='10' r='5'></circle></g></svg>\
+             <img id='im' width='640' height='180'>",
+        );
+        h.eval_string("document.getElementById('lbl').getBoundingClientRect().width");
+        h.take_dirty();
+        let _ = h.take_ui_style_dirty();
+        let _ = h.take_ui_mutation_hints();
+        let _ = h.take_ui_resources_dirty_mask();
+
+        let svg_id = h.dom().descendants(Document::ROOT).find(|&n| h.dom().element(n).and_then(|e| e.attr("id")) == Some("sv")).unwrap();
+        let lbl_id = h.dom().descendants(Document::ROOT).find(|&n| h.dom().element(n).and_then(|e| e.attr("id")) == Some("lbl")).unwrap();
+
+        // Mutating an SVG descendant's geometry/transform attribute is paint-only for the enclosing <svg>.
+        h.eval_string("document.getElementById('c').setAttribute('cx', '25'); document.getElementById('g').setAttribute('transform', 'translate(5,3)');");
+        assert!(h.take_dirty());
+        assert_eq!(h.take_ui_style_dirty(), StyleDirty::Clean);
+        let hints = h.take_ui_mutation_hints();
+        assert!(!hints.layout_needed);
+        assert_eq!(hints.paint_nodes, vec![svg_id]);
+        assert!(hints.leaf_text_nodes.is_empty());
+
+        // Non-empty leaf textContent edit records leaf_text_nodes without layout_needed.
+        h.eval_string("document.getElementById('lbl').textContent = 'v2';");
+        assert!(h.take_dirty());
+        assert_eq!(h.take_ui_style_dirty(), StyleDirty::Clean);
+        let hints = h.take_ui_mutation_hints();
+        assert!(!hints.layout_needed);
+        assert_eq!(hints.leaf_text_nodes, vec![lbl_id]);
+
+        // Setting src on a fixed-size placeholder <img> marks UI_RES_IMAGES without layout_needed.
+        h.eval_string("document.getElementById('im').setAttribute('src', '/pic.png');");
+        assert!(h.take_dirty());
+        assert_eq!(h.take_ui_style_dirty(), StyleDirty::Clean);
+        assert_eq!(h.take_ui_resources_dirty_mask(), UI_RES_IMAGES);
+        let hints = h.take_ui_mutation_hints();
+        assert!(!hints.layout_needed);
+        assert!(hints.paint_nodes.is_empty());
     }
 
     #[test]

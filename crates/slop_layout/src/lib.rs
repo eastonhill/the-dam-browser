@@ -363,6 +363,18 @@ pub struct PaintUpdateDamage {
     pub any_item_changed: bool,
 }
 
+/// Screen-damage regions produced by [`LayoutResult::try_patch_leaf_texts`].
+#[derive(Debug, Default)]
+pub struct LeafTextPatchDamage {
+    /// `(rect, is_fixed, box_idx)` pairs (both before and after patching) in
+    /// layout coordinates (or transformed coordinates if inside a transform).
+    pub regions: Vec<([f32; 4], bool, usize)>,
+    /// True if any element's border box `(x, w)` changed.
+    pub geometry_changed: bool,
+    /// True if any `DisplayItem::Text` actually changed.
+    pub any_item_changed: bool,
+}
+
 /// The transform stack at a hit region. Areas sharing a transformed
 /// ancestor share this record. Keep the local matrix too, so changing a
 /// parent can recompose its descendants even if the old scale was zero.
@@ -2210,6 +2222,646 @@ impl LayoutResult {
             transformed: Some(moved),
             any_item_changed,
         })
+    }
+
+    /// Attempt to patch single-line leaf `textContent` updates directly inside
+    /// `self.items` and `self.boxes` without running a full-document layout.
+    ///
+    /// Every check is verified read-only before any item or box is mutated; if
+    /// any node wraps, collides with a sibling, uses complex text styling, or
+    /// could move another element, returns `Err(reason)` with `self` untouched
+    /// so the caller falls back cleanly to a full layout.
+    pub fn try_patch_leaf_texts(
+        &mut self,
+        doc: &Document,
+        fonts: &mut slop_gfx::FontLibrary,
+        nodes: &[NodeId],
+    ) -> Result<LeafTextPatchDamage, &'static str> {
+        if nodes.is_empty() {
+            return Ok(LeafTextPatchDamage::default());
+        }
+        let styles = self.styles.as_ref().ok_or("no_styles")?;
+
+        fn is_simple_single_line_text(s: &str) -> bool {
+            if s.is_empty()
+                || s.starts_with(char::is_whitespace)
+                || s.ends_with(char::is_whitespace)
+                || s.contains("  ")
+            {
+                return false;
+            }
+            for c in s.chars() {
+                let u = c as u32;
+                if u < 0x20 || u == 0x7f {
+                    return false;
+                }
+                // Reject bidi/RTL ranges and zero-width formatters.
+                if matches!(
+                    u,
+                    0x0590..=0x08FF
+                        | 0x200B..=0x200F
+                        | 0x202A..=0x202E
+                        | 0x2060..=0x2069
+                        | 0xFB1D..=0xFEFF
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn measure_inline_line(fonts: &mut slop_gfx::FontLibrary, font: FontKey, size: f32, text: &str) -> f32 {
+            let f = fonts.get(font);
+            let space_w = f.advance(' ', size);
+            let mut w = 0.0f32;
+            let mut first = true;
+            for word in text.split(' ') {
+                if !first {
+                    w += space_w;
+                }
+                first = false;
+                if !word.is_empty() {
+                    w += f.measure(word, size);
+                }
+            }
+            w
+        }
+
+        fn find_unique_box(boxes: &[LinkArea], fixed_boxes: &[LinkArea], node: NodeId) -> Option<(usize, bool)> {
+            let mut found: Option<(usize, bool)> = None;
+            for (i, b) in boxes.iter().enumerate() {
+                if b.node == node {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((i, false));
+                }
+            }
+            for (i, b) in fixed_boxes.iter().enumerate() {
+                if b.node == node {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((i, true));
+                }
+            }
+            found
+        }
+
+        struct StagedPatch {
+            el: NodeId,
+            box_idx: usize,
+            is_fixed: bool,
+            text_idx: usize,
+            new_text: String,
+            new_text_x: f32,
+            new_bx: f32,
+            new_bw: f32,
+            box_changed: bool,
+            chrome_items: Vec<usize>,
+            parent_resize: Option<(usize, f32)>,
+        }
+
+        let mut dedup: Vec<NodeId> = Vec::with_capacity(nodes.len());
+        for &n in nodes {
+            if !dedup.contains(&n) {
+                dedup.push(n);
+            }
+        }
+
+        let mut staged: Vec<StagedPatch> = Vec::with_capacity(dedup.len());
+        // Track updated horizontal intervals per parent/grandparent container
+        // so multiple patched siblings in the same row cannot collide.
+        let mut effective_spans: HashMap<NodeId, (f32, f32)> = HashMap::new();
+
+        for el in dedup {
+            let Some(el_data) = doc.element(el) else {
+                return Err("not_element");
+            };
+            if el_data.namespace != slop_html::Namespace::Html
+                || matches!(
+                    el_data.name.as_str(),
+                    "style" | "script" | "textarea" | "title" | "option" | "input" | "select" | "button"
+                )
+            {
+                return Err("special_element");
+            }
+            let children = doc.children(el);
+            if children.len() != 1 {
+                return Err("not_single_child");
+            }
+            let raw_text = match &doc.nodes[children[0]].data {
+                slop_html::NodeData::Text(t) => t.as_str(),
+                _ => return Err("not_text_child"),
+            };
+            if !is_simple_single_line_text(raw_text) {
+                return Err("complex_text");
+            }
+            let Some(s) = styles.get(el).and_then(Option::as_ref) else {
+                return Err("no_node_style");
+            };
+            if !s.visible
+                || s.display == slop_style::Display::None
+                || s.writing_mode != 0
+                || s.direction != slop_style::Direction::Ltr
+                || s.letter_spacing != 0.0
+                || s.word_spacing != 0.0
+                || s.text_transform != slop_style::TextTransform::None
+                || !s.text_shadow.is_empty()
+                || s.underline
+                || s.overline
+                || s.line_through
+                || !matches!(s.emphasis_style, slop_style::TextEmphasisStyle::None)
+                || !matches!(s.text_overflow, (slop_style::TextOverflowValue::Clip, slop_style::TextOverflowValue::Clip))
+                || s.extra_computed_value("font-variant-emoji").is_some()
+                || styles.before.contains_key(&el)
+                || styles.after.contains_key(&el)
+                || styles.first_letter.contains_key(&el)
+                || styles.first_line.contains_key(&el)
+                || s.has_transform()
+                || s.transform_3d.is_some()
+                || s.perspective.is_some()
+                || s.preserve_3d
+                || !s.box_shadow.is_empty()
+                || !s.background.is_empty()
+                || !s.mask.is_empty()
+                || s.border_image.is_some()
+                || s.outline.is_some()
+                || s.backdrop_blur > 0.0
+                || s.backdrop_filter.is_some()
+                || s.filter.is_some()
+                || s.filter_blur > 0.0
+                || s.filter_shadow.is_some()
+                || self.scrollers.contains_key(&el)
+                || s.order != 0
+                || s.padding[1].has_percentage()
+                || s.padding[3].has_percentage()
+            {
+                return Err("complex_style");
+            }
+
+            let Some((box_idx, is_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, el) else {
+                return Err("no_unique_box");
+            };
+            let boxes_slice = if is_fixed { &self.fixed_boxes } else { &self.boxes };
+            let links_slice = if is_fixed { &self.fixed_links } else { &self.links };
+            let area = &boxes_slice[box_idx];
+            let [bx, by, bw, bh] = area.unclipped;
+            if bw <= 0.0 || bh <= 0.0 {
+                return Err("empty_box");
+            }
+
+            let want_color = rgb(s.color);
+            let mut text_match: Option<(usize, f32, FontKey, f32, &str)> = None;
+            let mut fixed_depth = 0usize;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    DisplayItem::PushFixed => fixed_depth += 1,
+                    DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+                    DisplayItem::Text { x, baseline, text, font, size, color, .. }
+                        if (fixed_depth > 0) == is_fixed
+                            && (*size - s.font_size).abs() < 0.01
+                            && *color == want_color
+                            && *x >= bx - 1.0
+                            && *x <= bx + bw + 1.0
+                            && *baseline >= by
+                            && *baseline <= by + bh + 2.0 =>
+                    {
+                        if text_match.is_some() {
+                            return Err("multiple_text_items");
+                        }
+                        text_match = Some((idx, *x, *font, *size, text.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            let Some((text_idx, text_x, font, font_size, old_text)) = text_match else {
+                return Err("no_text_item");
+            };
+            if old_text == raw_text {
+                continue;
+            }
+            let old_w = measure_inline_line(fonts, font, font_size, old_text);
+            if text_x + old_w > bx + bw + 2.5 {
+                return Err("text_outside_box");
+            }
+            let new_w = measure_inline_line(fonts, font, font_size, raw_text);
+            let dw = new_w - old_w;
+
+            let pad_l = s.border_width[3] + s.padding[3].resolve(0.0);
+            let pad_r = s.border_width[1] + s.padding[1].resolve(0.0);
+            let content_x = bx + pad_l;
+            let content_w = (bw - pad_l - pad_r).max(0.0);
+
+            let (new_bx, new_bw, new_text_x, parent_resize) =
+                if !s.width.is_auto() && !area.fragment && !s.overflow_scroll_container && new_w <= content_w + 0.5 {
+                    let tx = match s.text_align {
+                        slop_style::TextAlign::Left | slop_style::TextAlign::Start | slop_style::TextAlign::Justify => text_x,
+                        slop_style::TextAlign::Center | slop_style::TextAlign::WebkitCenter => content_x + (content_w - new_w) * 0.5,
+                        slop_style::TextAlign::Right | slop_style::TextAlign::End => content_x + content_w - new_w,
+                    };
+                    (bx, bw, tx, None)
+                } else {
+                    // Auto-width single-line leaf: must not be out-of-flow or constrained by min/max width.
+                    if !s.width.is_auto()
+                        || matches!(s.position, slop_style::Position::Absolute | slop_style::Position::Fixed)
+                        || (!s.min_width_auto && s.min_width.resolve(0.0) > 0.0)
+                        || s.min_width_intrinsic != 0
+                        || !s.max_width.is_auto()
+                        || s.max_width_intrinsic != 0
+                        || s.max_width_fit
+                        || s.flex_grow != 0.0
+                        || links_slice.iter().any(|l| l.node == el)
+                    {
+                        return Err("unsupported_sizing");
+                    }
+                    let Some(parent) = doc.parent(el) else {
+                        return Err("no_parent");
+                    };
+                    let Some(p_style) = styles.get(parent).and_then(Option::as_ref) else {
+                        return Err("no_parent_style");
+                    };
+                    if p_style.padding[1].has_percentage()
+                        || p_style.padding[3].has_percentage()
+                        || p_style.writing_mode != 0
+                        || p_style.direction != slop_style::Direction::Ltr
+                    {
+                        return Err("complex_parent_style");
+                    }
+                    let Some((p_box_idx, p_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, parent) else {
+                        return Err("no_parent_box");
+                    };
+                    if p_fixed != is_fixed {
+                        return Err("fixed_mismatch");
+                    }
+                    let p_area = &boxes_slice[p_box_idx];
+                    let [px, _, pw, _] = p_area.unclipped;
+                    let p_left = px + p_style.border_width[3] + p_style.padding[3].resolve(0.0);
+                    let p_right = px + pw - p_style.border_width[1] - p_style.padding[1].resolve(0.0);
+
+                    // `el` must be the last non-empty child of `parent`, and all
+                    // element children must have default `order: 0`.
+                    let mut seen_el = false;
+                    let mut elem_count = 0usize;
+                    let mut prev_elem: Option<NodeId> = None;
+                    for &c in doc.children(parent) {
+                        if c == el {
+                            seen_el = true;
+                            elem_count += 1;
+                            continue;
+                        }
+                        if seen_el {
+                            match &doc.nodes[c].data {
+                                slop_html::NodeData::Element(_) => return Err("not_last_child"),
+                                slop_html::NodeData::Text(t) if t.bytes().any(|b| !b.is_ascii_whitespace()) => {
+                                    return Err("trailing_text_sibling");
+                                }
+                                _ => {}
+                            }
+                        } else if doc.element(c).is_some() {
+                            if styles.get(c).and_then(Option::as_ref).is_some_and(|cs| cs.order != 0) {
+                                return Err("non_zero_order");
+                            }
+                            elem_count += 1;
+                            prev_elem = Some(c);
+                        }
+                    }
+                    if !seen_el {
+                        return Err("el_not_in_parent");
+                    }
+
+                    let new_bw = (bw + dw).max(0.0);
+                    let is_row_flex = p_style.display == slop_style::Display::Flex
+                        && !p_style.flex_column
+                        && !p_style.flex_reverse
+                        && !p_style.flex_wrap
+                        && !p_style.legacy_box;
+
+                    if is_row_flex
+                        && ((p_style.justify_content == slop_style::Justify::SpaceBetween && elem_count >= 2)
+                            || p_style.justify_content == slop_style::Justify::End)
+                    {
+                        // Mode 3: right-anchored last item in a row flex container.
+                        let p_gap = p_style.column_gap.resolve(pw);
+                        let min_left = if let Some(prev) = prev_elem {
+                            if let Some(&(_, prev_r)) = effective_spans.get(&prev) {
+                                prev_r + p_gap
+                            } else if let Some((pb_idx, pb_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, prev)
+                                && pb_fixed == is_fixed
+                            {
+                                let pb = &boxes_slice[pb_idx].unclipped;
+                                pb[0] + pb[2] + p_gap
+                            } else {
+                                return Err("no_prev_sib_box");
+                            }
+                        } else {
+                            p_left
+                        };
+                        let new_bx = (bx + bw) - new_bw;
+                        if new_bx < min_left + 4.0 || new_bx < p_left - 0.5 || (bx + bw) > p_right + 1.5 {
+                            return Err("right_anchored_collision");
+                        }
+                        effective_spans.insert(el, (new_bx, bx + bw));
+                        (new_bx, new_bw, text_x - dw, None)
+                    } else {
+                        // Mode 2: left-anchored trailing leaf.
+                        if !matches!(s.text_align, slop_style::TextAlign::Left | slop_style::TextAlign::Start) {
+                            return Err("non_left_align");
+                        }
+                        if area.fragment && !matches!(p_style.text_align, slop_style::TextAlign::Left | slop_style::TextAlign::Start) {
+                            return Err("parent_non_left_align");
+                        }
+                        if p_style.display == slop_style::Display::Flex
+                            && (!is_row_flex || p_style.justify_content != slop_style::Justify::Start)
+                        {
+                            return Err("unsupported_flex_parent");
+                        }
+                        let mut avail_right = p_right;
+                        let mut parent_resize = None;
+                        // Check if `parent` itself is a flex item in a row flex grandparent
+                        // (e.g. a left-side flex wrapper next to a right-aligned chip).
+                        if let Some(gp) = doc.parent(parent)
+                            && let Some(gp_style) = styles.get(gp).and_then(Option::as_ref)
+                            && gp_style.display == slop_style::Display::Flex
+                        {
+                            let gp_row_flex = !gp_style.flex_column
+                                && !gp_style.flex_reverse
+                                && !gp_style.flex_wrap
+                                && !gp_style.legacy_box
+                                && matches!(gp_style.justify_content, slop_style::Justify::Start | slop_style::Justify::SpaceBetween);
+                            let p_transparent = !p_style.background_color.is_visible()
+                                && p_style.border_width == [0.0; 4]
+                                && p_style.box_shadow.is_empty()
+                                && p_style.background.is_empty()
+                                && p_style.outline.is_none()
+                                && !p_style.overflow_hidden
+                                && !p_style.overflow_scroll_container
+                                && p_style.width.is_auto()
+                                && p_style.flex_grow == 0.0;
+                            if !p_style.width.is_auto() {
+                                // Fixed-width parent box inside flex grandparent: `p_right` is already fixed.
+                            } else if gp_row_flex && p_transparent {
+                                let Some((gp_box_idx, gp_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, gp) else {
+                                    return Err("no_gp_box");
+                                };
+                                if gp_fixed != is_fixed || gp_style.padding[1].has_percentage() {
+                                    return Err("gp_mismatch");
+                                }
+                                let gp_u = boxes_slice[gp_box_idx].unclipped;
+                                let gp_right = gp_u[0] + gp_u[2] - gp_style.border_width[1] - gp_style.padding[1].resolve(0.0);
+                                let gp_gap = gp_style.column_gap.resolve(gp_u[2]);
+                                // Find next element sibling of `parent` inside `gp`.
+                                let mut seen_p = false;
+                                let mut next_sib: Option<NodeId> = None;
+                                for &c in doc.children(gp) {
+                                    if c == parent {
+                                        seen_p = true;
+                                        continue;
+                                    }
+                                    if seen_p && doc.element(c).is_some() {
+                                        next_sib = Some(c);
+                                        break;
+                                    }
+                                }
+                                avail_right = if let Some(ns) = next_sib {
+                                    if let Some(&(ns_l, _)) = effective_spans.get(&ns) {
+                                        ns_l - gp_gap
+                                    } else if let Some((nb_idx, nb_fixed)) = find_unique_box(&self.boxes, &self.fixed_boxes, ns)
+                                        && nb_fixed == is_fixed
+                                    {
+                                        boxes_slice[nb_idx].unclipped[0] - gp_gap
+                                    } else {
+                                        return Err("no_next_sib_box");
+                                    }
+                                } else {
+                                    gp_right
+                                };
+                                let new_pw = (pw + dw).max(0.0);
+                                parent_resize = Some((p_box_idx, new_pw));
+                                effective_spans.insert(parent, (px, px + new_pw));
+                            } else {
+                                return Err("flex_item_parent");
+                            }
+                        } else if p_style.width.is_auto() && !matches!(p_style.display, slop_style::Display::Block | slop_style::Display::FlowRoot | slop_style::Display::Flex) {
+                            return Err("shrink_to_fit_parent");
+                        }
+                        if bx + new_bw > avail_right - 4.0 {
+                            return Err("would_wrap_or_collide");
+                        }
+                        effective_spans.insert(el, (bx, bx + new_bw));
+                        (bx, new_bw, text_x, parent_resize)
+                    }
+                };
+
+            let box_changed = (new_bx - bx).abs() > 1e-4 || (new_bw - bw).abs() > 1e-4;
+            let mut chrome_items = Vec::new();
+            if box_changed {
+                let mut fdepth = 0usize;
+                for (idx, item) in self.items.iter().enumerate() {
+                    match item {
+                        DisplayItem::PushFixed => fdepth += 1,
+                        DisplayItem::PopFixed => fdepth = fdepth.saturating_sub(1),
+                        DisplayItem::Rect { node: Some(n), .. } if *n == el && (fdepth > 0) == is_fixed => {
+                            chrome_items.push(idx);
+                        }
+                        DisplayItem::RoundRect { node: Some(n), radii, .. }
+                        | DisplayItem::Border { node: Some(n), radii, .. }
+                            if *n == el && (fdepth > 0) == is_fixed =>
+                        {
+                            if radii.iter().any(|&r| r * 2.0 > new_bw) {
+                                return Err("radius_clamp");
+                            }
+                            chrome_items.push(idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            staged.push(StagedPatch {
+                el,
+                box_idx,
+                is_fixed,
+                text_idx,
+                new_text: raw_text.to_string(),
+                new_text_x,
+                new_bx,
+                new_bw,
+                box_changed,
+                chrome_items,
+                parent_resize,
+            });
+        }
+
+        if staged.is_empty() {
+            return Ok(LeafTextPatchDamage::default());
+        }
+
+        let mut regions = Vec::with_capacity(staged.len() * 2);
+        let mut geometry_changed = false;
+        for p in staged {
+            let _ = p.el;
+            if let DisplayItem::Text { x, text, .. } = &mut self.items[p.text_idx] {
+                *x = p.new_text_x;
+                *text = p.new_text;
+            }
+            for ci in p.chrome_items {
+                match &mut self.items[ci] {
+                    DisplayItem::Rect { x, w, .. }
+                    | DisplayItem::RoundRect { x, w, .. }
+                    | DisplayItem::Border { x, w, .. } => {
+                        *x = p.new_bx;
+                        *w = p.new_bw;
+                    }
+                    _ => {}
+                }
+            }
+            let boxes_slice = if p.is_fixed { &mut self.fixed_boxes } else { &mut self.boxes };
+            let old_rect = boxes_slice[p.box_idx].transformed_border_box();
+            regions.push((old_rect, p.is_fixed, p.box_idx));
+            if p.box_changed {
+                geometry_changed = true;
+                let a = &mut boxes_slice[p.box_idx];
+                let old_x = a.unclipped[0];
+                let old_w = a.unclipped[2];
+                a.unclipped[0] = p.new_bx;
+                a.unclipped[2] = p.new_bw;
+                if (a.x - old_x).abs() < 0.5 && (a.w - old_w).abs() < 0.5 {
+                    a.x = p.new_bx;
+                    a.w = p.new_bw;
+                }
+                if let Some((pi, new_pw)) = p.parent_resize {
+                    let pa = &mut boxes_slice[pi];
+                    let old_pw = pa.unclipped[2];
+                    pa.unclipped[2] = new_pw;
+                    if (pa.w - old_pw).abs() < 0.5 {
+                        pa.w = new_pw;
+                    }
+                }
+                let new_rect = boxes_slice[p.box_idx].transformed_border_box();
+                regions.push((new_rect, p.is_fixed, p.box_idx));
+            }
+        }
+        self.revision = next_layout_revision();
+        Ok(LeafTextPatchDamage {
+            regions,
+            geometry_changed,
+            any_item_changed: true,
+        })
+    }
+
+    /// Patch an already-laid-out fixed-size `<img>` (including a placeholder
+    /// `DisplayItem::Image` slot) when its decoded image arrives, updating its
+    /// `object-fit` / `object-position` geometry and clearing the placeholder
+    /// fill in place without running a full-document layout.
+    pub fn try_patch_loaded_image(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        natural: (f32, f32),
+    ) -> Option<([f32; 4], bool, usize)> {
+        let styles = self.styles.as_ref()?;
+        let style = styles.get(node)?.as_ref()?;
+        if style.width.is_auto() || (style.height.is_auto() && style.aspect_ratio.is_none()) {
+            return None;
+        }
+        if matches!(style.height, slop_style::Size::Len(ref l) if l.has_percentage())
+            && !doc
+                .parent(node)
+                .and_then(|p| styles.get(p))
+                .and_then(Option::as_ref)
+                .is_some_and(|ps| !ps.height.is_auto())
+        {
+            return None;
+        }
+        if style.padding.iter().any(|p| p.has_percentage()) {
+            return None;
+        }
+        // Bail out if `srcset` specifies a custom pixel density descriptor.
+        if doc.element(node).and_then(|e| e.attr("srcset")).is_some() {
+            return None;
+        }
+        let mut found_box: Option<(usize, bool)> = None;
+        for (i, b) in self.boxes.iter().enumerate() {
+            if b.node == node {
+                if found_box.is_some() {
+                    return None;
+                }
+                found_box = Some((i, false));
+            }
+        }
+        for (i, b) in self.fixed_boxes.iter().enumerate() {
+            if b.node == node {
+                if found_box.is_some() {
+                    return None;
+                }
+                found_box = Some((i, true));
+            }
+        }
+        let (box_idx, is_fixed) = found_box?;
+        let area = if is_fixed { &self.fixed_boxes[box_idx] } else { &self.boxes[box_idx] };
+        let [bx, by, bw, bh] = area.unclipped;
+        if bw <= 0.0 || bh <= 0.0 {
+            return None;
+        }
+        let bdw = style.border_width;
+        let pad = [0, 1, 2, 3].map(|i| style.padding[i].resolve(0.0));
+        let ix = bx + bdw[3] + pad[3];
+        let iy = by + bdw[0] + pad[0];
+        let iw = bw - bdw[1] - bdw[3] - pad[1] - pad[3];
+        let ih = bh - bdw[0] - bdw[2] - pad[0] - pad[2];
+        if iw <= 0.0 || ih <= 0.0 {
+            return None;
+        }
+        let outer = crate::radii_for(style, bw, bh);
+        let inset = bdw[0].max(bdw[3]) + pad[0].max(pad[3]);
+        let radii = outer.map(|r| (r - inset).max(0.0));
+        let (nat_opt, ratio_only) = if natural.0 > 0.0 && natural.1 > 0.0 {
+            (Some(natural), None)
+        } else if natural.0 < 0.0 && natural.1 < 0.0 {
+            (None, Some(natural.0.abs() / natural.1.abs()))
+        } else {
+            (None, None)
+        };
+        let ([vx0, vy0, vw, vh], new_radii, new_full) =
+            inline::compute_fitted_image_geometry(style, [ix, iy, iw, ih], radii, nat_opt, ratio_only)?;
+
+        let mut img_idx = None;
+        for (idx, item) in self.items.iter().enumerate() {
+            if let DisplayItem::Image { node: n, .. } = item
+                && *n == node
+            {
+                img_idx = Some(idx);
+                break;
+            }
+        }
+        let img_idx = img_idx?;
+        if let DisplayItem::Image { x, y, w, h, radii: r, full, .. } = &mut self.items[img_idx] {
+            *x = vx0;
+            *y = vy0;
+            *w = vw;
+            *h = vh;
+            *r = new_radii;
+            *full = new_full;
+        }
+        // Clear the synthetic light-gray placeholder rect if the element has no
+        // explicit author background-color (so transparent or letterboxed images
+        // match a full layout).
+        if !style.background_color.is_visible() {
+            for item in &mut self.items[..img_idx] {
+                match item {
+                    DisplayItem::Rect { node: Some(n), color, alpha, .. }
+                    | DisplayItem::RoundRect { node: Some(n), color, alpha, .. }
+                        if *n == node && *color == 0xf0f0f0 =>
+                    {
+                        *alpha = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.revision = next_layout_revision();
+        Some((area.transformed_border_box(), is_fixed, box_idx))
     }
 
     /// Zero-restyle, zero-relayout compositor animation step for software /

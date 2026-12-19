@@ -677,6 +677,8 @@ struct StickyBlitInfo {
     /// Conservative union of all items inside `PushSticky..PopSticky` at `dy == 0`,
     /// in document CSS coordinates `[x0, y0, x1, y1]`.
     paint_bounds: [f32; 4],
+    /// Whether this sticky block contains a `DisplayItem::Backdrop`.
+    has_backdrop: bool,
 }
 
 struct DisplayIndex {
@@ -685,9 +687,14 @@ struct DisplayIndex {
     scroll_chunks: HashMap<usize, (usize, Vec<DisplayChunk>)>,
     /// Conservative viewport CSS bounding boxes `[x0, y0, x1, y1]` of all `PushFixed` blocks.
     fixed_rects: Vec<[f32; 4]>,
+    /// Conservative viewport CSS bounding boxes `[x0, y0, x1, y1]` of `PushFixed` blocks that contain a `Backdrop`.
+    fixed_backdrops: Vec<[f32; 4]>,
     stickies: Vec<StickyBlitInfo>,
     /// Document CSS bounding boxes `[x0, y0, x1, y1]` of non-fixed, non-sticky `Backdrop` items.
     scrolled_backdrops: Vec<[f32; 4]>,
+    /// True when a `Backdrop` exists inside a scroll container or an unbounds-able
+    /// fixed/sticky/transformed subtree so partial-damage paints must fall back to full paint.
+    has_unbounded_backdrop: bool,
     can_scroll_blit: bool,
 }
 
@@ -875,8 +882,10 @@ fn scan_clipped_subtree(
     collect_meta: bool,
     scroll_chunks: &mut HashMap<usize, (usize, Vec<DisplayChunk>)>,
     fixed_rects: &mut Vec<[f32; 4]>,
+    fixed_backdrops: &mut Vec<[f32; 4]>,
     stickies: &mut Vec<StickyBlitInfo>,
     scrolled_backdrops: &mut Vec<[f32; 4]>,
+    has_unbounded_backdrop: &mut bool,
     can_scroll_blit: &mut bool,
 ) -> (bool, f32, f32) {
     let mut always_visit = false;
@@ -889,10 +898,21 @@ fn scan_clipped_subtree(
                 let pop = find_matching_pop(items, i + 1, end, 1);
                 always_visit = true;
                 if collect_meta {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
                     match slice_css_bounds(items, i + 1, pop) {
-                        Some(Some(b)) => fixed_rects.push(b),
+                        Some(Some(b)) => {
+                            fixed_rects.push(b);
+                            if has_backdrop {
+                                fixed_backdrops.push(b);
+                            }
+                        }
                         Some(None) => {}
-                        None => *can_scroll_blit = false,
+                        None => {
+                            *can_scroll_blit = false;
+                            if has_backdrop {
+                                *has_unbounded_backdrop = true;
+                            }
+                        }
                     }
                 }
                 i = (pop + 1).min(end);
@@ -900,6 +920,7 @@ fn scan_clipped_subtree(
             DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl } => {
                 let pop = find_matching_pop(items, i + 1, end, 2);
                 if collect_meta {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
                     match slice_css_bounds(items, i + 1, pop) {
                         Some(mut b_opt) => {
                             union_css_bounds(&mut b_opt, [box_rect[0], box_rect[1], box_rect[0] + box_rect[2], box_rect[1] + box_rect[3]]);
@@ -913,6 +934,7 @@ fn scan_clipped_subtree(
                                     right: *right,
                                     rtl: *rtl,
                                     paint_bounds: b,
+                                    has_backdrop,
                                 });
                                 let min_pos = cb_rect[1].min(box_rect[1]);
                                 let max_pos = (cb_rect[1] + cb_rect[3] - box_rect[3]).max(box_rect[1]);
@@ -922,6 +944,9 @@ fn scan_clipped_subtree(
                         }
                         None => {
                             *can_scroll_blit = false;
+                            if has_backdrop {
+                                *has_unbounded_backdrop = true;
+                            }
                             always_visit = true;
                         }
                     }
@@ -934,7 +959,11 @@ fn scan_clipped_subtree(
                 let pop = find_matching_pop(items, i + 1, end, 3);
                 always_visit = true;
                 if collect_meta {
-                    if items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::Backdrop { .. })) {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
+                    if has_backdrop {
+                        *has_unbounded_backdrop = true;
+                    }
+                    if has_backdrop || items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. })) {
                         *can_scroll_blit = false;
                     }
                     if pop.saturating_sub(i + 1) >= DISPLAY_INDEX_MIN_ITEMS {
@@ -945,8 +974,10 @@ fn scan_clipped_subtree(
                             false,
                             scroll_chunks,
                             fixed_rects,
+                            fixed_backdrops,
                             stickies,
                             scrolled_backdrops,
+                            has_unbounded_backdrop,
                             can_scroll_blit,
                         );
                         scroll_chunks.insert(i, (pop, sub));
@@ -960,11 +991,17 @@ fn scan_clipped_subtree(
                 let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
                 if has_special {
                     *can_scroll_blit = false;
+                    if has_backdrop && collect_meta {
+                        *has_unbounded_backdrop = true;
+                    }
                     always_visit = true;
                 } else if has_backdrop && collect_meta {
                     match transform_subtree_css_bounds(items, i + 1, pop, t) {
                         Some(b) => scrolled_backdrops.push(b),
-                        None => *can_scroll_blit = false,
+                        None => {
+                            *can_scroll_blit = false;
+                            *has_unbounded_backdrop = true;
+                        }
                     }
                 }
                 i = (pop + 1).min(end);
@@ -991,8 +1028,10 @@ fn build_chunks_range(
     collect_meta: bool,
     scroll_chunks: &mut HashMap<usize, (usize, Vec<DisplayChunk>)>,
     fixed_rects: &mut Vec<[f32; 4]>,
+    fixed_backdrops: &mut Vec<[f32; 4]>,
     stickies: &mut Vec<StickyBlitInfo>,
     scrolled_backdrops: &mut Vec<[f32; 4]>,
+    has_unbounded_backdrop: &mut bool,
     can_scroll_blit: &mut bool,
 ) -> Vec<DisplayChunk> {
     let mut chunks = Vec::with_capacity((range_end.saturating_sub(range_start)) / DISPLAY_CHUNK_MIN_ITEMS + 1);
@@ -1007,10 +1046,21 @@ fn build_chunks_range(
                 min_y = f32::NEG_INFINITY;
                 max_y = f32::INFINITY;
                 if collect_meta {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
                     match slice_css_bounds(items, i + 1, pop) {
-                        Some(Some(b)) => fixed_rects.push(b),
+                        Some(Some(b)) => {
+                            fixed_rects.push(b);
+                            if has_backdrop {
+                                fixed_backdrops.push(b);
+                            }
+                        }
                         Some(None) => {}
-                        None => *can_scroll_blit = false,
+                        None => {
+                            *can_scroll_blit = false;
+                            if has_backdrop {
+                                *has_unbounded_backdrop = true;
+                            }
+                        }
                     }
                 }
                 i = (pop + 1).min(range_end);
@@ -1018,6 +1068,7 @@ fn build_chunks_range(
             DisplayItem::PushSticky { box_rect, cb_rect, top, bottom, left, right, rtl } => {
                 let pop = find_matching_pop(items, i + 1, range_end, 2);
                 if collect_meta {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
                     match slice_css_bounds(items, i + 1, pop) {
                         Some(mut b_opt) => {
                             union_css_bounds(&mut b_opt, [box_rect[0], box_rect[1], box_rect[0] + box_rect[2], box_rect[1] + box_rect[3]]);
@@ -1031,6 +1082,7 @@ fn build_chunks_range(
                                     right: *right,
                                     rtl: *rtl,
                                     paint_bounds: b,
+                                    has_backdrop,
                                 });
                                 let min_pos = cb_rect[1].min(box_rect[1]);
                                 let max_pos = (cb_rect[1] + cb_rect[3] - box_rect[3]).max(box_rect[1]);
@@ -1040,6 +1092,9 @@ fn build_chunks_range(
                         }
                         None => {
                             *can_scroll_blit = false;
+                            if has_backdrop {
+                                *has_unbounded_backdrop = true;
+                            }
                             min_y = f32::NEG_INFINITY;
                             max_y = f32::INFINITY;
                         }
@@ -1055,7 +1110,11 @@ fn build_chunks_range(
                 min_y = f32::NEG_INFINITY;
                 max_y = f32::INFINITY;
                 if collect_meta {
-                    if items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. } | DisplayItem::Backdrop { .. })) {
+                    let has_backdrop = items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }));
+                    if has_backdrop {
+                        *has_unbounded_backdrop = true;
+                    }
+                    if has_backdrop || items[i + 1..pop].iter().any(|it| matches!(it, DisplayItem::PushFixed | DisplayItem::PushSticky { .. })) {
                         *can_scroll_blit = false;
                     }
                     if pop.saturating_sub(i + 1) >= DISPLAY_INDEX_MIN_ITEMS {
@@ -1066,8 +1125,10 @@ fn build_chunks_range(
                             false,
                             scroll_chunks,
                             fixed_rects,
+                            fixed_backdrops,
                             stickies,
                             scrolled_backdrops,
+                            has_unbounded_backdrop,
                             can_scroll_blit,
                         );
                         scroll_chunks.insert(i, (pop, sub));
@@ -1082,6 +1143,9 @@ fn build_chunks_range(
                 if has_special {
                     if collect_meta {
                         *can_scroll_blit = false;
+                        if has_backdrop {
+                            *has_unbounded_backdrop = true;
+                        }
                     }
                     min_y = f32::NEG_INFINITY;
                     max_y = f32::INFINITY;
@@ -1097,6 +1161,7 @@ fn build_chunks_range(
                         None => {
                             if has_backdrop && collect_meta {
                                 *can_scroll_blit = false;
+                                *has_unbounded_backdrop = true;
                             }
                             min_y = f32::NEG_INFINITY;
                             max_y = f32::INFINITY;
@@ -1114,8 +1179,10 @@ fn build_chunks_range(
                     collect_meta,
                     scroll_chunks,
                     fixed_rects,
+                    fixed_backdrops,
                     stickies,
                     scrolled_backdrops,
+                    has_unbounded_backdrop,
                     can_scroll_blit,
                 );
                 if always_visit {
@@ -1156,8 +1223,10 @@ fn build_chunks_range(
 fn build_display_index(items: &[DisplayItem]) -> DisplayIndex {
     let mut scroll_chunks = HashMap::new();
     let mut fixed_rects = Vec::new();
+    let mut fixed_backdrops = Vec::new();
     let mut stickies = Vec::new();
     let mut scrolled_backdrops = Vec::new();
+    let mut has_unbounded_backdrop = false;
     let mut can_scroll_blit = true;
     let chunks = build_chunks_range(
         items,
@@ -1166,18 +1235,125 @@ fn build_display_index(items: &[DisplayItem]) -> DisplayIndex {
         true,
         &mut scroll_chunks,
         &mut fixed_rects,
+        &mut fixed_backdrops,
         &mut stickies,
         &mut scrolled_backdrops,
+        &mut has_unbounded_backdrop,
         &mut can_scroll_blit,
     );
     DisplayIndex {
         chunks,
         scroll_chunks,
         fixed_rects,
+        fixed_backdrops,
         stickies,
         scrolled_backdrops,
+        has_unbounded_backdrop,
         can_scroll_blit,
     }
+}
+
+/// Expand a partial-paint device-pixel damage rectangle to cover any
+/// overlapping `backdrop-filter` elements in full, so `blur_backdrop` never
+/// samples previously composited glass pixels across a partial clip boundary.
+/// Returns `None` if an unbounded backdrop requires a full-viewport paint.
+pub fn expand_partial_damage_for_backdrops(
+    page: &LayoutResult,
+    scaled: &mut ScaledImages,
+    rect: (i32, i32, i32, i32),
+    scroll_y: f32,
+    scale: f32,
+    vp_w_px: i32,
+    vp_h_px: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if vp_w_px <= 0 || vp_h_px <= 0 {
+        return Some(rect);
+    }
+    if page.items.len() < DISPLAY_INDEX_MIN_ITEMS
+        && !scaled.has_display_index_for(page)
+        && !page.items.iter().any(|it| matches!(it, DisplayItem::Backdrop { .. }))
+    {
+        return Some(rect);
+    }
+    let idx = scaled.get_or_build_display_index(page);
+    if idx.has_unbounded_backdrop {
+        return None;
+    }
+    let has_sticky_bd = idx.stickies.iter().any(|s| s.has_backdrop);
+    if idx.scrolled_backdrops.is_empty() && idx.fixed_backdrops.is_empty() && !has_sticky_bd {
+        return Some(rect);
+    }
+    let clip_vp = |x0: i32, y0: i32, x1: i32, y1: i32| -> Option<(i32, i32, i32, i32)> {
+        let cx0 = x0.max(0);
+        let cy0 = y0.max(0);
+        let cx1 = x1.min(vp_w_px);
+        let cy1 = y1.min(vp_h_px);
+        (cx1 > cx0 && cy1 > cy0).then_some((cx0, cy0, cx1 - cx0, cy1 - cy0))
+    };
+    let mut cur = clip_vp(rect.0, rect.1, rect.0 + rect.2, rect.1 + rect.3)?;
+    let vp_w_css = vp_w_px as f32 / scale;
+    let vp_h_css = vp_h_px as f32 / scale;
+    let mut expanded = true;
+    while expanded {
+        expanded = false;
+        let mut try_expand = |nr: (i32, i32, i32, i32)| {
+            let (cx, cy, cw, ch) = cur;
+            let overlaps = cx < nr.0 + nr.2 && nr.0 < cx + cw && cy < nr.1 + nr.3 && nr.1 < cy + ch;
+            if !overlaps {
+                return;
+            }
+            let ux0 = cx.min(nr.0);
+            let uy0 = cy.min(nr.1);
+            let ux1 = (cx + cw).max(nr.0 + nr.2);
+            let uy1 = (cy + ch).max(nr.1 + nr.3);
+            let next = (ux0, uy0, ux1 - ux0, uy1 - uy0);
+            if next != cur {
+                cur = next;
+                expanded = true;
+            }
+        };
+        for &[bx0, by0, bx1, by1] in &idx.scrolled_backdrops {
+            if let Some(nr) = clip_vp(
+                (bx0 * scale).floor() as i32 - 2,
+                ((by0 - scroll_y) * scale).floor() as i32 - 2,
+                (bx1 * scale).ceil() as i32 + 2,
+                ((by1 - scroll_y) * scale).ceil() as i32 + 2,
+            ) {
+                try_expand(nr);
+            }
+        }
+        for &[fx0, fy0, fx1, fy1] in &idx.fixed_backdrops {
+            if let Some(nr) = clip_vp(
+                (fx0 * scale).floor() as i32 - 2,
+                (fy0 * scale).floor() as i32 - 2,
+                (fx1 * scale).ceil() as i32 + 2,
+                (fy1 * scale).ceil() as i32 + 2,
+            ) {
+                try_expand(nr);
+            }
+        }
+        if has_sticky_bd {
+            for s in &idx.stickies {
+                if !s.has_backdrop {
+                    continue;
+                }
+                let (sdx, sdy) = slop_layout::sticky_offset(
+                    s.box_rect, s.cb_rect, s.top, s.bottom, s.left, s.right, s.rtl,
+                    0.0, scroll_y, vp_w_css, vp_h_css,
+                );
+                let [bx0, by0, bx1, by1] = s.paint_bounds;
+                if let Some(nr) = clip_vp(
+                    ((bx0 + sdx) * scale).floor() as i32 - 2,
+                    ((by0 + sdy - scroll_y) * scale).floor() as i32 - 2,
+                    ((bx1 + sdx) * scale).ceil() as i32 + 2,
+                    ((by1 + sdy - scroll_y) * scale).ceil() as i32 + 2,
+                ) {
+                    try_expand(nr);
+                }
+            }
+        }
+    }
+    Some(cur)
 }
 
 /// Plan a viewport scroll-blit from `old_scroll_y` to `new_scroll_y` (whose
@@ -1271,10 +1447,11 @@ pub fn plan_scroll_blit(
         }
     }
 
-    // 5. Non-fixed `backdrop-filter` elements that straddled the viewport edge
-    //    before scroll or overlap any dirty rectangle must be repainted whole so
-    //    their blur edge clamping stays bit-exact.
-    if !idx.scrolled_backdrops.is_empty() {
+    // 5. `backdrop-filter` elements (scrolled, fixed, or sticky) that straddled
+    //    the viewport edge before scroll or overlap any dirty rectangle must be
+    //    repainted whole so their blur edge clamping stays bit-exact.
+    let has_sticky_bd = idx.stickies.iter().any(|s| s.has_backdrop);
+    if !idx.scrolled_backdrops.is_empty() || !idx.fixed_backdrops.is_empty() || has_sticky_bd {
         let mut added = true;
         while added {
             added = false;
@@ -1285,7 +1462,7 @@ pub fn plan_scroll_blit(
                 let ny1 = ((by1 - new_scroll_y) * scale).ceil() as i32 + 2;
                 let Some(nr) = clip_vp(rx0, ny0, rx1, ny1) else { continue };
                 let oy0 = ((by0 - old_scroll_y) * scale).floor() as i32;
-                let oy1 = ((by1 - old_scroll_y) * scale).ceil() as i32;
+                let oy1 = ((by1 - old_scroll_y) * scale).floor() as i32;
                 let already_covered = dirty.iter().any(|&(dx, dy, dw, dh)| {
                     dx <= nr.0 && dy <= nr.1 && dx + dw >= nr.0 + nr.2 && dy + dh >= nr.1 + nr.3
                 });
@@ -1299,6 +1476,58 @@ pub fn plan_scroll_blit(
                 if straddled || overlaps {
                     dirty.push(nr);
                     added = true;
+                }
+            }
+            for &[fx0, fy0, fx1, fy1] in &idx.fixed_backdrops {
+                let Some(nr) = clip_vp(
+                    (fx0 * scale).floor() as i32 - 2,
+                    (fy0 * scale).floor() as i32 - 2,
+                    (fx1 * scale).ceil() as i32 + 2,
+                    (fy1 * scale).ceil() as i32 + 2,
+                ) else { continue };
+                let already_covered = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                    dx <= nr.0 && dy <= nr.1 && dx + dw >= nr.0 + nr.2 && dy + dh >= nr.1 + nr.3
+                });
+                if already_covered {
+                    continue;
+                }
+                let overlaps = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                    dx < nr.0 + nr.2 && nr.0 < dx + dw && dy < nr.1 + nr.3 && nr.1 < dy + dh
+                });
+                if overlaps {
+                    dirty.push(nr);
+                    added = true;
+                }
+            }
+            if has_sticky_bd {
+                for s in &idx.stickies {
+                    if !s.has_backdrop {
+                        continue;
+                    }
+                    let (sdx, sdy) = slop_layout::sticky_offset(
+                        s.box_rect, s.cb_rect, s.top, s.bottom, s.left, s.right, s.rtl,
+                        0.0, new_scroll_y, vp_w_css, vp_h_css,
+                    );
+                    let [bx0, by0, bx1, by1] = s.paint_bounds;
+                    let Some(nr) = clip_vp(
+                        ((bx0 + sdx) * scale).floor() as i32 - 2,
+                        ((by0 + sdy - new_scroll_y) * scale).floor() as i32 - 2,
+                        ((bx1 + sdx) * scale).ceil() as i32 + 2,
+                        ((by1 + sdy - new_scroll_y) * scale).ceil() as i32 + 2,
+                    ) else { continue };
+                    let already_covered = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                        dx <= nr.0 && dy <= nr.1 && dx + dw >= nr.0 + nr.2 && dy + dh >= nr.1 + nr.3
+                    });
+                    if already_covered {
+                        continue;
+                    }
+                    let overlaps = dirty.iter().any(|&(dx, dy, dw, dh)| {
+                        dx < nr.0 + nr.2 && nr.0 < dx + dw && dy < nr.1 + nr.3 && nr.1 < dy + dh
+                    });
+                    if overlaps {
+                        dirty.push(nr);
+                        added = true;
+                    }
                 }
             }
         }
@@ -1693,6 +1922,18 @@ impl ScaledImages {
     /// so partial image animation updates fall back cleanly to `layout.boxes`).
     pub fn clear_placed(&mut self) {
         self.placed.clear();
+    }
+
+    /// Carry an existing `DisplayIndex` across an in-place leaf patch that did
+    /// not alter item count, order, or vertical/fixed/sticky bounding geometry
+    /// (without preserving `layer_cache_rev`, which still invalidates safely).
+    pub fn preserve_display_index_rev(&mut self, old_rev: u64, new_rev: u64, len: usize, ptr: usize) {
+        if self.display_index_seen_rev == old_rev {
+            self.display_index_seen_rev = new_rev;
+        }
+        if self.display_index_rev == old_rev && self.display_index_len == len && self.display_index_ptr == ptr {
+            self.display_index_rev = new_rev;
+        }
     }
 
     #[inline]
@@ -10028,5 +10269,49 @@ mod video_hole_tests {
         let m2 = scaled.clip_polygon_u8(40, 40, false, &pts, 2.0, 2.0, 1.0);
         assert!(Arc::ptr_eq(&m1, &m2), "identical polygon masks should share cached Arc");
         assert_eq!(scaled.poly_cache.len(), 1);
+    }
+
+    #[test]
+    fn partial_damage_overlapping_sticky_backdrop_matches_full_paint_bit_exact() {
+        let html = r#"<!doctype html><style>
+            body { margin: 0; background: #0b1018; }
+            .bar { position: sticky; top: 0; height: 48px; background: rgba(20, 40, 80, 0.75); backdrop-filter: blur(8px); }
+            .hero { margin-top: 10px; height: 220px; background: #e06010; }
+            .tail { height: 900px; }
+        </style><div class="bar">nav</div><div class="hero"></div><div class="tail"></div>"#;
+        let doc = slop_html::parse(html);
+        let author: Vec<slop_style::AuthorSheet> = doc
+            .descendants(slop_html::Document::ROOT)
+            .filter(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+            .map(|n| slop_style::AuthorSheet {
+                sheet: std::sync::Arc::new(slop_css::parse_stylesheet(&doc.text_content(n))),
+                media: None,
+                scope: None,
+                owner_parent: None,
+            })
+            .collect();
+        let styles = slop_style::style_document(&doc, &author, &slop_css::MediaEnv { width: 320.0, height: 240.0, device_pixel_ratio: 1.0 });
+        let mut fonts = FontLibrary::new();
+        let layout = slop_layout::layout(&doc, &styles, &mut fonts, 320.0);
+        let images = PageImages::default();
+        let mut scaled = ScaledImages::default();
+
+        // First paint full frame.
+        let mut partial = Canvas::new(320, 240);
+        paint_viewport(&mut partial, &mut fonts, &layout, &images, &mut scaled, 0.0, 1.0, 0);
+
+        // Now partially repaint a damage box starting inside the sticky backdrop bar (y=36..120).
+        let raw_dmg = (0, 36, 320, 84);
+        let expanded = expand_partial_damage_for_backdrops(&layout, &mut scaled, raw_dmg, 0.0, 1.0, 320, 240)
+            .expect("sticky backdrop damage should expand cleanly");
+        assert!(expanded.1 == 0 && expanded.1 + expanded.3 >= 48, "expected expanded damage to cover full sticky bar, got {expanded:?}");
+        partial.set_limit(Some(expanded));
+        paint_viewport(&mut partial, &mut fonts, &layout, &images, &mut scaled, 0.0, 1.0, 0);
+        partial.set_limit(None);
+
+        // Compare against a clean full-viewport paint.
+        let mut full = Canvas::new(320, 240);
+        paint_viewport(&mut full, &mut fonts, &layout, &images, &mut ScaledImages::default(), 0.0, 1.0, 0);
+        assert_eq!(partial.pixels, full.pixels, "partial repaint overlapping sticky backdrop diverged from full paint");
     }
 }
